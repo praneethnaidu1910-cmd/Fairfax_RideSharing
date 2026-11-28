@@ -61,6 +61,57 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 62. Stop a double-click/double-Enter on /new from posting the same request twice -- and matching it with itself
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this evening run went looking for a real bug the
+  same way the last several runs did, and found the newest-added code's own
+  gap: task 61's fix (this morning) made the form's submit handler async
+  (`ensureGeocodeFieldsMatchTypedPlace(form).then(() => form.submit())`),
+  but nothing stopped that handler from running a second time while the
+  first call was still in flight.
+- A rider double-clicking "Post request" -- a genuinely ordinary thing to do
+  when nothing visibly changes while the lookup is in flight -- or pressing
+  Enter right after clicking it fires a second real `submit` event before
+  the first one's `form.submit()` ever runs. Each one independently
+  re-resolves origin/destination and then calls `form.submit()` for real,
+  so one logical submission turns into two separate `POST /requests` calls
+  for the exact same rider, origin, destination, contact, and departure
+  window. Confirmed this was real, not theoretical, with a live
+  headless-Chromium (Playwright) script against a running server -- same
+  tool and technique as task 61's own verification, with the stubbed
+  `/geocode` response given an artificial delay to widen the window the way
+  a slow real network or an unresolved field would: two near-simultaneous
+  clicks on the submit button produced two distinct stored rows, 48ms
+  apart, for the same rider. And because the two rows were identical in
+  every dimension scoring looks at, the matching engine did exactly what
+  it's supposed to with a spatial/directional/temporal-perfect pair: it
+  matched them to *each other*. The rider landed on "Matched! Your ride
+  partner, double-submit-tester:" -- their own duplicate's info, not a real
+  match with anyone else -- having silently burned both copies of what was
+  meant to be one request on each other instead of either one ever being
+  pooled for a real one.
+- Fix: `app/static/app.js`'s submit handler now sets
+  `form.dataset.submitting = "true"` (and disables the submit button, for
+  the visible half of the same guard) the first time it runs, and a second
+  `submit` event while that flag is still set is a no-op. No reset needed
+  on the happy path -- `form.submit()` navigates the page away, which tears
+  down this JS state along with everything else. The error-reprompt path
+  (a place that doesn't resolve, a validation failure) is a fresh server
+  render too, with its own fresh `app.js` load, so that path was never at
+  risk of getting stuck disabled either.
+- Re-ran the exact double-click reproduction above against the fixed code:
+  the second click's locator correctly found the button already disabled
+  and kept retrying against it until the page navigated away from the
+  first, real submission -- exactly one row landed in the store, not two.
+  Separately re-ran an ordinary single-click submission against the fixed
+  code to confirm the common path is unaffected: lands on `/mine/<id>` same
+  as before, no added delay. No backend change -- this is a pure
+  `app/static/app.js` fix, the same kind of frontend-only gap task 60/61
+  already needed this exact verification method for (no browser, no JS
+  test runner in this project's automated sandbox). Full backend suite
+  reruns clean, unchanged by this fix: 236 tests, same count as before,
+  all green.
+
 ### 61. Stop /new from silently submitting a stale, mismatched pickup/destination location
 - Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
   both are manual-only, so this morning run went looking for a real bug the

@@ -117,6 +117,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const form = document.querySelector("form");
   if (form) {
+    const submitButton = form.querySelector('button[type="submit"]');
     form.addEventListener("submit", (event) => {
       // Intercept every submission attempt (not just the ones that happen
       // to follow a blur) so a stale/unconfirmed lat-lng pairing never
@@ -127,6 +128,34 @@ document.addEventListener("DOMContentLoaded", () => {
       // by the browser to get here in the first place, so nothing new
       // slips past it.
       event.preventDefault();
+
+      // ensureGeocodeFieldsMatchTypedPlace() is async, so there's a real
+      // window -- however short the already-resolved case, however long a
+      // fresh lookup it has to await -- between this "submit" event firing
+      // and form.submit() actually navigating away. Nothing used to stop a
+      // second "submit" event (a second click on the button, or Enter right
+      // after clicking it -- both ordinary things to do when nothing
+      // visibly happens while the lookup is in flight) from running this
+      // whole handler again in that window, each half independently
+      // resolving and then calling form.submit() for real. Confirmed this
+      // was real, not theoretical, with a live headless-Chromium script
+      // against a running server: two near-simultaneous clicks on "Post
+      // request" (the stubbed /geocode response delayed, to widen the same
+      // window a slow real network would) produced two separate, real
+      // POST /requests calls for the same rider -- identical origin,
+      // destination, contact, and departure window -- and because they were
+      // identical, they silently matched *each other* a moment later: the
+      // rider landed on "Matched! Your ride partner, double-submit-tester:"
+      // -- their own duplicate, not a real match with anyone else, and both
+      // copies of what was meant to be one request were now spent on that
+      // instead of ever being pooled for one.
+      if (form.dataset.submitting === "true") {
+        return;
+      }
+      form.dataset.submitting = "true";
+      if (submitButton) {
+        submitButton.disabled = true;
+      }
       ensureGeocodeFieldsMatchTypedPlace(form).then(() => form.submit());
     });
   }
