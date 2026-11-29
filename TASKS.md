@@ -61,6 +61,56 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 63. Stop two test_engine.py tests from going red on their own in two days, with no code change in between
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this morning run went looking for a real bug the
+  same way the last several runs did. Full suite passed clean first
+  (236/236), so I went looking the same way task 54's own entry describes
+  doing once before: for a wall-clock dependency nothing had caught yet.
+  Found it in `tests/test_engine.py`'s
+  `test_match_batch_excludes_pair_with_no_window_overlap` and
+  `test_on_new_request_does_not_match_a_candidate_with_no_window_overlap` --
+  both built their "13 hours apart, no overlap" fixture from a hardcoded
+  `datetime(2026, 12, 1, 7/20, ...)` instead of an offset from the real
+  clock at run time. Today is 2026-11-29 -- two days before that date.
+- `is_expired()` reads the real `datetime.utcnow()`, not anything these
+  tests control, so the moment real wall-clock time passed 2026-12-01, both
+  fixture requests would read as already-expired. For the `match_batch`
+  version that's invisible -- expired requests get filtered out of
+  `open_requests` before scoring, so `matches == []` and
+  `status == OPEN` both still hold, just not for the reason the test
+  claims to be checking. For the `on_new_request` version it's a real,
+  confirmed failure: `on_new_request()`'s very first line is `if
+  request.status != RequestStatus.OPEN or is_expired(request): return []`,
+  which returns before `request_b` (the one with no candidate yet) ever
+  reaches the "pool it for a future candidate" line -- so the test's own
+  final assert, `request_b in engine._unmatched`, flips to false the
+  moment the real date passes 2026-12-01. Confirmed this was real, not
+  theoretical, with a live script before this fix: monkeypatched
+  `scoring.datetime` to read "now" as 2026-12-02 (the day after the
+  hardcoded windows) and ran the exact two `on_new_request()` calls this
+  test makes -- `request_b in engine._unmatched` came back `False`, the
+  literal opposite of what the test has always asserted, with nothing
+  about the matching engine itself having changed. Exactly the same
+  failure shape task 54's own entry already describes for a different
+  test in this same file (a fixed calendar date baked into a fixture
+  instead of an offset from "now"), just with a harder deadline -- that
+  one went red the day the pinned date actually arrived; this one would
+  have too, in two days, with nobody having touched either test or the
+  code it exercises in between.
+- Fix: both tests now build their "morning"/"evening" windows from
+  `datetime.utcnow() + timedelta(hours=2)` instead of a hardcoded calendar
+  date, the same pattern every other date-sensitive fixture in this file
+  already uses (e.g. `test_on_new_request_matches_a_precise_departure_
+  time_inside_the_others_window`, a few tests up). Same 13-hour gap
+  between the two windows, same zero-overlap intent, just anchored to the
+  real clock at test-run time instead of a date that was always going to
+  become the past eventually.
+- Ran the full suite before and after: 236 tests pass both times (this
+  fixes two existing tests, it doesn't add new ones -- same as task 54's
+  own entry), confirming this isn't a behavior change in the matching
+  engine itself, only in how these two fixtures pin "now."
+
 ### 62. Stop a double-click/double-Enter on /new from posting the same request twice -- and matching it with itself
 - Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
   both are manual-only, so this evening run went looking for a real bug the

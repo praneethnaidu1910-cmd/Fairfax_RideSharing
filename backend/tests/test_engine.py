@@ -224,13 +224,25 @@ def test_match_batch_excludes_pair_with_no_window_overlap():
     point_p = Location(lat=38.8462, lng=-77.3064)
     point_q = Location(lat=38.8500, lng=-77.3100)
     destination = Location(lat=38.9757, lng=-77.6122)
-    morning = OneOffSchedule(
-        earliest_departure=datetime(2026, 12, 1, 7, 0),
-        latest_departure=datetime(2026, 12, 1, 7, 30),
-    )
+    # Anchored to the real clock at test-run time (+2h, so neither window is
+    # ever in the past, however briefly a slow CI host takes to reach these
+    # asserts) rather than a hardcoded calendar date -- this test used to
+    # pin both windows to a fixed "2026-12-01," which is exactly the kind of
+    # wall-clock time bomb test 54's own fix already closed once elsewhere
+    # in this file (test_on_new_request_matches_a_recurring_rider_against_
+    # next_weeks_one_off_occurrence): is_expired() reads the real
+    # datetime.utcnow(), not anything pinned here, so the moment the actual
+    # date passed 2026-12-01, both requests would read as already-expired
+    # and silently filtered out of match_batch()'s own open_requests list
+    # before the no-overlap logic this test exists to exercise ever ran at
+    # all -- this particular test's own asserts (matches == [],
+    # status == OPEN) happen to hold either way, so it wouldn't have
+    # actually gone red, just stopped testing what it says it tests.
+    now = datetime.utcnow() + timedelta(hours=2)
+    morning = OneOffSchedule(earliest_departure=now, latest_departure=now + timedelta(minutes=30))
     evening = OneOffSchedule(
-        earliest_departure=datetime(2026, 12, 1, 20, 0),
-        latest_departure=datetime(2026, 12, 1, 20, 30),
+        earliest_departure=now + timedelta(hours=13),
+        latest_departure=now + timedelta(hours=13, minutes=30),
     )
 
     request_a = RideRequest(
@@ -251,17 +263,33 @@ def test_on_new_request_does_not_match_a_candidate_with_no_window_overlap():
     # Incremental counterpart of the match_batch test above -- same
     # disjoint-window fixture, arriving one at a time the way real traffic
     # does, through on_new_request() instead of a single match_batch() call.
+    #
+    # This one used to hardcode both windows to a fixed "2026-12-01," the
+    # same wall-clock time bomb the sibling test above just got fixed for --
+    # except *this* test's own final assert (`request_b in
+    # engine._unmatched`) doesn't survive that the way the sibling's did.
+    # on_new_request()'s very first check is `if request.status !=
+    # RequestStatus.OPEN or is_expired(request): return []`, which returns
+    # before request_b -- the one with no candidate yet -- ever reaches the
+    # "pool it for later" line below. Confirmed this was real, not
+    # theoretical, with a live script before this fix: monkeypatching
+    # scoring.datetime to read "now" as the day after these hardcoded
+    # windows (2026-12-02), both on_new_request() calls still return [] (no
+    # change there), but request_b was *not* in engine._unmatched afterward
+    # -- the literal opposite of what this test has always asserted. Today
+    # is 2026-11-29, so this test was two days from quietly going red with
+    # no code change at all, the exact failure mode test 54's own fix
+    # describes for a different test. Anchoring both windows to the real
+    # clock at run time instead closes it the same way that fix did.
     engine = MatchingEngine()
     point_p = Location(lat=38.8462, lng=-77.3064)
     point_q = Location(lat=38.8500, lng=-77.3100)
     destination = Location(lat=38.9757, lng=-77.6122)
-    morning = OneOffSchedule(
-        earliest_departure=datetime(2026, 12, 1, 7, 0),
-        latest_departure=datetime(2026, 12, 1, 7, 30),
-    )
+    now = datetime.utcnow() + timedelta(hours=2)
+    morning = OneOffSchedule(earliest_departure=now, latest_departure=now + timedelta(minutes=30))
     evening = OneOffSchedule(
-        earliest_departure=datetime(2026, 12, 1, 20, 0),
-        latest_departure=datetime(2026, 12, 1, 20, 30),
+        earliest_departure=now + timedelta(hours=13),
+        latest_departure=now + timedelta(hours=13, minutes=30),
     )
     request_a = RideRequest(
         rider_id="a", origin=point_p, destination=destination, schedule=morning, contact="555-0312"
