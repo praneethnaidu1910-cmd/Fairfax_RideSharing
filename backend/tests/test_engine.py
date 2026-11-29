@@ -611,6 +611,97 @@ def test_on_new_request_matches_a_recurring_rider_against_next_weeks_one_off_occ
     assert one_off_rider.status == RequestStatus.MATCHED
 
 
+def test_on_new_request_matches_a_recurring_rider_against_a_one_off_occurrence_weeks_out():
+    # The test just above fixed expand_schedule() anchoring a recurring
+    # weekday to the *past* instead of its next real occurrence -- but
+    # on_new_request()/match_batch() still called expand_schedule() with
+    # no reference_date at all, which defaults to today. That only ever
+    # reaches the *nearest* upcoming occurrence of each weekday (0-6 days
+    # out), which happens to be enough for a one-off rider whose own date
+    # falls within that window, but nothing bounds how far in the future a
+    # OneOffSchedule's own earliest_departure/latest_departure can be.
+    # Confirmed this was real, not theoretical, with a live script before
+    # this fix: a recurring commuter ("every Monday, 9:00-9:30") pooled via
+    # on_new_request(), then a one-off rider posting for a Monday *three
+    # weeks out* at the same origin/destination with an overlapping time
+    # window -- a textbook match on every other dimension -- never
+    # matched, because expand_schedule(candidate.schedule) (the recurring
+    # side) always anchored to today's real date and only ever produced
+    # *this* week's Monday, not the one three weeks out the one-off rider
+    # actually asked for.
+    origin = Location(lat=38.8462, lng=-77.3064)
+    destination = Location(lat=38.9757, lng=-77.6122)
+    recurring_rider = RideRequest(
+        rider_id="recurring-commuter-far-future",
+        origin=origin,
+        destination=destination,
+        schedule=RecurringSchedule(
+            weekdays=[0], earliest_departure_time=time(9, 0), latest_departure_time=time(9, 30)
+        ),
+        contact="555-0303",
+    )
+    today = date.today()
+    far_monday = today + timedelta(days=(0 - today.weekday()) % 7 + 14)
+    one_off_rider = RideRequest(
+        rider_id="one-off-rider-far-future",
+        origin=origin,
+        destination=destination,
+        schedule=OneOffSchedule(
+            earliest_departure=datetime.combine(far_monday, time(9, 5)),
+            latest_departure=datetime.combine(far_monday, time(9, 20)),
+        ),
+        contact="555-0304",
+    )
+
+    engine = MatchingEngine()
+    assert engine.on_new_request(recurring_rider) == []
+    matches = engine.on_new_request(one_off_rider)
+
+    assert len(matches) == 1
+    assert set(matches[0].request_ids) == {recurring_rider.id, one_off_rider.id}
+    assert recurring_rider.status == RequestStatus.MATCHED
+    assert one_off_rider.status == RequestStatus.MATCHED
+
+
+def test_match_batch_matches_a_recurring_rider_against_a_one_off_occurrence_weeks_out():
+    # Same gap as the on_new_request() version just above, in
+    # match_batch()'s own (separate) call sites for the same
+    # expand_schedule() helper -- kept consistent with it even though
+    # nothing in this codebase actually calls match_batch() outside tests
+    # (run_forever()/on_new_request() is the only path a real request ever
+    # goes through), the same reasoning task 53's own note already gives
+    # for why match_batch() and on_new_request() need to agree with each
+    # other on this.
+    origin = Location(lat=38.8462, lng=-77.3064)
+    destination = Location(lat=38.9757, lng=-77.6122)
+    recurring_rider = RideRequest(
+        rider_id="recurring-commuter-batch-far-future",
+        origin=origin,
+        destination=destination,
+        schedule=RecurringSchedule(
+            weekdays=[0], earliest_departure_time=time(9, 0), latest_departure_time=time(9, 30)
+        ),
+        contact="555-0305",
+    )
+    today = date.today()
+    far_monday = today + timedelta(days=(0 - today.weekday()) % 7 + 14)
+    one_off_rider = RideRequest(
+        rider_id="one-off-rider-batch-far-future",
+        origin=origin,
+        destination=destination,
+        schedule=OneOffSchedule(
+            earliest_departure=datetime.combine(far_monday, time(9, 5)),
+            latest_departure=datetime.combine(far_monday, time(9, 20)),
+        ),
+        contact="555-0306",
+    )
+
+    matches = MatchingEngine().match_batch([recurring_rider, one_off_rider])
+
+    assert len(matches) == 1
+    assert set(matches[0].request_ids) == {recurring_rider.id, one_off_rider.id}
+
+
 @pytest.mark.asyncio
 async def test_run_forever_publishes_match_for_two_submitted_requests():
     # The asyncio.Queue-backed pipeline: submit() feeds `incoming`,
