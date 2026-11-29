@@ -61,6 +61,73 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 64. Stop a recurring commuter from only ever matching a one-off rider within the current week
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this evening run went looking for a real bug the
+  same way the last several runs did, and found a gap in how
+  `app/matching/engine.py`'s `match_batch()`/`on_new_request()` call
+  `scoring.expand_schedule()` for a `RecurringSchedule` -- not in
+  `expand_schedule()` itself, which does exactly what task 48's own fix
+  already made it do (anchor a weekday to its next real occurrence, not a
+  date in the past).
+- `expand_schedule(schedule)` with no `reference_date` defaults to
+  `date.today()`, which only ever reaches the *nearest* upcoming
+  occurrence of each weekday in a `RecurringSchedule` -- 0 to 6 days out.
+  That's correct for RecurringSchedule-vs-RecurringSchedule (both sides
+  anchor to the same "today," so a shared weekday's instances land on the
+  same calendar date and only the time-of-day actually matters), and it's
+  what task 48's own test already covers for RecurringSchedule-vs-
+  OneOffSchedule -- but only for a one-off date that happens to fall
+  within that same 0-6-day window. Nothing in `OneOffSchedule` bounds how
+  far in the future `earliest_departure`/`latest_departure` can be, and
+  a recurring request is a standing weekly pattern with no end date
+  (docs/MATCHING_ALGORITHM.md's "Request lifecycle" section) -- a weekly
+  Monday commuter really is making that same trip three Mondays from now,
+  not just the nearest one. Confirmed this was real, not theoretical, with
+  a live script before writing any fix: pooled a recurring commuter
+  ("every Monday, 9:00-9:30") via `on_new_request()`, then ran a one-off
+  rider through it for a Monday *three weeks out*, same origin/
+  destination, an overlapping 9:05-9:20 window -- a textbook match on
+  every other dimension -- and got back zero matches, because
+  `expand_schedule(candidate.schedule)` always anchored to today's real
+  date and only ever produced *this* week's Monday, not the one three
+  weeks out the one-off rider actually asked for. `temporal_score()` saw
+  two different calendar dates and scored 0.0 overlap no matter how good
+  the rest of the score was. This isn't a rare edge case -- it's the
+  ordinary shape of "a weekly commuter" matching "someone planning a ride
+  more than a few days ahead," which SCOPE.md's whole recurring-request
+  feature is supposed to cover.
+- Fix: a new `engine._instances_for_pair(schedule, other_schedule)`
+  replaces the bare `expand_schedule()` calls in both `match_batch()` and
+  `on_new_request()`. When `schedule` is a `RecurringSchedule` and
+  `other_schedule` is a `OneOffSchedule`, it anchors the recurring side's
+  expansion at the one-off side's own date(s) -- both
+  `earliest_departure.date()` and `latest_departure.date()` (usually the
+  same day, so no extra work in the common case, but covering a one-off
+  window that happens to straddle midnight too) -- instead of "today," so
+  a shared weekday's instance lands exactly where the one-off rider
+  actually needs it, however far out that is. Every other combination
+  (RecurringSchedule-vs-RecurringSchedule, or the one-off side itself,
+  already a concrete date with nothing to anchor) is untouched. Both
+  `windows_a`/`windows_b` (`match_batch()`) and `windows_new`/
+  `windows_existing` (`on_new_request()`) moved from being computed once
+  per outer request/candidate to once per *pair*, since the anchor now
+  depends on which specific schedule they're being compared against, not
+  just which request they belong to.
+- Tests: `tests/test_engine.py` adds
+  `test_on_new_request_matches_a_recurring_rider_against_a_one_off_occurrence_weeks_out`
+  (the real reproduction above, through the live `on_new_request()` path)
+  and
+  `test_match_batch_matches_a_recurring_rider_against_a_one_off_occurrence_weeks_out`
+  (same gap, `match_batch()`'s own call sites -- kept consistent with
+  `on_new_request()` even though nothing in this codebase actually calls
+  `match_batch()` outside tests, the same reasoning task 53's own note
+  already gives for why the two need to agree with each other). Ran both
+  against the pre-fix code first (temporarily stashing just
+  `app/matching/engine.py`) to confirm they actually fail there -- zero
+  matches instead of one, not just that they pass now. Full suite: 238
+  tests, up from 236, all green.
+
 ### 63. Stop two test_engine.py tests from going red on their own in two days, with no code change in between
 - Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
   both are manual-only, so this morning run went looking for a real bug the
