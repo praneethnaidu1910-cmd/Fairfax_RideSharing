@@ -24,6 +24,53 @@
     socket.send(JSON.stringify({ request_id: myId }));
   });
 
+  // The MatchGroup event over the socket only ever means "go fetch the
+  // reveal" -- it never carries the reveal itself. Before this fix, a
+  // single failed fetch (a transient network hiccup, or a transient 5xx
+  // from the server -- exactly the kind of thing geocodeField() in
+  // app/static/app.js already treats as retry-worthy rather than fatal)
+  // just `return`ed, leaving waitingMessage reading "Waiting for a
+  // match... this page updates itself, no need to reload" forever, even
+  // though the server-side match had already happened for real and would
+  // never fire a second MatchGroup event for this same id to retry on.
+  // Confirmed this was real, not theoretical, with a live headless-
+  // Chromium script against a running server (same tool/technique as the
+  // root README's own #12 verification): posted a rider, opened /mine/
+  // <id>, stubbed the GET /requests/<counterpart>?viewer_request_id=
+  // call this handler makes to return a transient 500, then posted a
+  // real compatible rider from another connection -- the real match
+  // landed (confirmed server-side: GET /requests/<id> came back
+  // "matched"), but the page sat on "Waiting for a match..." the entire
+  // time, with nothing on screen ever telling the rider a match had
+  // actually happened. Retrying the same fetch a few times closes the
+  // common transient case for free; if every attempt still fails (a
+  // longer outage, not just a blip), telling the rider plainly -- instead
+  // of silently doing nothing -- is what actually keeps this page's own
+  // "no need to reload" promise honest, since reloading is exactly what
+  // would have worked here (my_request_status() in app/web.py renders the
+  // reveal server-side from the already-matched row).
+  const REVEAL_FETCH_ATTEMPTS = 5;
+  const REVEAL_FETCH_RETRY_DELAY_MS = 1000;
+
+  async function fetchReveal(counterpartId) {
+    const url = "/requests/" + counterpartId + "?viewer_request_id=" + myId;
+    for (let attempt = 1; attempt <= REVEAL_FETCH_ATTEMPTS; attempt++) {
+      try {
+        const response = await fetch(url);
+        if (response.ok) {
+          return await response.json();
+        }
+      } catch (err) {
+        // Network error -- treated the same as a non-ok response, fall
+        // through to the retry below.
+      }
+      if (attempt < REVEAL_FETCH_ATTEMPTS) {
+        await new Promise((resolve) => setTimeout(resolve, REVEAL_FETCH_RETRY_DELAY_MS));
+      }
+    }
+    return null;
+  }
+
   socket.addEventListener("message", async (event) => {
     const match = JSON.parse(event.data);
     if (!match.request_ids.includes(myId)) {
@@ -31,13 +78,12 @@
     }
 
     const counterpartId = match.request_ids.find((id) => id !== myId);
-    const response = await fetch(
-      "/requests/" + counterpartId + "?viewer_request_id=" + myId
-    );
-    if (!response.ok) {
+    const counterpart = await fetchReveal(counterpartId);
+    if (!counterpart) {
+      waitingMessage.textContent =
+        "You've been matched, but we couldn't load your ride partner's details -- reload this page to see them.";
       return;
     }
-    const counterpart = await response.json();
 
     waitingMessage.textContent = "Matched! Your ride partner, " + counterpart.rider_id + ":";
     revealBox.hidden = false;
