@@ -61,6 +61,56 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 66. Drop the unused scipy dependency from requirements.txt
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this evening run went looking for a real bug
+  the same way the last several runs did. I read through the whole
+  backend again (every module under `app/`, plus the templates, the
+  static JS, the migrations, and the dispatch side-module) without
+  finding a new one -- the one candidate I thought I'd found (a gap in
+  `engine._instances_for_pair()` for a one-off window spanning more than
+  a week, missing the recurring side's *middle* occurrences) turned out
+  not to actually change any match outcome once I wrote a live
+  reproduction and ran it against the pre-fix code: the existing
+  anchor-at-the-window's-start-date logic already always finds the
+  *first* in-window occurrence of a given weekday whenever one exists
+  (a short proof: the earliest occurrence of a weekday on/after the
+  window's start date is, by definition, no later than any other
+  occurrence of that weekday inside the window, so it's always `<=` the
+  window's own end). That's enough for the greedy engine to notice a
+  match exists at all -- the only thing the old code actually missed was
+  *redundant* later occurrences of the same weekday, which can't change
+  whether a match happens, only (marginally) which exact score two
+  already-matchable requests get. I reverted that change rather than
+  commit a fix for a bug that isn't real.
+- Instead, I found a smaller, real, easily-verified issue while reading
+  `requirements.txt` against `docs/MATCHING_ALGORITHM.md`'s own
+  "Grouping" section: `scipy` has been listed as a dependency since this
+  repo's very first commit, but nothing anywhere actually imports it
+  (`grep -rn "scipy" --include="*.py"` across the whole repo, outside
+  `.venv`, comes back empty). The doc itself explains why: scipy's
+  `linear_sum_assignment` is named only as the "if time allows" *upgrade*
+  path past the greedy baseline ("Ship this first; it's the honest
+  MVP") -- that upgrade was never built, so the dependency it would need
+  was never actually used, just carried along since the start. That's
+  exactly the kind of thing this repo's own stated principles (root
+  CLAUDE.md-equivalent guidance: "don't design for hypothetical future
+  requirements... no half-finished implementations") argue against -- a
+  real person deploying this (task 13) pays for every extra package in
+  install time and image size (`backend/Dockerfile`'s `pip install -r
+  requirements.txt` layer) for a dependency that does nothing today.
+- Fix: dropped `scipy` from `requirements.txt`. Confirmed safe before
+  committing, not just by reasoning about the grep result: uninstalled
+  `scipy` from the backend's own `.venv` and reran the full suite --
+  238 tests, same count and same result as with it installed, nothing
+  anywhere actually needed it at runtime either. If the "upgrade" phase
+  docs/MATCHING_ALGORITHM.md describes ever actually gets built,
+  `scipy` goes back in `requirements.txt` at that point, same as any
+  other real dependency a real feature needs.
+- No code change -- this is a one-line dependency removal, verified by
+  running the existing suite (238 tests, unchanged) against a venv with
+  `scipy` actually absent, not just inferred from the grep.
+
 ### 65. Stop /mine/{id} from getting stuck on "Waiting for a match..." forever when the post-match reveal fetch fails once
 - Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
   both are manual-only, so this morning run went looking for a real bug the
