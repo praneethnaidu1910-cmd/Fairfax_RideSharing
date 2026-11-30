@@ -61,6 +61,67 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 65. Stop /mine/{id} from getting stuck on "Waiting for a match..." forever when the post-match reveal fetch fails once
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this morning run went looking for a real bug the
+  same way the last several runs did. Full suite passed clean first
+  (238/238, same as last run), and I'd already read through every backend
+  module without finding anything new, so I went back to `app/static/
+  live.js` -- the one file `pytest` can never exercise at all (no browser,
+  no JS test runner in this project's automated sandbox, same posture the
+  root README's own task #12 section and tasks 60-62's entries already
+  describe for `app/static/app.js`) -- and found a gap in the half of this
+  exact file those tasks hadn't touched: what happens when the one fetch
+  this page makes after a match arrives doesn't succeed the first time.
+- `live.js`'s WebSocket `message` handler, on seeing a `MatchGroup` that
+  names this page's own request id, does exactly one thing: fetch the
+  counterpart's reveal (`GET /requests/{id}?viewer_request_id=`) and render
+  it. Before this fix, `if (!response.ok) { return; }` treated any non-2xx
+  response -- a transient 500, a dropped connection -- as silent nothing,
+  leaving `waitingMessage` reading "Waiting for a match... this page
+  updates itself, no need to reload" forever. That's a real trap, not a
+  cosmetic one: the server-side match had already happened for real by the
+  time this fetch even ran (the engine commits MATCHED before publishing
+  the event this handler is reacting to), and nothing ever fires a second
+  `MatchGroup` event for the same id to give this handler another chance --
+  so a single failed fetch was the only chance this page ever got, and
+  failing it meant the rider's own page would never say anything different,
+  no matter how long they left it open, directly contradicting the message
+  still on screen. Confirmed this was real, not theoretical, with a live
+  headless-Chromium (Playwright) script against a running server -- same
+  tool and technique the root README's own task #12 section and tasks
+  60-62 already use for this exact file, since there's no other way to
+  exercise client-side JS in this project's sandbox: posted a rider, opened
+  `/mine/<id>`, stubbed the one `GET /requests/<counterpart>
+  ?viewer_request_id=` call this handler makes to return a transient 500,
+  then posted a real compatible rider from another connection -- the real
+  match landed (confirmed server-side: `GET /requests/<id>` came back
+  `"matched"`), but the page sat on "Waiting for a match..." for as long as
+  I left it running, with nothing on screen ever reflecting what had
+  actually happened.
+- Fix: the fetch is now wrapped in `fetchReveal()`, which retries up to 5
+  times, 1 second apart, on either a non-ok response or a thrown network
+  error (the same "treat a transient failure as retry-worthy, not fatal"
+  stance `app/static/app.js`'s `geocodeField()` already takes on its own
+  `/geocode` call). If every attempt still fails -- a real outage, not just
+  a blip -- `waitingMessage` is updated to say plainly that a match
+  happened but the details couldn't load and the rider should reload,
+  instead of leaving the original "no need to reload" message sitting
+  there as something that, for this one rider, just stopped being true.
+  Reloading genuinely works once told to: `my_request_status()`
+  (`app/web.py`) already renders the same reveal server-side from the
+  already-matched row, it's just this page's own live-update path that was
+  missing a way to tell the rider that's what they now need to do. The
+  common, already-working case (first attempt succeeds) is unaffected --
+  confirmed with the same live script, both for an ordinary first-try
+  success and for a fetch that fails once and succeeds on retry, which
+  recovers silently with no error ever shown, exactly as before this fix.
+- No backend change -- this is a pure `app/static/live.js` fix, verified
+  the same way the root README's task #12 section already establishes as
+  this repo's way of checking frontend-only behavior no backend test can
+  reach. Full backend suite (`pytest`, 238 tests) reruns clean, unchanged
+  by this fix, since nothing here touches `app/*.py`.
+
 ### 64. Stop a recurring commuter from only ever matching a one-off rider within the current week
 - Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
   both are manual-only, so this evening run went looking for a real bug the
