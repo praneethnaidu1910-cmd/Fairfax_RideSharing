@@ -88,14 +88,37 @@ async function geocodeField(input) {
 // correctly-resolved, unedited case (the common path) matches immediately
 // and costs nothing extra; everything else gets a real lookup instead of
 // a stale or absent one.
+// Returns whether every geocode-tracked field's lat/lng now actually
+// matches its own currently-typed place -- geocodeField() swallows its own
+// fetch failures (a transient non-404 error, or a thrown network error)
+// internally so a stale lat/lng from *before* the edit survives on screen
+// with just an updated status message, rather than throwing. That made this
+// function itself always resolve cleanly even when a lookup it just ran
+// never actually caught the field up -- and the caller below used to treat
+// "the await finished" as "safe to submit," so a field whose fresh lookup
+// failed got submitted anyway with the previous place's stale lat/lng under
+// the new place's name: the exact bug this function exists to prevent,
+// just reached through "the retry fails" instead of "no retry ever ran."
+// Confirmed real, not theoretical, with a live headless-Chromium script:
+// resolved origin_place to "Fairfax" (lat/lng correctly set), edited it to
+// "Reston" without blurring, then pressed Enter directly in that field with
+// the next /geocode lookup stubbed to a transient 503 -- the form still
+// submitted (a real, successful POST /requests), and the stored row held
+// Fairfax's coordinates under a request that reads "Reston" everywhere a
+// human looks at it.
 async function ensureGeocodeFieldsMatchTypedPlace(form) {
+  let allResolved = true;
   for (const input of form.querySelectorAll("[data-geocode-target]")) {
     const place = input.value.trim();
     if (place && input.dataset.resolvedFor === place) {
       continue;
     }
     await geocodeField(input);
+    if (!(place && input.dataset.resolvedFor === place)) {
+      allResolved = false;
+    }
   }
+  return allResolved;
 }
 
 function updateScheduleFieldsVisibility() {
@@ -156,7 +179,20 @@ document.addEventListener("DOMContentLoaded", () => {
       if (submitButton) {
         submitButton.disabled = true;
       }
-      ensureGeocodeFieldsMatchTypedPlace(form).then(() => form.submit());
+      ensureGeocodeFieldsMatchTypedPlace(form).then((allResolved) => {
+        if (allResolved) {
+          form.submit();
+          return;
+        }
+        // A fresh lookup for an edited field just failed -- geocodeField()
+        // already updated that field's own status text with why (not
+        // found, or a transient failure to retry). Don't submit a pairing
+        // that was never actually confirmed; let the rider fix/retry.
+        form.dataset.submitting = "false";
+        if (submitButton) {
+          submitButton.disabled = false;
+        }
+      });
     });
   }
 });

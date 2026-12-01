@@ -61,6 +61,66 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 67. Stop /new from silently posting a stale pickup/destination when the retry lookup itself fails
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this morning run went looking for a real bug the
+  same way the last several runs did, and found a real gap in task 61's own
+  fix in `app/static/app.js` -- not a new kind of bug, the same one task 61
+  already named and fixed once, just reachable through a path that fix
+  didn't close.
+- Task 61 made the form's `submit` event handler `await`
+  `ensureGeocodeFieldsMatchTypedPlace(form)` before letting a submission
+  through, specifically so editing a resolved place field and submitting
+  before a fresh lookup for the new text ever finishes (or ever runs) can't
+  silently post the old place's lat/lng under the new place's name. But
+  `geocodeField()` swallows its own fetch failures internally -- a 404 it
+  treats as "place not found" and clears the field, but a transient
+  non-2xx response or a thrown network error just updates the status text
+  and leaves whatever lat/lng was already sitting in the hidden fields
+  alone, on purpose (so a blip doesn't wipe out a field the rider already
+  resolved correctly once). That's the right call for the field itself, but
+  `ensureGeocodeFieldsMatchTypedPlace()` never looked at it: it just
+  `await`ed `geocodeField()` and moved on, and the submit handler treated
+  that `await` finishing as "safe to submit" regardless of whether the
+  lookup it just ran actually caught the field up to what's typed now. So a
+  transient failure on the *retry* lookup reopened the exact hole task 61
+  closed -- just gated behind "the retry itself fails" instead of "no retry
+  ever ran at all."
+- Confirmed this was real, not theoretical, with a live headless-Chromium
+  (Playwright, Node's since this venv has no Python Playwright installed)
+  script against a running server -- same tool and technique task 61's own
+  verification already used for this exact file: resolved `origin_place` to
+  "Fairfax" (lat/lng correctly set to 38.8462/-77.3064), edited the field to
+  "Reston" without blurring, then pressed Enter directly in that field with
+  the next `/geocode` call stubbed to a transient 503 -- before this fix,
+  the form still submitted for real (landed on `/mine/<id>`, a genuine `201`
+  from `POST /requests`), and the row that actually got stored in Postgres
+  held Fairfax's coordinates under a request that reads "Reston" everywhere
+  a human looks at it. Exactly task 61's own failure mode, with "the lookup
+  for the new text fails" standing in for "the lookup never ran."
+- Fix: `ensureGeocodeFieldsMatchTypedPlace()` now returns whether every
+  geocode-tracked field actually ended up matching its own currently-typed
+  place (the same `input.dataset.resolvedFor === place` check task 61
+  already uses to decide whether a field needs re-resolving at all, just
+  checked again *after* attempting it, not only before). The submit
+  handler only calls `form.submit()` when that comes back true; otherwise
+  it re-enables the submit button and resets the `submitting` guard instead
+  of posting a pairing that was never actually confirmed, leaving whatever
+  status text `geocodeField()` already wrote (why the lookup failed) on
+  screen so the rider can just retry. Re-ran the exact reproduction above
+  against the fixed code: the submission is now blocked (stays on `/new`,
+  button re-enabled, status text reads "Lookup failed..."), and confirmed
+  directly against Postgres that no row was ever written for that attempt.
+  Separately re-ran an ordinary resolve-then-submit flow (no failures at
+  all) against the fixed code to confirm the common path is unaffected --
+  lands on `/mine/<id>` same as before, same as task 62's own double-click
+  guard still working unchanged underneath this.
+- No backend change -- this is a pure `app/static/app.js` fix, verified the
+  same way the root README's own task #12 section already establishes as
+  this repo's way of checking frontend-only behavior no backend test can
+  reach. Full backend suite (`pytest`, 238 tests) reruns clean, unchanged by
+  this fix, since nothing here touches `app/*.py`.
+
 ### 66. Drop the unused scipy dependency from requirements.txt
 - Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
   both are manual-only, so this evening run went looking for a real bug
