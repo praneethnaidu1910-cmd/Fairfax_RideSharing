@@ -14,6 +14,7 @@ plus incremental matching (#5) below.
 
 import asyncio
 import logging
+import threading
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 from uuid import UUID
@@ -124,6 +125,58 @@ class MatchingEngine:
         store: Optional["RequestStore"] = None,
     ) -> None:
         self._unmatched: list[RideRequest] = []
+        # Guards every read-modify-write of self._unmatched (the prune-and-
+        # rebuild at the top of on_new_request(), the append/remove calls
+        # further down, and remove_from_pool()). on_new_request() runs on
+        # this engine's single asyncio event loop (run_forever()'s own
+        # task), but POST /requests/{id}/cancel's cancel_request()
+        # (app/router.py) is a sync FastAPI route -- Starlette dispatches
+        # those to a real threadpool worker, a genuinely different OS
+        # thread, and it calls remove_from_pool() directly and
+        # synchronously from there, with nothing serializing it against
+        # whatever this engine's own event-loop thread is doing to the
+        # same list at that exact moment.
+        #
+        # Without this lock, the prune step's `self._unmatched = [r for r
+        # in self._unmatched if ...]` -- a read-then-write that takes real
+        # wall-clock time over a real pool, not one atomic step -- can
+        # start iterating a snapshot of the list, have a concurrent
+        # remove_from_pool() call (on the other thread) read that same
+        # snapshot, remove its target, and write the result back first,
+        # and then have the prune step finish and write *its* result back
+        # on top -- built from the stale snapshot that still included the
+        # just-cancelled request, silently undoing the removal and putting
+        # a request its own poster already got a 200 for cancelling right
+        # back into live contention for a future match. Confirmed real,
+        # not theoretical, with a deterministic reproduction before this
+        # fix (tests/test_engine.py's
+        # test_on_new_request_does_not_resurrect_a_request_cancelled_mid_prune):
+        # pausing the prune step's own predicate mid-iteration (standing in
+        # for a real thread-scheduler preemption, same technique the
+        # other store-backed races in this file already use), running a
+        # real remove_from_pool() to completion in that exact window, then
+        # letting the prune step resume -- the cancelled request was back
+        # in self._unmatched afterward, with nothing having reverted the
+        # removal on purpose.
+        #
+        # This doesn't by itself risk corrupting a stored match: on_new_request()
+        # already rechecks the store (not this in-memory list) right before
+        # ever committing a match, so a resurrected-but-actually-cancelled
+        # pool entry can still only ever be caught and dropped there, never
+        # silently matched for real. But a resurrected entry that's never
+        # caught that way either (nothing else ever matches it, e.g. a
+        # cancelled RecurringSchedule, which never expires on its own) sits
+        # in this pool, rescored against every future candidate, for the
+        # rest of the process's life -- the same unbounded-growth-over-a-
+        # real-reachable-path shape as every other self._unmatched leak
+        # already fixed in this file (expired members, capacity-impossible
+        # members), just reached by a genuine data race instead of a
+        # missing check. A plain threading.Lock (not asyncio.Lock) is what
+        # actually closes this: the hazard is between a real OS thread and
+        # this engine's own event-loop thread, the same shape
+        # app/geocoding.py's own rate-limit lock already guards against for
+        # a different piece of shared state.
+        self._unmatched_lock = threading.Lock()
         self.vehicle_capacity = vehicle_capacity
         # Optional (TASKS.md #9): when set, persists a request's status/
         # matched_with the moment this engine flips them, so a match
@@ -327,12 +380,13 @@ class MatchingEngine:
         # normally, but the seats_needed=4 request was still sitting in
         # self._unmatched afterward, with nothing anywhere having ever
         # touched it.
-        if self._unmatched:
-            self._unmatched = [
-                r
-                for r in self._unmatched
-                if not is_expired(r) and can_ever_be_matched(r, self.vehicle_capacity)
-            ]
+        with self._unmatched_lock:
+            if self._unmatched:
+                self._unmatched = [
+                    r
+                    for r in self._unmatched
+                    if not is_expired(r) and can_ever_be_matched(r, self.vehicle_capacity)
+                ]
 
         # Same expiry gate as match_batch(): an already-expired request
         # (TASKS.md #14) never joins the pool or wins a match, and an
@@ -380,7 +434,8 @@ class MatchingEngine:
             # starting from the very first call that ever sees it instead
             # of a later one.
             if can_ever_be_matched(request, self.vehicle_capacity):
-                self._unmatched.append(request)
+                with self._unmatched_lock:
+                    self._unmatched.append(request)
             return []
 
         # best_candidate came from the self._unmatched pool read above, but
@@ -405,8 +460,9 @@ class MatchingEngine:
         if self._store is not None:
             current_candidate = self._store.get(best_candidate.id)
             if current_candidate is not None and current_candidate.status != RequestStatus.OPEN:
-                self._unmatched = [r for r in self._unmatched if r.id != best_candidate.id]
-                self._unmatched.append(request)
+                with self._unmatched_lock:
+                    self._unmatched = [r for r in self._unmatched if r.id != best_candidate.id]
+                    self._unmatched.append(request)
                 return []
 
         # Same race, the other side of the pair: `request` itself (not yet
@@ -458,18 +514,21 @@ class MatchingEngine:
                 # pooling something is worth doing at all).
                 current_candidate = self._store.get(best_candidate.id)
                 if current_candidate is None or current_candidate.status != RequestStatus.OPEN:
-                    self._unmatched = [
-                        r for r in self._unmatched if r.id != best_candidate.id
-                    ]
+                    with self._unmatched_lock:
+                        self._unmatched = [
+                            r for r in self._unmatched if r.id != best_candidate.id
+                        ]
                 current_request = self._store.get(request.id)
                 if (
                     current_request is not None
                     and current_request.status == RequestStatus.OPEN
                     and can_ever_be_matched(current_request, self.vehicle_capacity)
                 ):
-                    self._unmatched.append(request)
+                    with self._unmatched_lock:
+                        self._unmatched.append(request)
                 return []
-        self._unmatched.remove(best_candidate)
+        with self._unmatched_lock:
+            self._unmatched.remove(best_candidate)
         return [
             MatchGroup(
                 request_ids=[request.id, best_candidate.id],
@@ -490,8 +549,16 @@ class MatchingEngine:
         object this pool holds, so flipping that fresh copy's status alone
         wouldn't stop a still-pooled request from winning a future match --
         this is what actually does. A no-op if the request was never
-        pooled (already matched, or still sitting in `incoming`)."""
-        self._unmatched = [r for r in self._unmatched if r.id != request_id]
+        pooled (already matched, or still sitting in `incoming`).
+
+        Called directly from POST /requests/{id}/cancel -- a sync route
+        Starlette runs on a real threadpool worker, a different OS thread
+        than the one this engine's own on_new_request()/run_forever() runs
+        on -- so this shares self._unmatched_lock with every other mutation
+        of self._unmatched instead of racing them. See that lock's own
+        docstring (__init__) for the real interleaving this closes."""
+        with self._unmatched_lock:
+            self._unmatched = [r for r in self._unmatched if r.id != request_id]
 
     def subscribe(self) -> "asyncio.Queue[MatchGroup]":
         """Registers a new queue that receives a copy of every future match

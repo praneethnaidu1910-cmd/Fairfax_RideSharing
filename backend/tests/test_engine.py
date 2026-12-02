@@ -478,6 +478,91 @@ def test_remove_from_pool_is_a_noop_for_an_id_never_pooled():
     assert engine._unmatched == [by_rider["rider-1"]]
 
 
+def test_on_new_request_does_not_resurrect_a_request_cancelled_mid_prune(monkeypatch):
+    # A different race than test_a_cancelled_pooled_request_cannot_win_a_
+    # later_match_slot below: that one's remove_from_pool() call happens
+    # cleanly, with nothing else touching self._unmatched at the same
+    # moment. This covers remove_from_pool() landing *during* the
+    # prune-and-rebuild step at the very top of on_new_request() -- a real
+    # possibility, not a contrived one: that prune step runs on this
+    # engine's one asyncio event-loop thread (run_forever()'s own task) on
+    # *every* call, but POST /requests/{id}/cancel's cancel_request()
+    # (app/router.py) calls remove_from_pool() directly from a sync
+    # FastAPI route, which Starlette dispatches to a real threadpool
+    # worker -- a genuinely different OS thread, with nothing
+    # serializing it against whatever this engine is doing to
+    # self._unmatched at that exact moment, before self._unmatched_lock.
+    #
+    # Without that lock, the prune step's `self._unmatched = [r for r in
+    # self._unmatched if ...]` reads a snapshot, takes real time building
+    # the filtered list (not one atomic step), and writes the result back
+    # -- so a remove_from_pool() that reads the *same* snapshot, removes
+    # its target, and writes its own result back *first* gets silently
+    # undone the moment the prune step's own (stale) result lands on top
+    # of it, putting a request its own poster already got a 200 for
+    # cancelling right back into live contention for a future match.
+    #
+    # Forces that exact interleaving deterministically (same technique as
+    # test_on_new_request_does_not_revert_a_cancel_of_its_own_best_candidate
+    # below): pauses the prune step's own can_ever_be_matched() check
+    # mid-iteration -- while it's still looking at a *different*,
+    # unrelated pool member, after it's already decided to keep the real
+    # cancel target -- runs a real remove_from_pool() for that cancel
+    # target from another thread in that exact window, then lets the
+    # paused prune step resume into its own self._unmatched reassignment.
+    # Ran this against the pre-fix code (temporarily reverting just the
+    # self._unmatched_lock additions in app/matching/engine.py) to confirm
+    # it actually fails there -- cancel_target was back in self._unmatched
+    # afterward, not just that it passes now.
+    engine = MatchingEngine()
+    cancel_target = _store_backed_request("rider-prune-race-target", 38.0, -76.0)
+    unrelated_member = _store_backed_request("rider-prune-race-unrelated", 38.1, -76.1)
+    # Order matters: the prune step's list comprehension processes
+    # self._unmatched in order, so cancel_target is already kept in its
+    # own (stale) accumulator by the time the predicate pauses on
+    # unrelated_member -- the same shape a real cancel landing partway
+    # through a real pool's iteration would have.
+    engine._unmatched.extend([cancel_target, unrelated_member])
+
+    reached = threading.Event()
+    release = threading.Event()
+    real_can_ever_be_matched = engine_module.can_ever_be_matched
+
+    def pausing_can_ever_be_matched(request, vehicle_capacity):
+        if request.id == unrelated_member.id:
+            reached.set()
+            release.wait(timeout=5)
+        return real_can_ever_be_matched(request, vehicle_capacity)
+
+    monkeypatch.setattr(engine_module, "can_ever_be_matched", pausing_can_ever_be_matched)
+
+    # Far from both pool members (no shared H3 bucket), so this doesn't
+    # need to be a real candidate for either of them -- only the prune
+    # step at the top of on_new_request() matters here.
+    incoming = _store_backed_request("rider-prune-race-incoming", 39.5, -78.5)
+    result: dict = {}
+
+    def run_on_new_request():
+        result["matches"] = engine.on_new_request(incoming)
+
+    worker = threading.Thread(target=run_on_new_request)
+    worker.start()
+    assert reached.wait(timeout=5), "prune step never reached the paused member"
+
+    # Mirrors router.py's cancel_request() exactly, run concurrently from
+    # what's really a separate thread in production.
+    canceller = threading.Thread(target=engine.remove_from_pool, args=(cancel_target.id,))
+    canceller.start()
+    release.set()
+    worker.join(timeout=5)
+    canceller.join(timeout=5)
+
+    assert result["matches"] == []
+    assert cancel_target not in engine._unmatched
+    assert unrelated_member in engine._unmatched
+    assert incoming in engine._unmatched
+
+
 def test_a_cancelled_pooled_request_cannot_win_a_later_match_slot():
     # TASKS.md #15's own acceptance wording: prove a cancelled request
     # can't win a match slot. remove_from_pool() is what POST

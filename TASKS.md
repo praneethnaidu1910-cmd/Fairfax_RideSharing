@@ -61,6 +61,83 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 69. Stop a concurrent cancel from getting silently undone by `on_new_request()`'s own prune step
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this evening run went looking for a real bug the
+  same way the last several runs did. Full suite passed clean first
+  (239/239), so I read through the whole backend again, paying particular
+  attention to the concurrency-hazard shape tasks 49/51/53/57 already found
+  real bugs in (a sync FastAPI route running on a threadpool worker, racing
+  against this engine's own asyncio event-loop thread) -- and found one
+  more instance of it that those fixes didn't actually close.
+- `app/matching/engine.py`'s `on_new_request()` opens with an unconditional
+  prune step -- `self._unmatched = [r for r in self._unmatched if not
+  is_expired(r) and can_ever_be_matched(r, self.vehicle_capacity)]` -- that
+  runs on *every single call*, on this engine's one event-loop thread
+  (`run_forever()`'s own task). But `POST /requests/{id}/cancel`'s
+  `cancel_request()` (`app/router.py`) is a sync route, which Starlette
+  dispatches to a real threadpool worker, and it calls
+  `remove_from_pool()` directly and synchronously from there -- a
+  genuinely different OS thread, with nothing serializing it against
+  whatever this engine's own event-loop thread is doing to
+  `self._unmatched` at that exact moment. Tasks 49/51/53 already closed
+  the races where a cancel lands *during the scoring* of a specific
+  `on_new_request()` call (by rechecking the store right before
+  committing a match); this is a different gap, one level up: the prune
+  step's own `self._unmatched = [...]` is a read-then-write over the
+  *whole pool* that takes real wall-clock time (not one atomic step), and
+  it runs before any of those scoring rechecks even start, for *every*
+  incoming request, not just ones that happen to be scoring against the
+  cancelled request's own id.
+- Confirmed this was real, not theoretical, with a deterministic
+  reproduction before writing any fix (the same "pause mid-call via a
+  monkeypatched function, run the real concurrent call from another
+  thread in that exact window" technique tasks 49/51/53's own tests
+  already use): paused the prune step's `can_ever_be_matched()` check
+  while it was still looking at an unrelated pool member -- *after* it had
+  already decided to keep a separate, real "cancel target" earlier in the
+  same list -- then ran a real `remove_from_pool()` for that cancel
+  target from another thread in that exact window, then let the paused
+  prune step resume into its own reassignment. Pre-fix, the cancel target
+  was back in `self._unmatched` afterward: the prune step's own write,
+  built from a snapshot that pre-dated the removal, landed on top of it
+  and silently undid it, putting a request its own poster already got a
+  200 for cancelling right back into live contention for a future match.
+- This doesn't risk corrupting a stored match on its own -- `on_new_request()`
+  already rechecks the *store* (not this in-memory list) right before ever
+  committing one, so a resurrected-but-actually-cancelled pool entry can
+  still only ever be caught and dropped there, never silently matched for
+  real. But an entry that's never caught that way either (nothing else
+  ever matches it -- a cancelled `RecurringSchedule`, say, which never
+  expires on its own) just sits in this pool, rescored against every
+  future candidate, for the rest of the process's life -- the same
+  unbounded-growth-over-a-real-reachable-path shape as every other
+  `self._unmatched` leak already fixed in this log (tasks 44, 47, 68),
+  just reached by a genuine data race between two real threads instead of
+  a missing check.
+- Fix: a plain `threading.Lock` (`self._unmatched_lock`, not an
+  `asyncio.Lock` -- the hazard is between a real OS thread and this
+  engine's own event-loop thread, the same shape `app/geocoding.py`'s own
+  rate-limit lock from task 30 already guards against for different
+  shared state), held around every read-modify-write of `self._unmatched`:
+  the prune step, both append sites, both remove-and-reinsert sites in the
+  store-recheck/`save_pair_if_both_open` failure paths, the final success
+  `.remove()`, and `remove_from_pool()` itself. No behavior change for the
+  single-threaded case this suite already exercises -- same prune logic,
+  same append/remove calls, just serialized against `remove_from_pool()`'s
+  own real-thread entry point now.
+- Tests: `tests/test_engine.py` adds
+  `test_on_new_request_does_not_resurrect_a_request_cancelled_mid_prune`,
+  the real reproduction above, using real `threading.Thread`s and
+  `threading.Event`s the same way the existing mid-scoring race tests in
+  this file already do. Ran it against the pre-fix code first (temporarily
+  stashing just the `self._unmatched_lock` additions in
+  `app/matching/engine.py`) to confirm it actually fails there -- the
+  cancelled request really did come back in `self._unmatched`, not just
+  that it passes now. Full suite: 240 tests, up from 239, all green; ran
+  the new test (and the full `test_engine.py` module) several times in a
+  row to confirm it isn't flaky now that real threads are involved.
+
 ### 68. Stop every successful match from leaking forever in an unread `engine.matches` queue
 - Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
   both are manual-only, so this morning run went looking for a real bug the
