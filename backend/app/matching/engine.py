@@ -133,16 +133,42 @@ class MatchingEngine:
         self._store = store
         # The real-time pipeline docs/MATCHING_ALGORITHM.md describes:
         # requests trickle in via `incoming` (fed by submit(), drained by
-        # run_forever()), and each resulting match is published to
-        # `matches` for a subscriber -- TASKS.md #6's WebSocket -- to read.
+        # run_forever()), and each resulting match is published to every
+        # subscribe()'d queue -- TASKS.md #6's WebSocket -- to read.
         self.incoming: "asyncio.Queue[RideRequest]" = asyncio.Queue()
-        self.matches: "asyncio.Queue[MatchGroup]" = asyncio.Queue()
-        # Real fan-out for TASKS.md #12: `self.matches` alone only lets one
+        # Real fan-out for TASKS.md #12: a single shared queue only lets one
         # reader ever drain a given match (a second simultaneous WS
         # connection would just starve, per the gap router.py's own
         # docstring used to flag). Each subscribe() call hands out an
-        # independent queue that run_forever() also feeds, so N connected
+        # independent queue that run_forever() feeds, so N connected
         # clients each get a copy of every match, not N-1 of them starving.
+        #
+        # This used to be a single `self.matches` queue, kept alongside
+        # `_subscribers` once task 12 introduced the latter -- but nothing
+        # in this app's actual request path ever reads `self.matches`:
+        # app/router.py's stream_matches() only ever reads from a
+        # subscribe()'d queue (the whole point of task 12's fix), and
+        # app/simulate.py stopped reading it even earlier, once its own
+        # single-global-connection approach turned out to be a real
+        # privacy leak and got replaced with one real WebSocket connection
+        # per posted request (see simulate.py's own docstring). That left
+        # `self.matches` with no consumer anywhere outside this module's
+        # own tests, while run_forever() kept `put()`ing every match onto
+        # it regardless, for the life of the process. Confirmed this was
+        # real, not theoretical, with a live script before this fix: ran
+        # 200 ordinary, compatible request pairs through a real engine with
+        # no WebSocket ever connected (the actual shape of a long-running
+        # deployed process between individual matches, not a contrived
+        # setup) -- `engine.matches.qsize()` came back 200, growing by one
+        # for every match made, exactly the kind of unbounded,
+        # never-collected growth over a real reachable path SCOPE.md's
+        # ~1,000-person real deployment (not a one-off demo process) would
+        # hit for as long as it stayed up. Dropping the dead queue entirely
+        # (not just draining it somewhere) removes the leak at the source;
+        # `subscribe()`'s own per-connection queues are already bounded by
+        # the connection's own lifetime (stream_matches()'s own
+        # unsubscribe() in its `finally`), so there's nothing else here
+        # that grows without a real consumer to match it.
         self._subscribers: list["asyncio.Queue[MatchGroup]"] = []
 
     def match_batch(self, requests: list[RideRequest]) -> list[MatchGroup]:
@@ -469,10 +495,9 @@ class MatchingEngine:
 
     def subscribe(self) -> "asyncio.Queue[MatchGroup]":
         """Registers a new queue that receives a copy of every future match
-        alongside the shared `self.matches` queue -- call this once per
-        WebSocket connection (TASKS.md #12 needs two simultaneous tabs to
-        both see the same match) and unsubscribe() when that connection
-        closes."""
+        -- call this once per WebSocket connection (TASKS.md #12 needs two
+        simultaneous tabs to both see the same match) and unsubscribe()
+        when that connection closes."""
         queue: "asyncio.Queue[MatchGroup]" = asyncio.Queue()
         self._subscribers.append(queue)
         return queue
@@ -483,9 +508,9 @@ class MatchingEngine:
     async def run_forever(self) -> None:
         """Drain `incoming` one request at a time, running each through
         on_new_request() (never a full recompute) and publishing any
-        resulting match to `matches` plus every subscribe()'d queue. Runs
-        until cancelled -- intended to be launched as a background task,
-        e.g. by TASKS.md #6's app startup and by #8's simulator.
+        resulting match to every subscribe()'d queue. Runs until cancelled
+        -- intended to be launched as a background task, e.g. by TASKS.md
+        #6's app startup and by #8's simulator.
 
         on_new_request() failing for one request (e.g. a transient DB
         error from store.save()) must not take the whole loop down -- this
@@ -526,7 +551,6 @@ class MatchingEngine:
                     if current is not None and current.status != RequestStatus.OPEN:
                         continue
                 for match in self.on_new_request(request):
-                    await self.matches.put(match)
                     for subscriber in self._subscribers:
                         await subscriber.put(match)
             except Exception:

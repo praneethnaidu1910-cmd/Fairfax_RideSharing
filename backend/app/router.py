@@ -87,7 +87,8 @@ async def create_request(payload: RideRequestCreate, request: Request) -> RideRe
     request.app.state.store.add(ride_request)
     # Queues onto the engine's real-time pipeline (TASKS.md #5) rather than
     # matching inline -- run_forever() (started at app startup) picks it up
-    # and publishes any match to engine.matches for /matches to stream.
+    # and publishes any match to every subscribe()'d queue for /matches to
+    # stream (stream_matches() below subscribes once per connection).
     await request.app.state.engine.submit(ride_request)
     return to_public(ride_request)
 

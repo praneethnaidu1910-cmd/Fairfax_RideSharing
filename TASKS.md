@@ -61,6 +61,71 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 68. Stop every successful match from leaking forever in an unread `engine.matches` queue
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this morning run went looking for a real bug the
+  same way the last several runs did. Full suite passed clean first
+  (238/238), so I read through the whole backend again and found this one
+  in `app/matching/engine.py`'s `MatchingEngine.__init__`/`run_forever()` --
+  not a crash, a race, or an edge-case input, but an ordinary-path resource
+  leak that's been sitting there since task 12 (back when I only had the
+  localhost-demo version of this project, before SCOPE.md's real-deployment
+  goal existed).
+- `run_forever()` published every match it found to two places: every
+  `subscribe()`'d queue (the real fan-out `WS /matches` actually reads from,
+  since task 12's own fix), and a single `self.matches` queue task 12 kept
+  around "for `test_engine.py` and `simulate.py`'s existing single-
+  subscriber usage." That second part stopped being true without anyone
+  going back to remove the queue it justified: `simulate.py` was rewritten,
+  separately, to open one real WebSocket connection per posted request
+  (its own docstring: the old single-global-connection approach "turned out
+  to be a real, exploitable privacy leak"), so it hasn't touched
+  `engine.matches` directly in a long time. That left `self.matches` with
+  no reader anywhere in the actual running app -- `app/router.py`'s
+  `stream_matches()` only ever reads from a `subscribe()`'d queue, which is
+  the whole point of task 12's own fix -- while `run_forever()` kept
+  `put()`ing every match onto it regardless, for the life of the process.
+  `asyncio.Queue()` has no size limit by default, so nothing ever bounded
+  it or ever will on its own.
+- Confirmed this was real, not theoretical, with a live script before
+  writing any fix: ran 200 ordinary, compatible request pairs through a
+  real `MatchingEngine` with `run_forever()` actually running and no
+  WebSocket ever connected -- the normal shape of a long-running deployed
+  process between individual matches, not a contrived setup.
+  `engine.matches.qsize()` came back 200, growing by exactly one per match,
+  with `engine._subscribers` empty the whole time. SCOPE.md's whole point
+  now is shipping this to the real ~1,000-person community as a process
+  that stays up for real, continuous use, not a demo that gets restarted
+  after every run -- a queue that grows by one for every match ever made,
+  forever, with nothing to ever read or garbage-collect its contents, is
+  exactly the kind of unbounded-growth-over-a-real-reachable-path bug this
+  log already has several entries for (duplicate weekdays, the unpruned
+  `_unmatched` pool), just reached by ordinary, successful matching instead
+  of a crafted bad input.
+- Fix: dropped `self.matches` entirely instead of just draining it
+  somewhere -- it had no real consumer left to preserve. `subscribe()`'s
+  own per-connection queues aren't at risk the same way: each one is
+  already bounded by its own connection's lifetime (`stream_matches()`'s
+  `unsubscribe()` in its own `finally`, from the leak task 57 already
+  closed), so there's nothing else here that grows without a matching
+  consumer. Updated the handful of comments that referenced `self.matches`
+  (`__init__`, `subscribe()`'s docstring, `run_forever()`'s docstring, and
+  one in `app/router.py`'s `create_request()`) to describe the real
+  `subscribe()`-based fan-out instead of the now-removed queue.
+- Tests: `tests/test_engine.py` had three tests asserting directly against
+  `engine.matches` (`test_run_forever_publishes_match_for_two_submitted_requests`,
+  `test_run_forever_broadcasts_match_to_every_subscriber`,
+  `test_run_forever_survives_on_new_request_raising`) -- moved all three
+  onto a `subscribe()`'d queue instead, same assertions otherwise. Added
+  `test_run_forever_does_not_retain_a_match_anywhere_when_nothing_is_subscribed`,
+  the real reproduction above (minus the 200x repeat -- two requests is
+  enough to prove a match is made and not retained anywhere on the engine
+  with zero subscribers). Ran the new test against the pre-fix code first
+  (temporarily stashing `app/matching/engine.py`/`app/router.py`) to
+  confirm it actually fails there (`hasattr(engine, "matches")` is `True`
+  pre-fix), not just that it passes now. Full suite: 239 tests, up from
+  238, all green; coverage unchanged at 99% overall.
+
 ### 67. Stop /new from silently posting a stale pickup/destination when the retry lookup itself fails
 - Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
   both are manual-only, so this morning run went looking for a real bug the
