@@ -705,10 +705,12 @@ def test_match_batch_matches_a_recurring_rider_against_a_one_off_occurrence_week
 @pytest.mark.asyncio
 async def test_run_forever_publishes_match_for_two_submitted_requests():
     # The asyncio.Queue-backed pipeline: submit() feeds `incoming`,
-    # run_forever() drains it via on_new_request() and publishes matches
-    # to `matches` -- the consumer side TASKS.md #6 wires a WebSocket to.
+    # run_forever() drains it via on_new_request() and publishes matches to
+    # every subscribe()'d queue -- the consumer side TASKS.md #6 wires a
+    # WebSocket to.
     engine = MatchingEngine()
     by_rider = {r.rider_id: r for r in _sample_copy()}
+    subscriber = engine.subscribe()
 
     worker = asyncio.create_task(engine.run_forever())
     await engine.submit(by_rider["rider-1"])
@@ -719,9 +721,43 @@ async def test_run_forever_publishes_match_for_two_submitted_requests():
     with contextlib.suppress(asyncio.CancelledError):
         await worker
 
-    assert engine.matches.qsize() == 1
-    match = engine.matches.get_nowait()
+    assert subscriber.qsize() == 1
+    match = subscriber.get_nowait()
     assert set(match.request_ids) == {by_rider["rider-1"].id, by_rider["rider-7"].id}
+
+
+@pytest.mark.asyncio
+async def test_run_forever_does_not_retain_a_match_anywhere_when_nothing_is_subscribed():
+    # run_forever() used to put() every match onto a `self.matches` queue
+    # regardless of whether anything was subscribed to it -- in the actual
+    # app, nothing is: app/router.py's stream_matches() only ever reads
+    # from a subscribe()'d queue, and app/simulate.py reads one real
+    # WebSocket connection per posted request, not this engine attribute
+    # directly. With no consumer anywhere, every match ever made sat in
+    # that queue, growing by one per match, for the life of the process --
+    # a real, unbounded memory leak over SCOPE.md's actual ~1,000-person
+    # deployment (run continuously, not restarted after each match), not a
+    # one-off cost. Confirmed with a live script before this fix: 200
+    # ordinary compatible pairs run through a real engine with no
+    # WebSocket ever connected left `engine.matches.qsize() == 200`.
+    # There's nothing left on the engine to even ask this question of a
+    # bare `match_batch()`/`on_new_request()` call already proves it
+    # doesn't retain anything on its own; this proves the same for the
+    # real run_forever()/subscribe() pipeline, with zero subscribers.
+    engine = MatchingEngine()
+    by_rider = {r.rider_id: r for r in _sample_copy()}
+    assert not hasattr(engine, "matches")
+
+    worker = asyncio.create_task(engine.run_forever())
+    await engine.submit(by_rider["rider-1"])
+    await engine.submit(by_rider["rider-7"])
+    await engine.incoming.join()
+
+    worker.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await worker
+
+    assert engine._subscribers == []
 
 
 @pytest.mark.asyncio
@@ -749,9 +785,6 @@ async def test_run_forever_broadcasts_match_to_every_subscriber():
     match_b = subscriber_b.get_nowait()
     assert set(match_a.request_ids) == {by_rider["rider-1"].id, by_rider["rider-7"].id}
     assert set(match_b.request_ids) == {by_rider["rider-1"].id, by_rider["rider-7"].id}
-    # The pre-existing single-subscriber queue still gets it too -- nothing
-    # about adding subscribe() should regress it.
-    assert engine.matches.qsize() == 1
 
 
 @pytest.mark.asyncio
@@ -767,6 +800,7 @@ async def test_run_forever_survives_on_new_request_raising(monkeypatch):
     # normally on the same still-running worker.
     engine = MatchingEngine()
     by_rider = {r.rider_id: r for r in _sample_copy()}
+    subscriber = engine.subscribe()
 
     original_on_new_request = engine.on_new_request
     calls = {"n": 0}
@@ -790,8 +824,8 @@ async def test_run_forever_survives_on_new_request_raising(monkeypatch):
     with contextlib.suppress(asyncio.CancelledError):
         await worker
 
-    assert engine.matches.qsize() == 1
-    match = engine.matches.get_nowait()
+    assert subscriber.qsize() == 1
+    match = subscriber.get_nowait()
     assert set(match.request_ids) == {by_rider["rider-1"].id, by_rider["rider-7"].id}
 
 
