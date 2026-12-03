@@ -314,6 +314,38 @@ def test_ride_request_create_rejects_a_rider_id_or_contact_made_only_of_invisibl
         RideRequestCreate(**_create_payload(**{field: invisible}))
 
 
+@pytest.mark.parametrize("field", ["rider_id", "contact"])
+@pytest.mark.parametrize(
+    "control_only",
+    [
+        "\x01\x02\x03",  # C0 control characters, none of them whitespace
+        "\x7f",  # DEL
+        "\x01 \x02",  # a real space surrounded by invisible controls
+    ],
+)
+def test_ride_request_create_rejects_a_rider_id_or_contact_made_only_of_control_characters(
+    field, control_only
+):
+    # The invisible-characters fix just above only ever checked Unicode
+    # category Cf (zero-width space, BOM, ...) -- category Cc (the C0/C1
+    # control characters) renders exactly as invisibly in a real browser,
+    # but isn't Cf and (apart from \t\n\r\x0b\x0c) isn't whitespace either,
+    # so none of these were caught by either existing check. Confirmed
+    # this was real, not theoretical: RideRequestCreate(rider_id="\x01\x02\x03",
+    # ..., contact="\x01\x02\x03") validated cleanly and a live POST
+    # /requests with the same payload returned a real 201 before this fix.
+    with pytest.raises(ValidationError):
+        RideRequestCreate(**_create_payload(**{field: control_only}))
+
+
+def test_ride_request_create_keeps_a_real_value_with_an_incidental_control_character():
+    # Same reasoning as the incidental-invisible-character test above --
+    # a real name that happens to carry a stray control character still
+    # has real, visible content, so it's left alone rather than rejected.
+    req = RideRequestCreate(**_create_payload(rider_id="J\x01ohn"))
+    assert req.rider_id == "J\x01ohn"
+
+
 def test_ride_request_create_keeps_incidental_surrounding_whitespace_on_a_real_value():
     # The fix rejects blank-after-stripping input, but doesn't itself
     # strip a value that has real content -- "John" typed with a stray

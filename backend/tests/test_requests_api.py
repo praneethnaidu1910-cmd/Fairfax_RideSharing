@@ -231,6 +231,22 @@ def test_create_request_rejects_a_rider_id_or_contact_made_only_of_invisible_cha
     assert response.status_code == 422
 
 
+def test_create_request_rejects_a_rider_id_or_contact_made_only_of_control_characters():
+    # The invisible-characters fix just above only ever covered Unicode
+    # category Cf (zero-width space, BOM, ...) -- category Cc (the C0/C1
+    # control characters) renders exactly as invisibly in a real browser,
+    # but isn't Cf and (apart from \t\n\r\x0b\x0c) isn't whitespace either,
+    # so it sailed straight past both existing checks. Confirmed this was
+    # real, not theoretical, with a live TestClient call before this fix:
+    # this exact payload returned a real 201, not a 422.
+    payload = _one_off_payload("\x01\x02\x03", FAIRFAX, ALDIE, 120, 30, contact="\x01\x02\x03")
+
+    with TestClient(app) as client:
+        response = client.post("/requests", json=payload)
+
+    assert response.status_code == 422
+
+
 def test_create_request_rejects_a_nul_character_in_rider_id_or_contact():
     # A NUL byte ("\u0000") is a perfectly ordinary JSON string character
     # -- neither empty nor whitespace, so neither fix above catches it --

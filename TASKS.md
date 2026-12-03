@@ -61,6 +61,69 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 71. Reject a rider_id/contact/report-reason made only of control characters, not just Cf-category invisible ones
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this evening run went looking for a real bug the
+  same way the last several runs did. Full suite passed clean first
+  (241/241), and I read through essentially the entire backend again
+  (schemas, store, privacy, retention, reports, geo, geocoding, the
+  matching engine/scoring/bucketing, router, web, both templates, both
+  static JS files, the migrations, sample_data, simulate.py) without
+  finding anything new in any of that -- so I went back to task 58's own
+  fix in `app/schemas.py`'s `_reject_blank()` and asked whether it actually
+  covers every Unicode category that renders as nothing, or just the one
+  category that bug happened to be reported with.
+- Task 58 made `_reject_blank()` reject a rider_id/contact/report-reason
+  made up of nothing but whitespace or Unicode category Cf (zero-width
+  space, the BOM, the joiner/non-joiner, the directional marks) -- every
+  one of those is "designed to render as nothing," which is exactly why
+  that fix closed the gap it closed. But category Cc -- the C0/C1 control
+  characters, e.g. U+0001-U+0008, U+000B-U+001F, U+007F, U+0080-U+009F --
+  renders exactly as invisibly in a real browser, and the fix never
+  checked for it: none of those characters are `isspace()` (only the
+  whitespace-shaped controls `\t\n\r\x0b\x0c` are, and those were already
+  caught), and none of them are category Cf either, so they sailed
+  straight through the same check task 58 wrote to catch this whole class
+  of input. Confirmed this was real, not theoretical, with a live
+  TestClient call before writing any fix: `POST /requests` with
+  `rider_id="\x01\x02\x03"` and `contact="\x01\x02\x03"` (three ordinary
+  C0 control characters, no NUL byte involved) validated cleanly through
+  `_reject_blank()` and returned a real `201`, not the `422` this
+  function's whole job is to produce for exactly this shape of input --
+  the identical "Matched! Your ride partner, :" blank-name gap task 58
+  already fixed once, just reached through a different invisible Unicode
+  category than the one that bug report happened to name.
+- Fix: `_reject_blank()` now rejects a value where every character is
+  whitespace or Unicode category Cf *or Cc*, instead of just Cf. Still
+  deliberately narrow and still doesn't strip or normalize anything -- a
+  real value that merely contains an incidental control character
+  alongside real content (e.g. a stray control byte pasted into the
+  middle of a name) is left exactly as typed, same stance this function
+  already takes on incidental whitespace and incidental Cf characters.
+  U+0000 (NUL) is itself category Cc, so an all-NUL value now gets caught
+  here too, ahead of `_reject_nul()` -- harmless overlap, since
+  `_reject_nul()` still does the separate job this new check doesn't
+  touch: catching a NUL mixed into otherwise-real content ("John\x00doe"),
+  which isn't "every character is blank" and so wouldn't be caught here.
+- Tests: `tests/test_schemas.py` adds
+  `test_ride_request_create_rejects_a_rider_id_or_contact_made_only_of_control_characters`
+  (three control-only payloads, both fields, directly against
+  `RideRequestCreate`) and
+  `test_ride_request_create_keeps_a_real_value_with_an_incidental_control_character`
+  (a real value with one incidental control character isn't over-rejected,
+  mirroring task 58's own equivalent test for Cf characters).
+  `tests/test_requests_api.py` adds
+  `test_create_request_rejects_a_rider_id_or_contact_made_only_of_control_characters`,
+  the real `POST /requests` reproduction above. `tests/test_reports.py`
+  adds `test_post_report_with_a_reason_made_only_of_control_characters_is_rejected`,
+  the same shape through `POST /requests/{id}/report`. Ran all eight
+  (parametrized) new rejection cases against the pre-fix code first
+  (temporarily stashing just `app/schemas.py`) to confirm they actually
+  fail there -- a real `201` instead of `422` on every one of them, not
+  just that they pass now; the "keeps a real value" test correctly passed
+  both before and after, confirming this isn't over-rejecting. Full suite:
+  250 tests, up from 241, all green.
+
 ### 70. Stop /browse from showing a recurring request's weekdays as a raw Python list of integers
 - Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
   both are manual-only, so this morning run went looking for a real bug the
