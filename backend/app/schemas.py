@@ -36,8 +36,31 @@ def _reject_blank(value: str) -> str:
     rider_id="\\u200b\\u200b\\u200b" (three zero-width spaces) and
     contact="\\ufeff\\u200c" validated cleanly and returned a real 201 --
     `value.strip()` doesn't remove either character, so neither looked
-    blank to this check, even though both display as nothing."""
-    if all(character.isspace() or unicodedata.category(character) == "Cf" for character in value):
+    blank to this check, even though both display as nothing.
+
+    That same "designed to render as nothing" reasoning also covers
+    category Cc (the C0/C1 control characters, e.g. U+0001-U+0008,
+    U+000B-U+001F, U+007F, U+0080-U+009F) -- the fix above only ever
+    checked for Cf, not Cc, so a rider_id/contact made up of nothing but
+    these was still missed: none of them are `isspace()` (only the
+    whitespace-shaped controls \\t\\n\\r\\x0b\\x0c are, and those are
+    already caught above) and none are category Cf, so the original check
+    let them straight through. Confirmed this was real, not theoretical,
+    with a live TestClient call before this fix: POST /requests with
+    rider_id="\\x01\\x02\\x03" and contact="\\x01\\x02\\x03" validated
+    cleanly and returned a real 201 -- a browser renders a C0 control
+    character as nothing, same as a zero-width space, so the matched
+    counterpart's reveal would show the exact "Matched! Your ride partner,
+    :" blank-name gap this function already exists to prevent, just
+    reached with a different invisible Unicode category. U+0000 (NUL) is
+    also Cc and gets caught by this same check now, ahead of
+    _reject_nul() below -- harmless overlap, since _reject_nul() still
+    does the separate job of catching a NUL mixed into otherwise-real
+    content, which this all-characters check doesn't touch."""
+    if all(
+        character.isspace() or unicodedata.category(character) in ("Cf", "Cc")
+        for character in value
+    ):
         raise ValueError("must not be empty, whitespace-only, or made up of invisible characters")
     return value
 
