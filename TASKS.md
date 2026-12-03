@@ -61,6 +61,56 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 70. Stop /browse from showing a recurring request's weekdays as a raw Python list of integers
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this morning run went looking for a real bug the
+  same way the last several runs did. Full suite passed clean first
+  (240/240), and a long re-read of the matching engine, scoring, store,
+  retention, privacy, router, and the frontend JS (all the usual places
+  recent runs have found real bugs) didn't turn up anything new there --
+  so I widened the search to the templates themselves and found a genuine
+  inconsistency between the two places this app renders `weekdays`.
+- `app/templates/new_request.html` (the posting form) already solved this
+  exact problem for its own weekday checkboxes: `{% set day_names =
+  ["Mon", "Tue", ...] %}` maps the 0-6 (Monday=0) convention
+  `RecurringSchedule.weekdays` actually uses to something a person reads
+  without having to know that convention exists. But
+  `app/templates/browse.html` -- the page SCOPE.md's own "privacy-safe
+  browsing" MVP item is about, the one a real stranger actually reads to
+  decide whether a recurring commuter's days line up with their own --
+  just interpolated `{{ r.schedule.weekdays }}` directly, rendering
+  Jinja's default `str()` of the raw Python list. Confirmed real, not
+  theoretical, with a live TestClient call before this fix: posting a
+  recurring request with `weekdays=["0","2","4"]` and reading `/browse`'s
+  own response text back showed the literal substring "Recurring: days
+  [0, 2, 4], 08:45:00 - 09:45:00" -- meaningless to a real person without
+  reading this app's own source to learn that 0 means Monday, not Sunday
+  (a very common alternate convention plenty of people would guess
+  instead). For an app whose whole point is a real ~1,000-person community
+  reading this exact list to find a compatible ride (SCOPE.md), showing a
+  developer-facing list literal instead of day names is a real, if
+  smaller, instance of the same "a real reader sees something misleading"
+  shape as the invisible-rider_id/contact fixes already in this log, not
+  just unpolished formatting.
+- Fix: `browse.html` now reuses the same `day_names` list `new_request.html`
+  already defines, mapped over `r.schedule.weekdays` with a `{% for %}`
+  loop joined by ", " -- same convention, same mapping, now rendered
+  consistently in the one other place this app shows weekdays to a human.
+  Left the time-of-day fields (`08:45:00` instead of a trimmed `08:45`)
+  and everything else on this page untouched -- a `datetime.time`'s own
+  `str()` is at least unambiguous once read, not actively misleading the
+  way a bare list of 0-indexed integers is, so that's a separate, smaller
+  polish item, not this fix's scope.
+- Tests: `tests/test_web_frontend.py` adds
+  `test_browse_page_shows_recurring_weekdays_as_day_names_not_raw_integers`
+  (the real reproduction above, through the actual `POST /new` ->
+  `GET /browse` flow), asserting the rendered page contains "Mon, Wed,
+  Fri" and not the literal "[0, 2, 4]". Ran it against the pre-fix
+  template first (temporarily stashing just `app/templates/browse.html`)
+  to confirm it actually fails there -- the raw-list substring really was
+  in the response, not just that the new assertion passes now. Full
+  suite: 241 tests, up from 240, all green.
+
 ### 69. Stop a concurrent cancel from getting silently undone by `on_new_request()`'s own prune step
 - Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
   both are manual-only, so this evening run went looking for a real bug the

@@ -5,6 +5,7 @@
 {% if not requests %}
 <p>No open requests yet -- <a href="/new">post one</a>.</p>
 {% endif %}
+{% set day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] %}
 {% for r in requests %}
 <div class="request-card">
   <div class="status">{{ r.status.value }}</div>
@@ -13,7 +14,7 @@
   {% if r.schedule.earliest_departure is defined %}
   <div>{{ r.schedule.earliest_departure }} - {{ r.schedule.latest_departure }}</div>
   {% else %}
-  <div>Recurring: days {{ r.schedule.weekdays }}, {{ r.schedule.earliest_departure_time }} - {{ r.schedule.latest_departure_time }}</div>
+  <div>Recurring: days {% for day in r.schedule.weekdays %}{{ day_names[day] }}{% if not loop.last %}, {% endif %}{% endfor %}, {{ r.schedule.earliest_departure_time }} - {{ r.schedule.latest_departure_time }}</div>
   {% endif %}
 </div>
 {% endfor %}
