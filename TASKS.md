@@ -61,6 +61,74 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 72. Stop POST /requests from blocking every other request and every match on the one event loop while its own DB write is slow
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this morning run went looking for a real bug the
+  same way the last several runs did. Full suite passed clean first
+  (250/250), and I read through essentially the entire backend again before
+  finding this one in `app/router.py`'s `create_request()` -- not a crash,
+  a race over shared mutable state, or a malicious-input edge case like
+  most of the recent entries in this log, but an ordinary-path performance
+  bug that directly undercuts this project's own stated reason for being
+  real-time at all.
+- `create_request()` is `async def` (it has to `await engine.submit()`),
+  but it called `store.add()` -- a synchronous, blocking Postgres write via
+  psycopg2/SQLAlchemy, neither of which is async -- directly, with nothing
+  handing that call off to a thread. Every *other* route in this same file
+  that touches the store (`list_requests`, `get_request`, `cancel_request`,
+  `report_request`) is a plain `def`, which Starlette already dispatches to
+  its own threadpool worker for exactly this reason -- this route was the
+  one place that pattern wasn't followed, and the one place it actually
+  mattered, since it's `async def` and therefore runs straight on this
+  process's one asyncio event loop. That's the same event loop
+  `engine.run_forever()` runs the real-time matching pipeline on (TASKS.md
+  #5) and every open `/matches` WebSocket's own message-forwarding loop
+  runs on (`stream_matches()`, same file) -- so a slow-but-entirely-
+  ordinary write (a loaded Postgres instance, real network latency,
+  nothing malicious or even unusual under SCOPE.md's actual
+  ~1,000-person-deployment traffic, the literal thing this run is supposed
+  to ship toward) blocked *every other coroutine in the process* for that
+  write's whole duration: no other request could be served, and no match
+  for anyone else could be found or delivered, until it finished.
+- Confirmed this was real, not theoretical, with a live script before
+  writing any fix: monkeypatched `RequestStore.add()` to sleep for 1.5s on
+  one specific POST, then -- 0.3s into that sleep, issued from the same
+  process's event loop via a second connection -- posted two other,
+  perfectly ordinary and mutually compatible requests. Those two didn't
+  even start being handled until the full 1.5s blocking call finished:
+  the calling coroutine's own `await asyncio.sleep(0.3)` (running
+  concurrently, on the same loop, doing nothing related to the slow
+  request at all) didn't come back until 1.5s had passed, not 0.3s --
+  direct proof the whole loop was frozen, not just the one slow request.
+  Directly contradicts docs/MATCHING_ALGORITHM.md's own stated point of
+  this pipeline ("this is the detail that proves 'real-time,' not
+  polling").
+- Fix: wrapped the `store.add()` call in `asyncio.to_thread()` instead of
+  calling it directly -- the same "hand blocking I/O to a thread instead of
+  the event loop" treatment Starlette already gives every sync `def` route
+  in this file for free, just applied explicitly here since this one route
+  has to stay `async def` for the `engine.submit()` call right after it.
+  No other change: the write itself, its ordering relative to
+  `engine.submit()`, and the response shape are all untouched.
+- Tests: `tests/test_requests_api.py` adds
+  `test_create_request_does_not_block_the_event_loop_while_store_add_is_slow`,
+  the real reproduction above, run directly against the real ASGI app (via
+  `httpx.AsyncClient`/`ASGITransport` and the app's own lifespan, not just
+  calling `create_request()` in isolation, since the bug is specifically
+  about one route's blocking call starving every other coroutine sharing
+  the same loop). Asserts the *timing signal* that actually distinguishes
+  "the loop stayed responsive" from "this call froze it" -- how long the
+  test's own unrelated `asyncio.sleep(0.3)` concurrently in flight on the
+  same loop actually took to return -- not just how long the two fast
+  requests took once the loop was free again, which (confirmed by first
+  getting this test wrong) stays fast either way, since by the time the
+  thread is freed at all, the slow write has usually already finished too.
+  Ran it against the pre-fix code first (temporarily stashing just
+  `app/router.py`) to confirm it actually fails there -- the sleep came
+  back ~1.5s in, not ~0.3s, not just that it passes now. Ran it five times
+  in a row post-fix to confirm it isn't flaky. Full suite: 251 tests, up
+  from 250, all green.
+
 ### 71. Reject a rider_id/contact/report-reason made only of control characters, not just Cf-category invisible ones
 - Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
   both are manual-only, so this evening run went looking for a real bug the
