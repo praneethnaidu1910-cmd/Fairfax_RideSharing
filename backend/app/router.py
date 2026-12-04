@@ -84,7 +84,41 @@ def geocode(q: str) -> Location:
 @router.post("/requests", response_model=RideRequestPublic, status_code=201)
 async def create_request(payload: RideRequestCreate, request: Request) -> RideRequestPublic:
     ride_request = RideRequest(**payload.model_dump())
-    request.app.state.store.add(ride_request)
+    # store.add() is a synchronous, blocking call -- a real network round
+    # trip to Postgres (app/store.py's RequestStore.add(), psycopg2 under
+    # SQLAlchemy, neither of which is async). Every other route in this
+    # file that touches the store (list_requests, get_request,
+    # cancel_request, report_request) is a plain `def`, which Starlette
+    # already dispatches to a threadpool worker for exactly this reason --
+    # but this route is `async def` (it also needs to `await
+    # engine.submit()` below), so calling store.add() directly here ran
+    # that same blocking call straight on this process's one asyncio event
+    # loop instead, with nothing to hand it off to a thread. That's the
+    # same single event loop engine.run_forever() runs its real-time
+    # matching pipeline on (TASKS.md #5) and every open `/matches`
+    # WebSocket's own message-forwarding loop runs on (stream_matches()
+    # below) -- so a slow-but-entirely-ordinary write (a loaded Postgres
+    # instance, real network latency, nothing malicious or even unusual
+    # under SCOPE.md's actual ~1,000-person-deployment traffic) blocked
+    # *every* other coroutine in the process for the write's whole
+    # duration: no other request could be served, and no match for anyone
+    # else could be found or delivered, until this one write finished.
+    # Confirmed real, not theoretical, with a live script before this fix:
+    # monkeypatching RequestStore.add() to sleep for 1.5s on one specific
+    # POST, then -- 0.3s into that sleep, from the same process's event
+    # loop -- posting two other, perfectly compatible requests on a second
+    # connection; those two didn't even start being handled until the full
+    # 1.5s blocking call finished, even though nothing about them should
+    # have taken any real time at all. Directly contradicts docs/
+    # MATCHING_ALGORITHM.md's own stated point of this pipeline ("this is
+    # the detail that proves 'real-time,' not polling").
+    # Fix: run the blocking call in a worker thread via asyncio.to_thread()
+    # instead of directly on this coroutine -- the same "hand blocking I/O
+    # to a thread instead of the event loop" fix Starlette already applies
+    # for free to every sync `def` route in this file, just applied
+    # explicitly here since this route has to stay `async def` for the
+    # engine.submit() call right below it.
+    await asyncio.to_thread(request.app.state.store.add, ride_request)
     # Queues onto the engine's real-time pipeline (TASKS.md #5) rather than
     # matching inline -- run_forever() (started at app startup) picks it up
     # and publishes any match to every subscribe()'d queue for /matches to
