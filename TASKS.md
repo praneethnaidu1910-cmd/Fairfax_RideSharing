@@ -61,6 +61,77 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 74. Stop a slow-but-real reveal fetch from losing to my own status poll's generic "reload" fallback
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this evening run went looking for a real bug the
+  same way the last several runs did. Full suite passed clean first
+  (251/251), and I read through essentially the entire backend again
+  without finding anything new -- so I went back to `app/static/live.js`,
+  the one file `pytest` can never exercise at all, and looked hard at what
+  task 73 (this morning) had just added to it: a 5-second status poll
+  running *alongside* `renderMatch()`'s own WebSocket-driven reveal fetch,
+  not instead of it. Two independent paths racing to the same `settled`
+  flag and the same `waitingMessage` text is exactly the shape every other
+  concurrency bug in this log has had, so I asked whether they could ever
+  actually conflict.
+- They can. `fetchReveal()` (task 65) retries a failed reveal fetch up to 5
+  times, a second apart -- a deliberate, real amount of wall-clock time to
+  ride out a transient failure instead of giving up on the first blip. But
+  `pollOwnStatus()` (task 73) checks this same request's own status every
+  `STATUS_POLL_INTERVAL_MS` (5000ms) regardless of what the socket path is
+  doing, and the moment it sees `"matched"` it sets `settled = true` and
+  writes its own generic "You've been matched -- reload this page to see
+  your ride partner's details" message -- *before* `renderMatch()`'s own
+  `fetchReveal()` call (started earlier, by the real `MatchGroup` event)
+  has necessarily finished retrying. `renderMatch()` used to check `if
+  (settled) return;` the instant its own `await fetchReveal(...)` resolved
+  -- so if the poll won that race, the real, successfully-fetched reveal
+  data was just thrown away, even though it had already arrived and was
+  strictly better than the fallback message telling the rider to go reload
+  for it.
+- Confirmed this was real, not theoretical, with a live headless-Chromium
+  (Playwright) script against a running server, same tool/technique tasks
+  60-62/65/67/73 already use for this exact file: opened `/mine/<id>` for
+  rider A, stubbed the `GET /requests/<B>?viewer_request_id=` call this
+  page makes once matched to fail with a transient 503 for its first four
+  attempts (each answered after a short delay) and succeed on the fifth,
+  then posted a real compatible rider B shortly after page load so the
+  match (and the first failing reveal-fetch attempt) happened almost
+  immediately. The timing landed exactly as designed: the status poll's
+  first check (t=5090ms) saw `"matched"` and wrote the generic fallback
+  message while the 5th, successful reveal-fetch attempt was still in
+  flight (it landed at t=5598ms) -- and that successful fetch's own data
+  was silently dropped, leaving the page stuck on "reload to see your ride
+  partner's details" forever, with `#reveal-box` never un-hidden, even
+  though the real reveal had, by then, actually arrived.
+- Fix: `renderMatch()` no longer checks `settled` before rendering a
+  *successful* fetch -- a real reveal is always rendered the moment it
+  arrives, overriding the poll's own generic message if that happened to
+  land first, since there's nothing a genuine match could still be
+  conflicting with (a cancel can only ever happen to a still-`OPEN`
+  request, so a request that's genuinely matched can never later read
+  `"cancelled"`/`"expired"` out from under this page). The `settled` check
+  stays exactly where it was for the *failure* branch (every retry
+  genuinely exhausted) -- that generic "couldn't load" message still
+  shouldn't override a message the poll already settled on, same as
+  before.
+- Re-ran the exact reproduction above against the fixed code: the generic
+  fallback still appears first (t=5090ms, same as before -- the poll's own
+  behavior is untouched), but the real reveal now correctly supersedes it
+  the moment the 5th attempt lands (t=5847ms: `#reveal-box` un-hidden,
+  "Matched! Your ride partner, race-rider-B:"), and stays that way for the
+  rest of the run. Separately re-ran two more live scripts to confirm
+  nothing else moved: an ordinary first-attempt-succeeds match still
+  renders in well under a second with no reliance on the poll at all, and
+  a reveal fetch that genuinely never succeeds (every attempt fails) still
+  shows the honest "couldn't load your ride partner's details -- reload"
+  message, unchanged from task 65's own behavior.
+- No backend change -- this is a pure `app/static/live.js` fix, verified
+  the same way the root README's task #12 section already establishes as
+  this repo's way of checking frontend-only behavior no backend test can
+  reach. Full backend suite (`pytest`, 251 tests) reruns clean, unchanged
+  by this fix, since nothing here touches `app/*.py`.
+
 ### 73. Stop /mine/{id} from sitting on "Waiting for a match..." forever after I cancel my own request (or it expires) from somewhere else
 - Not a numbered "Up next" item -- both items on that list are manual-only,
   so this morning run went looking for a real bug the same way the last
