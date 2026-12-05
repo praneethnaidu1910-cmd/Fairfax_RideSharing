@@ -71,17 +71,22 @@
     return null;
   }
 
-  socket.addEventListener("message", async (event) => {
-    const match = JSON.parse(event.data);
-    if (!match.request_ids.includes(myId)) {
-      return; // belt-and-suspenders -- the server already filters this
-    }
+  // Whether this page has already settled into a final, rendered state
+  // (matched, cancelled, expired) -- checked by the status poll below so
+  // it stops once there's nothing left to detect, and so it never
+  // overwrites a real match render with a generic "reload" fallback if it
+  // happens to fire in the same window as a genuine MatchGroup event.
+  let settled = false;
 
-    const counterpartId = match.request_ids.find((id) => id !== myId);
+  async function renderMatch(counterpartId) {
     const counterpart = await fetchReveal(counterpartId);
+    if (settled) {
+      return;
+    }
     if (!counterpart) {
       waitingMessage.textContent =
         "You've been matched, but we couldn't load your ride partner's details -- reload this page to see them.";
+      settled = true;
       return;
     }
 
@@ -103,5 +108,79 @@
     addRevealItem("Pickup", counterpart.origin.lat + ", " + counterpart.origin.lng);
     addRevealItem("Dropoff", counterpart.destination.lat + ", " + counterpart.destination.lng);
     revealBox.replaceChildren(list);
+    settled = true;
+  }
+
+  socket.addEventListener("message", async (event) => {
+    const match = JSON.parse(event.data);
+    if (!match.request_ids.includes(myId)) {
+      return; // belt-and-suspenders -- the server already filters this
+    }
+    const counterpartId = match.request_ids.find((id) => id !== myId);
+    await renderMatch(counterpartId);
   });
+
+  // The socket above only ever carries a MatchGroup -- it has no way to
+  // tell this page about a *cancellation* or an *expiry*, since neither
+  // one is a match. Before this fix, cancelling this exact request (TASKS.md
+  // #15) from anywhere other than this open tab -- another tab, another
+  // device, a plain curl call, all perfectly ordinary given SCOPE.md's
+  // open-join/no-login model -- left this page reading "Waiting for a
+  // match... this page updates itself, no need to reload" forever, even
+  // though the request had just become permanently unmatchable and a
+  // plain reload of this exact URL would immediately show the real
+  // "You cancelled this request" message (app/web.py's my_request_status()
+  // already renders that correctly from a fresh load -- this page's own
+  // *live* half just never learned about it). An expired one-off window
+  // (TASKS.md #14) has the identical gap for the identical reason: it's
+  // also a status change with no MatchGroup to carry it. Confirmed this
+  // was real, not theoretical, with a live headless-Chromium script
+  // against a running server: opened /mine/<id> with the request still
+  // open, cancelled that same id from a separate connection, and the open
+  // tab's own waiting-message element still read the original "no need to
+  // reload" text three seconds later -- reloading the same URL correctly
+  // showed the cancelled message immediately.
+  //
+  // Fix: poll this page's own status (GET /requests/{id}, the same
+  // already-public, coarse endpoint GET /browse uses -- no new backend
+  // route) every STATUS_POLL_INTERVAL_MS while still waiting, and update
+  // the message the moment it's no longer "open". A "matched" status seen
+  // here (rather than via the socket) has no counterpart id to fetch a
+  // reveal with -- GET /requests/{id} deliberately never exposes
+  // matched_with to anyone but the matched counterpart themselves
+  // (app/router.py's get_request()) -- so that case falls back to asking
+  // for a reload, the same honest fallback fetchReveal() already uses when
+  // every retry of the real reveal fetch fails.
+  const STATUS_POLL_INTERVAL_MS = 5000;
+
+  async function pollOwnStatus() {
+    while (!settled) {
+      await new Promise((resolve) => setTimeout(resolve, STATUS_POLL_INTERVAL_MS));
+      if (settled) {
+        return;
+      }
+      let status;
+      try {
+        const response = await fetch("/requests/" + myId);
+        if (!response.ok) {
+          continue;
+        }
+        status = (await response.json()).status;
+      } catch (err) {
+        continue;
+      }
+      if (status === "cancelled") {
+        waitingMessage.textContent = "You cancelled this request -- it won't be matched.";
+        settled = true;
+      } else if (status === "expired") {
+        waitingMessage.textContent = "This request's window has passed -- it won't be matched.";
+        settled = true;
+      } else if (status === "matched") {
+        waitingMessage.textContent =
+          "You've been matched -- reload this page to see your ride partner's details.";
+        settled = true;
+      }
+    }
+  }
+  pollOwnStatus();
 })();
