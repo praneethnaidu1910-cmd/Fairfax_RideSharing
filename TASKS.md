@@ -61,6 +61,69 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 73. Stop /mine/{id} from sitting on "Waiting for a match..." forever after I cancel my own request (or it expires) from somewhere else
+- Not a numbered "Up next" item -- both items on that list are manual-only,
+  so this morning run went looking for a real bug the same way the last
+  several runs did. Full suite passed clean first (251/251), and I read
+  through essentially the entire backend (every module under `app/`, the
+  templates, both static JS files, the migrations, the dispatch
+  side-module, sample_data.py, simulate.py) without finding anything new
+  there -- so I went back to `app/static/live.js`, the one file `pytest`
+  can never exercise at all (no browser, no JS test runner in this
+  sandbox, same posture tasks 60-62/65/67 and the root README's #12
+  section already describe), and looked at what it *doesn't* react to,
+  not just what it does.
+- `live.js`'s whole job is keeping `/mine/<id>` honest without a reload --
+  it opens a WebSocket and updates the page the moment a `MatchGroup`
+  arrives. But a `MatchGroup` is the *only* thing it ever listens for, and
+  there are two other ways this exact request can stop being "waiting for
+  a match" that never produce one: I cancel it myself (TASKS.md #15) from
+  a different tab, a different device, or a plain curl call -- all
+  perfectly ordinary under SCOPE.md's open-join/no-login model -- or its
+  one-off window simply passes (TASKS.md #14). Either way, the request
+  just became permanently unmatchable, but the open tab has no way to
+  learn that: it just sits on "Waiting for a match... this page updates
+  itself, no need to reload" forever, which is now actively false, even
+  though reloading that exact URL (`my_request_status()`, `app/web.py`)
+  immediately shows the real cancelled/expired message. Confirmed this was
+  real, not theoretical, with a live headless-Chromium (Playwright,
+  Node's, same tool/technique tasks 60-62/65/67 already use for this
+  file) script against a running server: opened `/mine/<id>` while the
+  request was still open, cancelled that same id from a separate
+  connection, and the open tab's own waiting-message element still read
+  the original text three seconds later -- reloading the same URL
+  correctly showed "You cancelled this request" right away. Ran the same
+  shape of reproduction for expiry (a window that passes a couple seconds
+  after the page loads): identical gap, identical silent staleness.
+- Fix: `live.js` now also polls this page's own status --
+  `GET /requests/{id}`, the same already-public, coarse endpoint
+  `GET /browse` already calls, no new backend route -- every 5 seconds
+  while still waiting, and updates the message the moment it's no longer
+  `open`. A `matched` status caught this way (instead of via the socket,
+  which should almost always get there first -- same event-loop hop as
+  the `POST` that caused it) has no counterpart id to fetch a reveal with:
+  `GET /requests/{id}` deliberately never hands out `matched_with` to
+  anyone but the matched counterpart themselves (`app/router.py`'s
+  `get_request()`, the privacy fix several tasks back), so that case
+  falls back to asking for a reload -- the same honest fallback
+  `fetchReveal()` already uses when every retry of the real reveal fetch
+  fails (task 65). Factored the actual match-rendering code out into its
+  own `renderMatch()` so both the socket handler and the poll loop share
+  it, with a `settled` flag so the poll loop stops once anything (a real
+  match, a cancel, an expiry) has already resolved the page, and so it can
+  never clobber a real match render with the generic "reload" fallback if
+  it happens to fire in that same window.
+- Re-ran the exact cancellation and expiry reproductions above against the
+  fixed code: both now update the open tab's own message within one poll
+  interval, with no reload. Separately re-ran an ordinary two-rider match
+  through the same live script to confirm the common, already-working
+  path is unaffected -- the websocket still delivers the match and renders
+  the reveal immediately, not delayed by the new 5-second poll.
+- No backend change -- this is a pure `app/static/live.js` fix; nothing
+  about `GET /requests/{id}`'s existing shape needed to change for this.
+  Full backend suite (`pytest`, 251 tests) reruns clean, unchanged by this
+  fix, since nothing here touches `app/*.py`.
+
 ### 72. Stop POST /requests from blocking every other request and every match on the one event loop while its own DB write is slow
 - Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
   both are manual-only, so this morning run went looking for a real bug the
