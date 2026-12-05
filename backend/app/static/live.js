@@ -80,16 +80,39 @@
 
   async function renderMatch(counterpartId) {
     const counterpart = await fetchReveal(counterpartId);
-    if (settled) {
-      return;
-    }
     if (!counterpart) {
+      // Don't overwrite a message pollOwnStatus() already settled on
+      // (e.g. its own "reload to see your ride partner's details"
+      // fallback for this exact match, set while this fetch was still
+      // retrying) with this strictly-less-useful "couldn't load" message.
+      if (settled) {
+        return;
+      }
       waitingMessage.textContent =
         "You've been matched, but we couldn't load your ride partner's details -- reload this page to see them.";
       settled = true;
       return;
     }
 
+    // A real, successfully-fetched reveal always wins, even if
+    // pollOwnStatus() already settled this page on its own generic
+    // "reload to see details" fallback in the meantime -- that fallback
+    // only exists because *this* fetch hadn't resolved yet when the poll
+    // last checked (STATUS_POLL_INTERVAL_MS can fire while fetchReveal()
+    // is still mid-retry), and there's nothing else this data could be
+    // wrongly clobbering: a genuine match is terminal (cancel_request()
+    // only ever cancels an OPEN request), so the poll can never settle
+    // this page on a *conflicting* status after a real match already
+    // happened. Confirmed real, not theoretical, with a live script
+    // before this fix: a reveal fetch that needed a few retries (a
+    // transient failure, same shape task 65 already handles) sometimes
+    // didn't resolve until just after the 5-second status poll had
+    // already fired and settled this page on the generic fallback
+    // message -- the real, by-then-successfully-fetched reveal was
+    // silently discarded by the `if (settled) return` that used to sit
+    // here, leaving the rider stuck being told to reload even though the
+    // real data had already arrived and this page could have shown it
+    // directly, the exact thing task 65's retry logic exists to avoid.
     waitingMessage.textContent = "Matched! Your ride partner, " + counterpart.rider_id + ":";
     revealBox.hidden = false;
     // Built with textContent, not innerHTML -- counterpart.contact/rider_id
