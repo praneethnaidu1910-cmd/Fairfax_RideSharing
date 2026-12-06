@@ -61,6 +61,53 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 75. Stop the report store from quietly opening its own second Postgres connection pool
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this morning run went looking for a real bug the
+  same way the last several runs did. Full suite passed clean first
+  (251/251). I had a fork read through the backend modules and more of this
+  file's own "Done" history than I'd re-read myself this run, specifically
+  to rule out anything already covered before I trusted a candidate -- it
+  came back with this one, in `app/main.py`'s `lifespan()`, and I verified
+  it myself before touching anything.
+- `app/db.py`'s `make_session_factory()` builds a brand-new SQLAlchemy
+  `Engine` on every call, on purpose -- its own docstring says so, because
+  some tests need to simulate a process restart with nothing shared between
+  two stores. But `lifespan()` was calling it *twice* in the one place that
+  isn't a test: once for `RequestStore` (line 34) and a second, separate
+  time for `ReportStore` (line 40), even though both are just two ORM
+  tables (`ride_requests`, `abuse_reports`) in the exact same database, with
+  nothing about either store that needs its own engine. Every SQLAlchemy
+  `Engine` owns its own connection pool (`pool_size=5` + `max_overflow=10`
+  by default), so this one process was quietly claiming up to 30
+  simultaneous real Postgres connections where 15 would've done the same
+  job -- and that multiplies again with more than one uvicorn worker.
+  Confirmed real, not just a reading of the docstring, with a live
+  `TestClient(app)` run (which runs the real `lifespan()`):
+  `app.state.session_factory.kw['bind'] is app.state.report_store._session_factory.kw['bind']`
+  came back `False`, with two distinct `Engine` objects at two different
+  ids, each already holding its own `pool_size=5`/`max_overflow=10` pool,
+  for the same `postgresql+psycopg2://.../fairfax_ridesharing_test` URL.
+  Directly relevant to task 13's actual deployment goal -- a real hosted
+  Postgres tier (including common free/hobby ones) caps total connections
+  fairly low, and this app was claiming double what it needs for no
+  functional reason.
+- Fix: `lifespan()` now passes the `session_factory` it already built for
+  `RequestStore` straight into `ReportStore(session_factory)` instead of
+  calling `make_session_factory()` a second time. `ReportStore.__init__`
+  just stores whatever `sessionmaker` it's handed and opens its own
+  `with self._session_factory() as session:` block per call, same as
+  `RequestStore` already does -- sharing one factory/engine between the two
+  has no behavioral effect beyond pool sizing, since neither store holds a
+  session open across calls or depends on the other's session state.
+- Tests: `tests/test_main.py` adds
+  `test_lifespan_gives_the_report_store_the_same_session_factory_as_the_request_store`,
+  asserting `app.state.report_store._session_factory is
+  app.state.session_factory` through a real `TestClient(app)` lifespan run.
+  Ran it against the pre-fix code first to confirm it actually fails there
+  (it did -- two distinct `sessionmaker`/`Engine` objects, not just that it
+  passes now). Full suite: 252 tests, up from 251, all green.
+
 ### 74. Stop a slow-but-real reveal fetch from losing to my own status poll's generic "reload" fallback
 - Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
   both are manual-only, so this evening run went looking for a real bug the
