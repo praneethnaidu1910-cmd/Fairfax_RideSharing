@@ -61,6 +61,72 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 76. Stop a missing /new form field from re-rendering the literal word "None" into the form
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this morning run (already past its first commit,
+  task 75 below) went looking for a second real bug the same way the last
+  several runs did, in a part of the backend task 75's own search hadn't
+  covered as closely. Found this one in `app/web.py`'s `submit_new_request()`.
+- Eight of this endpoint's Form fields (`origin_lat`, `origin_lng`,
+  `destination_lat`, `destination_lng`, `earliest_departure`,
+  `latest_departure`, `earliest_departure_time`, `latest_departure_time`)
+  are typed `Optional[str] = Form(None)` -- on purpose, per the comments
+  just above them, so a client that leaves one out entirely reaches this
+  function's own error handling instead of a raw FastAPI 422 (the same fix
+  already applied to rider_id/contact/origin_place/destination_place/
+  schedule_type a few tasks back). But that means a genuinely missing field
+  comes through as a real Python `None`, and `form_values` carried that
+  `None` straight into the template on any re-render. `new_request.html`'s
+  `{{ form.x if form else '' }}` only guards `form` itself being `None`
+  (the first, empty page load) -- it was never written to guard one of
+  `form`'s own *values* being `None`, and Jinja has no special case for
+  that: it prints Python's own `str(None)`, so the literal text `None`
+  landed in that field's `value=` attribute. Confirmed real, not
+  theoretical, with a live TestClient call before this fix: `POST /new`
+  with `latest_departure` left out of the body (every other field valid)
+  came back `400` with `value="None"` sitting in that *visible*
+  datetime-local field -- a real rider would see the literal word "None"
+  in their own form.
+- Worse on the two hidden fields (`origin_lat`/`origin_lng`): the poisoned
+  `"None"` string written into `form_values` is itself truthy, so a rider
+  who did the obvious thing after any form error -- just resubmit -- sailed
+  past the existing `if not origin_lat` check and crashed on
+  `float("None")`, replacing the first, clear, actionable error ("Could
+  not resolve pickup place...") with a confusing Python-internals one
+  ("Couldn't post that request: could not convert string to float:
+  'None'") on the very next, otherwise-identical submission. Confirmed
+  this exact sequence live, before this fix: two consecutive `POST /new`
+  calls with `origin_lat`/`origin_lng` omitted both times -- the first came
+  back with the real "Could not resolve pickup place" message, the second
+  came back with the float-parsing one instead, from the exact same input.
+  Reachable by any non-browser client posting to `/new` (no auth,
+  SCOPE.md's open-join model) or a JS-disabled/degraded browser -- the same
+  real client category the missing-field fixes above already treat as
+  in-scope; those fixes closed the *validation* gap for an omitted field,
+  not this *re-render* gap in `form_values` itself.
+- Fix: `form_values` now coalesces each of the eight `Optional[str] =
+  Form(None)` fields with `or ""` before storing them, so a genuinely
+  missing field renders as an empty value, same as the already-correct
+  "first page load" case, instead of leaking `None` into the template.
+  Safe to do unconditionally -- none of these eight fields is ever
+  legitimately the literal string `"0"` or otherwise falsy-but-meaningful,
+  so collapsing `None`/`""` together loses nothing real. No change to the
+  actual validation logic (`if not origin_lat`, etc.), which already
+  correctly treats the *real* `origin_lat`/`origin_lng` parameters (not
+  the `form_values` copy) as "not provided" -- this only touches what gets
+  re-rendered on failure.
+- Tests: `tests/test_web_frontend.py` adds
+  `test_missing_latest_departure_field_entirely_does_not_render_the_literal_word_none`
+  (the visible-field reproduction above) and
+  `test_missing_origin_lat_field_entirely_does_not_poison_a_resubmission_with_the_literal_word_none`
+  (the two-submission hidden-field reproduction, asserting the second
+  submission still shows the real "Could not resolve pickup place"
+  message, not the float-parsing one). Ran both against the pre-fix code
+  first (temporarily stashing just `app/web.py`) to confirm they actually
+  fail there -- `value="None"` really was in the response, and the second
+  submission really did show the float-parsing error, not just that they
+  pass now. Full suite: 254 tests, up from 252, all green.
+
 ### 75. Stop the report store from quietly opening its own second Postgres connection pool
 - Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
   both are manual-only, so this morning run went looking for a real bug the

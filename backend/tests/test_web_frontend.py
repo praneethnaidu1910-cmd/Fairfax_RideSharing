@@ -338,6 +338,56 @@ def test_missing_destination_place_field_entirely_reprompts_form_instead_of_a_ra
     assert "destination-place-missing-rider" not in browse_response.text
 
 
+def test_missing_latest_departure_field_entirely_does_not_render_the_literal_word_none():
+    # The eight `Optional[str] = Form(None)` fields (origin_lat/origin_lng/
+    # destination_lat/destination_lng/earliest_departure/latest_departure/
+    # earliest_departure_time/latest_departure_time) come through as a real
+    # Python `None`, not `""`, when a client omits them entirely. Before
+    # this fix, `form_values` carried that `None` straight into the
+    # template, whose `{{ form.x if form else '' }}` only guards `form`
+    # itself being `None` -- so Jinja printed Python's own `str(None)`,
+    # writing the literal text "None" into this *visible* datetime-local
+    # field's `value=` attribute on the re-rendered form. Confirmed real,
+    # not theoretical, before this fix: leaving `latest_departure` out of
+    # the form body left `value="None"` sitting in the response.
+    form_data = _one_off_form("latest-departure-missing-rider")
+    del form_data["latest_departure"]
+
+    with TestClient(app) as client:
+        response = client.post("/new", data=form_data, follow_redirects=False)
+
+    assert response.status_code == 400
+    assert 'value="None"' not in response.text
+    assert 'id="latest_departure" name="latest_departure"\n           value=""' in response.text
+
+
+def test_missing_origin_lat_field_entirely_does_not_poison_a_resubmission_with_the_literal_word_none():
+    # Same gap as the test above, but on a *hidden* field (origin_lat), and
+    # compounding into a second, worse bug on resubmission: before this
+    # fix, the poisoned "None" string carried into the hidden origin_lat
+    # field's value= attribute was itself truthy, so a rider who just hit
+    # "Post request" again (the obvious thing to do after any form error)
+    # sailed past `if not origin_lat` and crashed on `float("None")` --
+    # replacing the original, actionable "Could not resolve pickup place"
+    # message with a confusing Python-internals one on the very next,
+    # otherwise-identical submission.
+    form_data = _one_off_form("origin-lat-missing-rider")
+    del form_data["origin_lat"]
+    del form_data["origin_lng"]
+
+    with TestClient(app) as client:
+        first_response = client.post("/new", data=form_data, follow_redirects=False)
+        assert first_response.status_code == 400
+        assert "Could not resolve pickup place" in first_response.text
+        assert 'value="None"' not in first_response.text
+
+        second_response = client.post("/new", data=form_data, follow_redirects=False)
+
+    assert second_response.status_code == 400
+    assert "Could not resolve pickup place" in second_response.text
+    assert "could not convert string to float" not in second_response.text
+
+
 def test_missing_schedule_type_field_entirely_still_posts_as_one_off():
     # Same fix as rider_id above, on `schedule_type` instead -- but unlike
     # the other four fields, a missing schedule_type isn't itself a reason
