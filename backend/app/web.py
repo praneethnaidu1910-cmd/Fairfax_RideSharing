@@ -95,21 +95,36 @@ async def submit_new_request(
     contact: str = Form(""),
 ):
     # Re-render with whatever the rider typed on any failure below, so a
-    # mistake doesn't mean starting the form over from scratch.
+    # mistake doesn't mean starting the form over from scratch. The eight
+    # `Optional[str] = Form(None)` fields above come through as a real
+    # Python `None` (not `""`) when the client omits them entirely -- `or
+    # ""` here keeps that out of `form_values`, so the template's own
+    # `{{ form.x if form else '' }}` (which only guards `form` itself being
+    # `None`, not one of its values) never has a `None` to render. Jinja
+    # has no special case for `None`: it prints Python's own `str(None)`,
+    # so a request missing e.g. `latest_departure` used to re-render the
+    # literal text "None" into that field's `value=` attribute -- confirmed
+    # real with a live TestClient call before this fix (a client that omits
+    # a Form field entirely is an ordinary case this same function already
+    # treats as real, same as the missing-rider_id/contact/origin_place/etc
+    # fixes above) -- and, worse, a poisoned hidden `origin_lat`/`origin_lng`
+    # carried the literal string "None" into a resubmission, where it's
+    # truthy enough to pass `if not origin_lat` and crash `float("None")`
+    # with a confusing error in place of the original, clearer one.
     form_values = {
         "rider_id": rider_id,
         "origin_place": origin_place,
-        "origin_lat": origin_lat,
-        "origin_lng": origin_lng,
+        "origin_lat": origin_lat or "",
+        "origin_lng": origin_lng or "",
         "destination_place": destination_place,
-        "destination_lat": destination_lat,
-        "destination_lng": destination_lng,
+        "destination_lat": destination_lat or "",
+        "destination_lng": destination_lng or "",
         "schedule_type": schedule_type,
-        "earliest_departure": earliest_departure,
-        "latest_departure": latest_departure,
+        "earliest_departure": earliest_departure or "",
+        "latest_departure": latest_departure or "",
         "weekdays": weekdays,
-        "earliest_departure_time": earliest_departure_time,
-        "latest_departure_time": latest_departure_time,
+        "earliest_departure_time": earliest_departure_time or "",
+        "latest_departure_time": latest_departure_time or "",
         "seats_needed": seats_needed,
         "contact": contact,
     }
