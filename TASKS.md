@@ -61,6 +61,81 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 77. Stop on_new_request() from re-pooling a request with corrupted in-memory status after a lost match race
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this evening run went looking for a real bug
+  the same way the last several runs did. Full suite passed clean first
+  (254/254), and I read through essentially every module again (geo,
+  bucketing, retention, reports, geocoding, store, privacy, models, main,
+  db, schemas, router, web, both templates, both static JS files, the
+  dispatch side-module, the migrations, sample_data, simulate.py,
+  scripts/anonymize_stale_requests.py) without finding anything new in any
+  of that -- so I went back to `app/matching/engine.py`'s own
+  `on_new_request()`, the file this log's concurrency fixes (tasks 49, 51,
+  53, 69) keep returning to, and looked specifically at what happens to
+  the exact Python *object* involved in a lost match race, not just what
+  ends up in the store.
+- When `save_pair_if_both_open()` loses a race (the candidate got
+  cancelled concurrently, right before the atomic pair write), and
+  `request` itself is confirmed still genuinely OPEN in the store,
+  `on_new_request()` re-pools it with `self._unmatched.append(request)`.
+  But `request` is the *exact same object* this same function already
+  mutated in place a few lines earlier, for the match attempt that then
+  lost the race: `request.status = RequestStatus.MATCHED`,
+  `request.matched_with = best_candidate.id`. Re-adding that object as-is
+  -- instead of the fresh `current_request` this exact check had just
+  read from the store to confirm it was still OPEN -- leaves a request
+  the store correctly has as OPEN sitting in `self._unmatched` with
+  `status=MATCHED` and `matched_with` pointing at the now-cancelled
+  candidate. Confirmed this was real, not theoretical, with a live script
+  before writing any fix: reproduced the exact race (a concurrent cancel
+  of the pooled candidate landing in the gap between on_new_request()'s
+  own rechecks and its write), then read `.status`/`.matched_with`
+  straight off the object actually sitting in `engine._unmatched`
+  afterward -- `MATCHED` and a real (but cancelled) candidate id, not
+  `OPEN` and `None`, even though `store.get()` correctly read back
+  `OPEN`/`None` the whole time.
+- Every current write path re-derives a pool member's status/matched_with
+  from scratch right before persisting (this same function's own
+  match-commit block), and nothing currently reads a pool member's
+  `.status` during scoring -- so this corruption doesn't currently produce
+  a wrong HTTP response or a wrong stored row on its own; I confirmed that
+  too, by running a second compatible request through the corrupted pool
+  entry and checking it still matched and persisted correctly. But it's a
+  real, observable violation of the invariant this exact file's own
+  surrounding comments already assume ("best_candidate is untouched in
+  self._unmatched... if it's the side that's still genuinely OPEN, it's
+  already right where it needs to be, no action needed" -- written for
+  the sibling case just above, which this one was supposed to mirror and
+  didn't), and it's the same class of "stale in-memory object outlives
+  the store write that was supposed to supersede it" bug every other
+  entry in this file's concurrency section exists to close -- it just
+  happened not to have an externally-visible consequence yet, given how
+  the rest of this function is currently written.
+- Fix: `self._unmatched.append(current_request)` instead of `append(request)`
+  -- using the fresh, already-fetched-and-confirmed-OPEN object instead of
+  the stale one this function mutated earlier, exactly the same fresh-copy
+  handling `current_candidate`'s own branch a few lines up already uses.
+- Tests: `tests/test_engine.py` adds
+  `test_on_new_request_re_pools_a_fresh_copy_not_the_stale_mutated_object`,
+  the real reproduction above -- the exact same race shape as the existing
+  `test_on_new_request_does_not_revert_a_cancel_that_lands_right_before_its_own_write`,
+  but asserting the re-pooled object's own in-memory `.status`/
+  `.matched_with` instead of just the stored row. Ran it against the
+  pre-fix code first (temporarily stashing just `app/matching/engine.py`)
+  to confirm it actually fails there -- `MATCHED`/a real candidate id, not
+  just that it passes now. That pre-fix run also turned up a latent gap in
+  the *existing* test right above it: `assert incoming in
+  engine._unmatched` only ever happened to pass because the pre-fix code
+  re-pooled the exact same object that variable already pointed to
+  (pydantic equality, not even needing identity) -- post-fix, the pool
+  correctly holds a different, fresh object with the same id, so that
+  assertion had to change to an id-based check instead; it was never
+  actually verifying the pooled object's own fields were correct, pre- or
+  post-fix, until this task's new test did. Full suite: 255 tests, up from
+  254, all green; reran `test_engine.py` alone five times in a row to
+  confirm the threading in both the new and the adjusted test isn't flaky.
+
 ### 76. Stop a missing /new form field from re-rendering the literal word "None" into the form
 - Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
   both are manual-only, so this morning run (already past its first commit,

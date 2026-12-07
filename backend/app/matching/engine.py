@@ -524,8 +524,32 @@ class MatchingEngine:
                     and current_request.status == RequestStatus.OPEN
                     and can_ever_be_matched(current_request, self.vehicle_capacity)
                 ):
+                    # current_request, not request: `request` is the exact
+                    # same object this function already mutated to MATCHED
+                    # a few lines up (its own `request.status =
+                    # RequestStatus.MATCHED` / `request.matched_with =
+                    # best_candidate.id` above) -- re-pooling it as-is
+                    # leaves a request that's genuinely still OPEN (the
+                    # condition just checked) sitting in self._unmatched
+                    # with status=MATCHED and matched_with pointing at the
+                    # now-cancelled best_candidate, even though the stored
+                    # row is correctly OPEN. Every write path that later
+                    # reads this exact pool entry re-derives status/
+                    # matched_with from scratch before persisting (this
+                    # same function's own match-commit block a few lines
+                    # down), so nothing currently reads the stale fields
+                    # incorrectly -- but that's incidental, not something
+                    # this code should rely on, and it breaks the
+                    # invariant this file's own comments elsewhere assume
+                    # ("best_candidate is untouched in self._unmatched",
+                    # just above). current_request is the fresh copy this
+                    # exact check already fetched and confirmed OPEN --
+                    # using it instead keeps every pool member's in-memory
+                    # fields consistent with what's actually stored, same
+                    # as current_candidate's own fresh-object handling
+                    # just above.
                     with self._unmatched_lock:
-                        self._unmatched.append(request)
+                        self._unmatched.append(current_request)
                 return []
         with self._unmatched_lock:
             self._unmatched.remove(best_candidate)

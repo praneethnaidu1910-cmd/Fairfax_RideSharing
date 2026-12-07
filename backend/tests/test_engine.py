@@ -1129,7 +1129,104 @@ def test_on_new_request_does_not_revert_a_cancel_that_lands_right_before_its_own
     assert store.get(incoming.id).status == RequestStatus.OPEN
     assert store.get(incoming.id).matched_with is None
     assert candidate not in engine._unmatched
-    assert incoming in engine._unmatched
+    # Not `assert incoming in engine._unmatched`: pydantic models compare
+    # by field value, and the fix just below this test's own sibling
+    # (test_on_new_request_re_pools_a_fresh_copy_not_the_stale_mutated_object)
+    # deliberately re-pools a *fresh* object re-read from the store, not
+    # this exact mutated-in-place `incoming` variable (which this
+    # function's own losing match attempt already set `.status =
+    # MATCHED`/`.matched_with = candidate.id` on, a few lines before the
+    # race above even ran) -- so `incoming` itself no longer equals
+    # what's actually sitting in the pool, by design. Checking by id is
+    # what this test actually means to assert: "the real still-open
+    # request ends up back in the pool."
+    assert any(r.id == incoming.id for r in engine._unmatched)
+
+
+def test_on_new_request_re_pools_a_fresh_copy_not_the_stale_mutated_object(monkeypatch):
+    # The test just above already covers the race itself (a concurrent
+    # cancel of best_candidate landing right before the pair write, so
+    # `incoming` loses the race and rejoins the pool) -- but it only
+    # asserts the *stored* row and `incoming in engine._unmatched`
+    # (equality, which the exact same object trivially satisfies). It
+    # never checked what's actually sitting in the pool afterward: by the
+    # time on_new_request() re-pools `incoming`, this same function has
+    # already mutated it in place a few lines up (`request.status =
+    # RequestStatus.MATCHED`, `request.matched_with = best_candidate.id`,
+    # for the match attempt that then lost the race) -- re-adding that
+    # exact, already-mutated object left a request the store correctly
+    # has as OPEN sitting in self._unmatched with status=MATCHED and
+    # matched_with pointing at the now-cancelled candidate, even though
+    # nothing about the real cancel should have touched `incoming` at
+    # all. Confirmed this was real, not theoretical, with a live script
+    # before this fix: the exact race below, then reading `.status`/
+    # `.matched_with` straight off the object sitting in
+    # `engine._unmatched` -- MATCHED and a real (but now-cancelled)
+    # candidate id, not OPEN and None, even though `store.get(incoming.id)`
+    # correctly read back OPEN/None the whole time.
+    session_factory = make_session_factory()
+    store = RequestStore(session_factory)
+    engine = MatchingEngine(store=store)
+
+    candidate = _store_backed_request("rider-repool-race-candidate", 38.8462, -77.3064)
+    incoming = _store_backed_request("rider-repool-race-incoming", 38.8500, -77.3100)
+    store.add(candidate)
+    store.add(incoming)
+    engine._unmatched.append(candidate)
+
+    reached = threading.Event()
+    release = threading.Event()
+    real_datetime = engine_module.datetime
+
+    class PausingDatetime(real_datetime):
+        _fired = False
+
+        @classmethod
+        def utcnow(cls):
+            if not cls._fired:
+                cls._fired = True
+                reached.set()
+                release.wait(timeout=5)
+            return real_datetime.utcnow()
+
+    monkeypatch.setattr(engine_module, "datetime", PausingDatetime)
+
+    result: dict = {}
+
+    def run_on_new_request():
+        try:
+            result["matches"] = engine.on_new_request(incoming)
+        except Exception as exc:  # pragma: no cover -- only hit pre-fix
+            result["exception"] = exc
+
+    worker = threading.Thread(target=run_on_new_request)
+    worker.start()
+    assert reached.wait(timeout=5), "on_new_request never reached its own write"
+
+    # Same race as the test just above: candidate gets cancelled for real,
+    # concurrently, right before on_new_request()'s pair write lands.
+    fresh_candidate = store.get(candidate.id)
+    fresh_candidate.status = RequestStatus.CANCELLED
+    fresh_candidate.status_changed_at = datetime.utcnow()
+    assert store.save_if_open(fresh_candidate) is True
+    engine.remove_from_pool(candidate.id)
+
+    release.set()
+    worker.join(timeout=5)
+
+    assert "exception" not in result, f"on_new_request raised: {result.get('exception')!r}"
+    assert result["matches"] == []
+    assert store.get(incoming.id).status == RequestStatus.OPEN
+    assert store.get(incoming.id).matched_with is None
+
+    pooled = [r for r in engine._unmatched if r.id == incoming.id]
+    assert len(pooled) == 1
+    # The actual regression: the pooled object's own in-memory fields,
+    # not just the stored row, must read as the real, still-open request
+    # it is -- not as the matched-and-then-reverted object on_new_request()
+    # briefly mutated it into during the losing match attempt.
+    assert pooled[0].status == RequestStatus.OPEN
+    assert pooled[0].matched_with is None
 
 
 @pytest.mark.asyncio
