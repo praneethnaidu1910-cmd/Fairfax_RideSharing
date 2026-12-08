@@ -61,6 +61,65 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 78. Stop pollOwnStatus()'s own delayed fetch from clobbering a real match render that already landed first
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this morning run went looking for a real bug the
+  same way the last several runs did. Full suite passed clean first
+  (255/255), so I read through essentially the entire backend again
+  (retention, privacy, geo, geocoding, store, models, db, the anonymize
+  script, sample_data, simulate.py, reports, the dispatch side-module, all
+  three migrations, schemas.py's validators, and the templates) without
+  finding anything new in any of that -- so I went back to
+  `app/static/live.js`, the one file `pytest` can never exercise at all, and
+  looked specifically at the exact race task 74 already found and fixed
+  once, to check whether it was actually closed in both directions or just
+  the one direction that bug report happened to reach first.
+- Task 74 fixed the case where `pollOwnStatus()`'s generic "matched --
+  reload to see details" fallback landed *before* `renderMatch()`'s real,
+  successfully-fetched reveal -- by making the real reveal's success path
+  render unconditionally, so it always supersedes whatever the poll already
+  wrote. But that fix only touched `renderMatch()`'s side of the race; it
+  never added a matching check to `pollOwnStatus()` itself for the opposite
+  ordering -- a real match rendering correctly *first*, with the poll's own
+  `GET /requests/{id}` fetch already in flight (started before `settled`
+  went true) landing *after*. Nothing between that fetch's `await` and the
+  three `if (status === ...)` branches re-checked `settled`, so a `"matched"`
+  response that happened to resolve late still unconditionally overwrote the
+  correct "Matched! Your ride partner, X:" message with the strictly-worse
+  generic fallback -- leaving the real reveal still visible in `#reveal-box`
+  directly underneath text telling the rider to go reload for data that was
+  already on screen.
+- Confirmed this was real, not theoretical, with a live headless-Chromium
+  (Playwright) script against a running server, same tool/technique tasks
+  60-62/65/67/73/74 already use for this exact file: delayed this page's own
+  `GET /requests/{id}` poll fetch by 3 seconds via route interception so it
+  was still in flight, then posted a real, unstubbed compatible counterpart
+  so the genuine match rendered correctly well before the delayed fetch
+  resolved. The waiting-message element read the correct "Matched! Your ride
+  partner, poll-clobber-B:" right after the real render -- then flipped to
+  "You've been matched -- reload this page to see your ride partner's
+  details." the moment the delayed poll response landed a few seconds later,
+  with `#reveal-box` still unhidden and showing the real contact info
+  directly under that now-wrong instruction.
+- Fix: `pollOwnStatus()` now checks `if (settled) { return; }` immediately
+  after its own `fetch()` resolves, before any of the three status branches
+  get to write `waitingMessage.textContent` -- the same guard `renderMatch()`
+  already has for the mirror-image ordering, just added to the side task 74
+  didn't touch. No change to the fetch itself, the poll interval, or the
+  cancelled/expired branches' own behavior when they're the ones that
+  actually settle the page first.
+- Re-ran the exact reproduction above against the fixed code: the correct
+  "Matched! Your ride partner, ...:" message now survives the delayed poll
+  response landing afterward, unchanged. Separately re-ran task 74's own
+  original reproduction (reveal arriving after the poll settles first) and
+  the plain cancellation-detected-via-poll case to confirm neither regressed
+  -- both still behave exactly as those tasks already established.
+- No backend change -- this is a pure `app/static/live.js` fix, verified the
+  same way the root README's own task #12 section already establishes as
+  this repo's way of checking frontend-only behavior no backend test can
+  reach. Full backend suite (`pytest`, 255 tests) reruns clean, unchanged by
+  this fix, since nothing here touches `app/*.py`.
+
 ### 77. Stop on_new_request() from re-pooling a request with corrupted in-memory status after a lost match race
 - Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
   both are manual-only, so this evening run went looking for a real bug
