@@ -192,6 +192,28 @@
       } catch (err) {
         continue;
       }
+      // renderMatch() (the websocket-driven path) can finish and settle
+      // this page -- with a real, already-rendered reveal -- while this
+      // exact fetch (started back when settled was still false) was still
+      // in flight. Nothing between that `await fetch(...)` above and here
+      // re-checked `settled` before this fix, so a "matched" status read
+      // off a response that only landed *after* the real reveal already
+      // rendered overwrote that correct "Matched! Your ride partner, X:"
+      // message with this strictly-worse generic fallback regardless --
+      // leaving the real reveal still visible in #reveal-box underneath
+      // text that tells the rider to go reload for it. Confirmed real,
+      // not theoretical, with a live headless-Chromium script against a
+      // running server: delayed this exact fetch by 3s via route
+      // interception so it was still in flight when a real, unstubbed
+      // match rendered correctly first -- the delayed response landing
+      // afterward still overwrote the correct message with the generic
+      // one, with the real reveal left visibly contradicting it.
+      // Bailing out here, after the fetch but before writing anything,
+      // closes it the same way renderMatch()'s own unconditional write
+      // already protects the opposite ordering (task 74).
+      if (settled) {
+        return;
+      }
       if (status === "cancelled") {
         waitingMessage.textContent = "You cancelled this request -- it won't be matched.";
         settled = true;
