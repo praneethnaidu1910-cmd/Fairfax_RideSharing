@@ -1229,6 +1229,97 @@ def test_on_new_request_re_pools_a_fresh_copy_not_the_stale_mutated_object(monke
     assert pooled[0].matched_with is None
 
 
+def test_on_new_request_does_not_pool_an_incoming_request_cancelled_during_its_own_candidate_recheck(
+    monkeypatch,
+):
+    # test_on_new_request_does_not_revert_a_cancel_of_its_own_best_candidate
+    # (above) already covers best_candidate getting cancelled mid-scoring,
+    # and confirms `incoming` correctly rejoins the pool once that
+    # recheck's own `self._unmatched.append(request)` fires. But that test
+    # only cancels the *candidate* -- it never cancels `request` (the
+    # incoming side) in that same window, so it never exercises what that
+    # exact append does when `request` is *also* genuinely cancelled, by
+    # its own poster, concurrently. The separate recheck a few lines below
+    # that's supposed to catch that (`current_request = self._store.get
+    # (request.id)`) is never reached here, because the candidate-
+    # cancelled branch above it already returned first -- so without its
+    # own copy of that same check, a `request` the store correctly has as
+    # CANCELLED got re-pooled anyway, with its in-memory `.status` left at
+    # whatever it was before this call ever touched it (still OPEN -- this
+    # branch returns before the match-commit mutation further down ever
+    # runs), silently contradicting the store. Same "stale object outlives
+    # the store write that superseded it" shape as this file's other
+    # re-pooling fixes (the test above, and
+    # test_on_new_request_re_pools_a_fresh_copy_not_the_stale_mutated_object),
+    # just reached through the one re-pooling site those didn't touch.
+    session_factory = make_session_factory()
+    store = RequestStore(session_factory)
+    engine = MatchingEngine(store=store)
+
+    candidate = _store_backed_request("rider-double-cancel-candidate", 38.8462, -77.3064)
+    incoming = _store_backed_request("rider-double-cancel-incoming", 38.8500, -77.3100)
+    store.add(candidate)
+    store.add(incoming)
+    engine._unmatched.append(candidate)
+
+    reached = threading.Event()
+    release = threading.Event()
+    real_score = engine_module.compatibility_score
+
+    def pausing_score(*args, **kwargs):
+        if not reached.is_set():
+            reached.set()
+            release.wait(timeout=5)
+        return real_score(*args, **kwargs)
+
+    monkeypatch.setattr(engine_module, "compatibility_score", pausing_score)
+
+    result: dict = {}
+
+    def run_on_new_request():
+        try:
+            result["matches"] = engine.on_new_request(incoming)
+        except Exception as exc:  # pragma: no cover -- only hit pre-fix
+            result["exception"] = exc
+
+    worker = threading.Thread(target=run_on_new_request)
+    worker.start()
+    assert reached.wait(timeout=5), "on_new_request never reached scoring"
+
+    # Mirrors router.py's cancel_request() exactly, for *both* sides this
+    # time, run concurrently from what's really two separate threads in
+    # production -- the candidate's own poster and the incoming request's
+    # own poster, each cancelling independently while this unrelated
+    # on_new_request() call happens to be scoring the two against each
+    # other.
+    fresh_candidate = store.get(candidate.id)
+    fresh_candidate.status = RequestStatus.CANCELLED
+    fresh_candidate.status_changed_at = datetime.utcnow()
+    store.save(fresh_candidate)
+    engine.remove_from_pool(candidate.id)
+
+    fresh_incoming = store.get(incoming.id)
+    fresh_incoming.status = RequestStatus.CANCELLED
+    fresh_incoming.status_changed_at = datetime.utcnow()
+    store.save(fresh_incoming)
+    engine.remove_from_pool(incoming.id)
+
+    release.set()
+    worker.join(timeout=5)
+
+    assert "exception" not in result, f"on_new_request raised: {result.get('exception')!r}"
+    assert result["matches"] == []
+    assert store.get(candidate.id).status == RequestStatus.CANCELLED
+    assert store.get(incoming.id).status == RequestStatus.CANCELLED
+    assert candidate not in engine._unmatched
+    # The actual regression: a request the store correctly has as
+    # CANCELLED must not be sitting in the live pool at all -- not "if
+    # it's pooled, its status should read CANCELLED" (it never would:
+    # this object is never mutated before this branch returns, so it'd
+    # still read OPEN in-memory either way).
+    assert not any(r.id == incoming.id for r in engine._unmatched)
+
+
 @pytest.mark.asyncio
 async def test_run_forever_does_not_match_a_request_cancelled_while_still_queued():
     # TASKS.md #15's acceptance criterion is "a cancelled request can't

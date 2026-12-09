@@ -61,6 +61,76 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 79. Stop on_new_request()'s candidate-cancelled branch from re-pooling an incoming request that was also cancelled concurrently
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this morning run went looking for a real bug the
+  same way the last several runs did. Full suite passed clean first
+  (255/255). I had a fork read through the backend for a fresh pair of eyes
+  before trusting a candidate, specifically tracing the concurrency paths
+  this log's own history (tasks 30, 49, 51, 53, 57, 69, 72, 77) keeps
+  finding real bugs in -- it came back with one in
+  `app/matching/engine.py`'s `on_new_request()`, and I verified it myself
+  before touching anything.
+- This function already has two separate concurrent-cancel rechecks right
+  before it commits a match: one for `best_candidate` (the pooled side),
+  one for `request` (the incoming side) a few lines further down. But
+  they're not symmetric. The candidate-cancelled branch fires first and
+  returns immediately -- `self._unmatched.append(request)`, then `return
+  []` -- so if `best_candidate` comes back cancelled, the incoming-side
+  recheck a few lines below is never reached at all for this call. That
+  recheck is the only thing that was ever checking whether `request`
+  itself got cancelled by its own poster during the same scoring window
+  -- a real, ordinary race under SCOPE.md's open-join/multi-device model
+  (two independent `POST /requests/{id}/cancel` calls, one for each side,
+  landing on their own threadpool workers while this engine's own
+  event-loop thread happens to be scoring those exact two requests against
+  each other). So: candidate cancelled *and* incoming also cancelled, in
+  the same window → the candidate-cancelled branch fires, skips the check
+  that would have caught the incoming side too, and re-pools `request` as
+  though it were still open.
+- Confirmed this was real, not theoretical, with a live script before
+  writing any fix (the same "pause mid-call via a monkeypatched function,
+  cancel both sides for real from another thread in that exact window"
+  technique this log's other concurrency fixes already use): paused
+  `on_new_request()` mid-scoring, then -- from another thread, mirroring
+  `router.py`'s own `cancel_request()` sequence exactly -- cancelled both
+  the pooled candidate and the incoming request for real, then let scoring
+  resume. The store correctly read `CANCELLED` for both afterward, but
+  `engine._unmatched` still held the incoming request's id, with its
+  in-memory `.status` reading `OPEN` (never mutated, since this branch
+  returns before the match-commit code that would've flipped it even runs)
+  -- silently contradicting the store, the same "stale object outlives the
+  store write that superseded it" shape tasks 69/77 already closed at two
+  other sites in this same function, just reached through the one
+  re-pooling site those fixes didn't touch.
+- Not a data-corruption risk on its own: every later write path
+  (`save_pair_if_both_open()`, and this same candidate-cancelled branch
+  itself on a future call) re-derives status fresh from the store before
+  ever trusting a pool entry, so a wrongly-pooled cancelled request can
+  only ever get caught and dropped later, never silently matched for real
+  -- confirmed that by running a second compatible request through the
+  corrupted pool entry and checking it still got caught and dropped
+  correctly, not matched. But if nothing else is ever compatible with it
+  again, it's the same unbounded-pool-growth-for-something-that-should-be-
+  gone shape as tasks 44/47/68/69.
+- Fix: the candidate-cancelled branch now also fetches
+  `current_request = self._store.get(request.id)` -- the same recheck the
+  incoming-side branch a few lines below already does -- and only
+  re-pools it (using the fresh `current_request`, not the stale `request`)
+  when it's still genuinely `OPEN` and `can_ever_be_matched()`; otherwise
+  it just returns `[]` with nothing re-pooled, same as the incoming-side
+  branch's own existing fallthrough. No change to either existing recheck,
+  the match-commit logic below, or the store schema.
+- Tests: `tests/test_engine.py` adds
+  `test_on_new_request_does_not_pool_an_incoming_request_cancelled_during_its_own_candidate_recheck`,
+  the real reproduction above, using real `threading.Thread`s the same way
+  this file's other race tests already do. Ran it against the pre-fix code
+  first (temporarily stashing just `app/matching/engine.py`) to confirm it
+  actually fails there -- the cancelled incoming request really was still
+  in `engine._unmatched`, not just that it passes now. Full suite: 256
+  tests, up from 255, all green; reran `test_engine.py` alone three times
+  in a row to confirm the new test isn't flaky.
+
 ### 78. Stop pollOwnStatus()'s own delayed fetch from clobbering a real match render that already landed first
 - Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
   both are manual-only, so this morning run went looking for a real bug the

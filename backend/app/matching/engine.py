@@ -462,7 +462,27 @@ class MatchingEngine:
             if current_candidate is not None and current_candidate.status != RequestStatus.OPEN:
                 with self._unmatched_lock:
                     self._unmatched = [r for r in self._unmatched if r.id != best_candidate.id]
-                    self._unmatched.append(request)
+                # `request` can just as easily have been cancelled by its
+                # own poster during this same scoring window -- the recheck
+                # a few lines below exists for exactly that, but this
+                # branch returns before ever reaching it, so it has to be
+                # repeated here. Without this, a `request` that's actually
+                # CANCELLED in the store got re-pooled anyway, with its
+                # in-memory `.status` left at whatever it was before this
+                # call touched it (still OPEN -- this branch returns before
+                # the match-commit mutation below ever runs), silently
+                # contradicting the store. Use current_request (the fresh
+                # copy this exact check just fetched and confirmed OPEN),
+                # not the stale `request`, same as every other re-pooling
+                # site in this function already does.
+                current_request = self._store.get(request.id)
+                if (
+                    current_request is not None
+                    and current_request.status == RequestStatus.OPEN
+                    and can_ever_be_matched(current_request, self.vehicle_capacity)
+                ):
+                    with self._unmatched_lock:
+                        self._unmatched.append(current_request)
                 return []
 
         # Same race, the other side of the pair: `request` itself (not yet
