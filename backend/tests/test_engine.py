@@ -1320,6 +1320,81 @@ def test_on_new_request_does_not_pool_an_incoming_request_cancelled_during_its_o
     assert not any(r.id == incoming.id for r in engine._unmatched)
 
 
+def test_on_new_request_does_not_pool_an_incoming_request_cancelled_while_no_candidate_was_found(
+    monkeypatch,
+):
+    # Every other re-pooling site in on_new_request() (both tests above,
+    # plus the comments right above the two rechecks further down this
+    # function) rechecks the store before trusting an in-memory `request`
+    # object, because POST /requests/{id}/cancel runs on its own
+    # threadpool worker and can land mid-scoring. The "no compatible
+    # candidate found" branch (`if best_candidate is None:`) was the one
+    # site in this whole function that never did -- it pooled `request`
+    # straight from the in-memory object with only a capacity check
+    # (can_ever_be_matched()), no store read at all. That's not a rare
+    # path either: it's the ordinary case any time scoring just doesn't
+    # find a match (first request of the evening, or nothing nearby yet).
+    # Without a recheck there, a poster who cancels their own request in
+    # that exact window gets it silently re-pooled anyway -- the store
+    # correctly reads CANCELLED, but self._unmatched still gains the
+    # stale, in-memory-OPEN object, resurrecting a cancelled request back
+    # into live contention for a future match.
+    session_factory = make_session_factory()
+    store = RequestStore(session_factory)
+    engine = MatchingEngine(store=store)
+
+    incoming = _store_backed_request("rider-no-candidate-cancel-race", 38.8462, -77.3064)
+    store.add(incoming)
+    # Pool starts empty on purpose: this reproduces the ordinary
+    # "nothing to match against yet" case, not best_candidate's own
+    # cancel race (already covered above).
+    assert engine._unmatched == []
+
+    reached = threading.Event()
+    release = threading.Event()
+    real_candidates_for = engine_module.candidates_for
+
+    def pausing_candidates_for(*args, **kwargs):
+        result = real_candidates_for(*args, **kwargs)
+        if not reached.is_set():
+            reached.set()
+            release.wait(timeout=5)
+        return result
+
+    monkeypatch.setattr(engine_module, "candidates_for", pausing_candidates_for)
+
+    result: dict = {}
+
+    def run_on_new_request():
+        try:
+            result["matches"] = engine.on_new_request(incoming)
+        except Exception as exc:  # pragma: no cover -- only hit pre-fix
+            result["exception"] = exc
+
+    worker = threading.Thread(target=run_on_new_request)
+    worker.start()
+    assert reached.wait(timeout=5), "on_new_request never reached candidate lookup"
+
+    # Mirrors router.py's cancel_request() exactly -- the poster cancelling
+    # their own still-unpooled request from a real second thread, in the
+    # window between "no candidate found" and this call's own decision to
+    # pool it.
+    fresh_incoming = store.get(incoming.id)
+    fresh_incoming.status = RequestStatus.CANCELLED
+    fresh_incoming.status_changed_at = datetime.utcnow()
+    store.save(fresh_incoming)
+
+    release.set()
+    worker.join(timeout=5)
+
+    assert "exception" not in result, f"on_new_request raised: {result.get('exception')!r}"
+    assert result["matches"] == []
+    assert store.get(incoming.id).status == RequestStatus.CANCELLED
+    # The actual regression: a request the store correctly has as
+    # CANCELLED must not be sitting in the live pool at all.
+    assert not any(r.id == incoming.id for r in engine._unmatched)
+
+
 @pytest.mark.asyncio
 async def test_run_forever_does_not_match_a_request_cancelled_while_still_queued():
     # TASKS.md #15's acceptance criterion is "a cancelled request can't

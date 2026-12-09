@@ -61,6 +61,52 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 80. Stop on_new_request()'s no-candidate-found branch from re-pooling a request its own poster just cancelled
+
+- Not a numbered "Up next" item -- same story as task 79 right below:
+  "Up next" only has tasks 13/19 on it and both are manual-only, so this
+  evening run went looking for a real bug again. I had a fork read through
+  the backend fresh, specifically pointed at the areas this log's history
+  (tasks 30, 49, 51, 53, 57, 69, 72, 77, 79) keeps finding real
+  concurrency bugs in. It came back with one more in the same function
+  task 79 just touched, and I verified it myself before changing anything.
+- `on_new_request()`'s `if best_candidate is None:` branch -- the
+  ordinary "nothing to match against yet" path, not a rare one -- pooled
+  `request` straight from the in-memory object with only a capacity check
+  (`can_ever_be_matched()`). Every other re-pooling site in this same
+  function rechecks the store first, specifically to catch the poster
+  cancelling their own request while scoring was in flight (the exact
+  race tasks 49/51/53/77/79 all close at other sites). This one site
+  never did. So: rider posts a request, scoring finds no candidate
+  (routine -- first request of the evening, or nothing nearby yet),
+  rider cancels that same request from another device/tab in the window
+  between scoring finishing and this branch running -- the store
+  correctly flips to `CANCELLED`, but this branch pools the stale,
+  in-memory-`OPEN` object anyway, resurrecting a request the poster
+  already got a 200 for cancelling back into live contention for a
+  future match.
+- Confirmed this was real, not theoretical, before writing the fix: same
+  technique as every other race test in this file -- paused
+  `on_new_request()` right after the (empty) candidate lookup by
+  monkeypatching `candidates_for`, cancelled the request for real from
+  another thread in that window (the actual `cancel_request()` sequence),
+  then let it resume. Pre-fix, the store read `CANCELLED` afterward but
+  `engine._unmatched` still gained the request with its in-memory status
+  still reading `OPEN`.
+- Fix: the branch now fetches `current_request = self._store.get
+  (request.id)` before deciding anything, and only pools it when it's
+  still genuinely `OPEN` (same pattern as the other re-pooling sites in
+  this function) -- a `None`/non-`OPEN` read just returns `[]` with
+  nothing pooled. No change to scoring, the match-commit logic, or the
+  store schema.
+- Tests: `tests/test_engine.py` adds
+  `test_on_new_request_does_not_pool_an_incoming_request_cancelled_while_no_candidate_was_found`,
+  the real reproduction above. Ran it against the pre-fix code first
+  (stashing just `app/matching/engine.py`) to confirm it actually fails
+  there, then confirmed it's not flaky by rerunning it alone three times
+  in a row against the fix. Full suite: 257 tests, up from 256, all
+  green.
+
 ### 79. Stop on_new_request()'s candidate-cancelled branch from re-pooling an incoming request that was also cancelled concurrently
 - Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
   both are manual-only, so this morning run went looking for a real bug the

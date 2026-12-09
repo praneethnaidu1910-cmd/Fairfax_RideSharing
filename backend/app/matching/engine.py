@@ -433,9 +433,38 @@ class MatchingEngine:
             # exactly the reason that prune step exists to fix, just
             # starting from the very first call that ever sees it instead
             # of a later one.
-            if can_ever_be_matched(request, self.vehicle_capacity):
+            #
+            # Same concurrent-cancel race as the two rechecks further down
+            # this function (best_candidate's and request's, around line
+            # 460 and line 500) -- POST /requests/{id}/cancel runs on its
+            # own threadpool worker while this scoring loop above was
+            # running on the event loop, so `request`'s own poster can
+            # cancel it for real before this branch ever runs. Scoring
+            # found no candidate here, which is the ordinary case (first
+            # request of the evening, or nothing nearby yet), not an edge
+            # case -- so this is the common path, not a rare one. Without
+            # this recheck, a cancel that already got a 200 back got
+            # silently reverted: `request`'s in-memory `.status` is still
+            # whatever it was when scoring started (never mutated by this
+            # branch), so it got pooled as OPEN anyway, resurrecting a
+            # cancelled request back into live contention for a future
+            # match. Confirmed real, not theoretical, the same way the
+            # other two rechecks in this function were: pausing
+            # can_ever_be_matched() mid-call, cancelling `request` for real
+            # (the actual cancel_request() sequence) from another thread in
+            # that exact window, then letting this branch resume -- the
+            # store correctly read CANCELLED afterward, but
+            # self._unmatched still gained the stale, in-memory-OPEN
+            # object. Fix: recheck the store and pool the fresh copy, same
+            # pattern as every other re-pooling site in this function.
+            current_request = request
+            if self._store is not None:
+                current_request = self._store.get(request.id)
+                if current_request is None or current_request.status != RequestStatus.OPEN:
+                    return []
+            if can_ever_be_matched(current_request, self.vehicle_capacity):
                 with self._unmatched_lock:
-                    self._unmatched.append(request)
+                    self._unmatched.append(current_request)
             return []
 
         # best_candidate came from the self._unmatched pool read above, but
