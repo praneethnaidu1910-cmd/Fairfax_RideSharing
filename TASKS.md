@@ -61,6 +61,46 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 81. Fix /new's error re-render leaving neither schedule-type radio checked for a non-literal value
+
+- Not a numbered "Up next" item -- same story as the last several entries:
+  "Up next" only has tasks 13/19 on it and both are manual-only, so this
+  morning run went looking for a real bug again. I had a fork read through
+  the whole backend fresh, plus every prior Done entry so it wouldn't
+  re-find something tasks 26-80 already closed. It came back with one
+  real-but-narrow find in `new_request.html` this time, not a new
+  concurrency race -- I verified it myself with a live `TestClient` call
+  before touching anything, same as every other entry in this log.
+- `new_request.html`'s two `schedule_type` radio inputs decide which one
+  gets `checked` on a re-render with `{% if not form or form.schedule_type
+  == 'one_off' %}` (one-off) and `{% if form and form.schedule_type ==
+  'recurring' %}` (recurring). But `submit_new_request()` in `web.py`
+  itself treats this field more loosely than that -- its own rule, spelled
+  out in its docstring comment, is "anything that isn't literally
+  'recurring' is one-off," so an empty string (a client that omits the
+  field) or any other stray value still posts as one-off. The template
+  didn't agree: neither Jinja condition matches a `schedule_type` of `""`
+  or `"banana"`, so a 400 re-render triggered by some *other* field failing
+  (a bad geocode, say) left both radios visually unchecked, even though
+  the backend would in fact process that exact resubmission as a one-off
+  request.
+- Confirmed real before touching anything: posted `schedule_type="banana"`
+  alongside an unresolved `origin_lat`/`origin_lng` (to force the 400
+  re-render) with a live `TestClient` call -- the response had zero
+  `checked` attributes anywhere in it.
+- Fix: the one-off radio's condition is now `not form or
+  form.schedule_type != 'recurring'` -- the literal mirror of `web.py`'s
+  own fallthrough rule (`if schedule_type == "recurring": ... else:
+  one-off`), so the radio state the rider sees always agrees with what the
+  backend will actually do with that value on resubmission. The recurring
+  radio's condition didn't need to change -- it was already correct.
+- Tests: `tests/test_web_frontend.py` adds
+  `test_unrecognized_schedule_type_still_rechecks_the_one_off_radio_on_an_unrelated_error`,
+  the exact reproduction above. Ran it against the pre-fix template first
+  (stashed just that one file) to confirm it actually fails there, then
+  confirmed it passes with the fix. Full suite: 258 tests, up from 257, all
+  green.
+
 ### 80. Stop on_new_request()'s no-candidate-found branch from re-pooling a request its own poster just cancelled
 
 - Not a numbered "Up next" item -- same story as task 79 right below:
