@@ -23,7 +23,7 @@
 
   <label>
     <input type="radio" name="schedule_type" value="one_off"
-           {% if not form or form.schedule_type == 'one_off' %}checked{% endif %}> One-off trip
+           {% if not form or form.schedule_type != 'recurring' %}checked{% endif %}> One-off trip
   </label>
   <label>
     <input type="radio" name="schedule_type" value="recurring"
