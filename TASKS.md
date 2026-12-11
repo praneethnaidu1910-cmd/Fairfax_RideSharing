@@ -59,6 +59,30 @@ that works" to "something a real person can actually open and use."
   lawyer's input if it comes to that), not something a scheduled run
   should check off.
 
+### 82. Decide whether an expired one-off request should actually disappear from `/requests`/`/browse`, not just read as "expired" forever (decision needed, not a coding task yet)
+- Found this while auditing for more unbounded-growth bugs in the same
+  shape as #44/#47/#59/#68 (all fixed already), but this one isn't
+  actually a bug under today's design, so I'm not touching code for it.
+  TASKS.md #14 deliberately computes `expired` at read time and never
+  writes it back -- "no cron job, compute it live" was the whole point.
+  The side effect: a one-off request that expires without ever matching
+  or getting cancelled keeps `status=open` in Postgres forever, so
+  `GET /requests`/`GET /browse` keep listing it (correctly labeled
+  `expired`) for as long as the row exists -- which, with nothing else
+  removing it, is indefinitely. The row's precise location/contact still
+  gets scrubbed by `anonymize_stale()` after `RETENTION_DAYS`, so this
+  isn't a privacy gap -- it's a "does the browse list grow forever with
+  stale expired entries" question.
+- I don't have a basis in SCOPE.md or docs/MATCHING_ALGORITHM.md to pick
+  an actual behavior here on my own -- should an expired request just
+  stop showing up in `/browse` at all (and after how long: immediately,
+  or after the same 30-day retention window), or is "visible but clearly
+  labeled expired" actually fine and this is a non-issue until real
+  traffic shows otherwise? That's a product call, not something to infer.
+- **Acceptance**: this is mine to decide by hand -- once there's an
+  actual answer, turn it into a real task with its own acceptance
+  criteria instead of guessing one here.
+
 ## Done
 
 ### 81. Fix /new's error re-render leaving neither schedule-type radio checked for a non-literal value
