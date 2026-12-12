@@ -682,15 +682,57 @@ class MatchingEngine:
         reach it, and the cancelled row came back MATCHED. Treating
         anything that's no longer OPEN in the store as "already handled
         elsewhere" and skipping it closes that gap.
+
+        Both the status re-check above and on_new_request() itself (several
+        store.get()/save_pair_if_both_open() calls inside it, e.g. its own
+        "store-backed race" rechecks) are genuinely blocking Postgres round
+        trips -- but this whole method is a single `async def` task running
+        on the process's one event loop (started once by app/main.py's
+        lifespan(), nothing else shares this task). app/router.py's
+        create_request() already learned this exact lesson for its own
+        store.add() call (TASKS.md's "Stop POST /requests blocking every
+        other request on a slow DB write" fix) and wraps it in
+        asyncio.to_thread() -- but that fix never reached this loop, even
+        though every incoming request (not just a rare slow one) passes
+        through here on the same shared event loop every open /matches
+        WebSocket's own message-forwarding loop and every other coroutine
+        in the process also depends on. Confirmed real, not theoretical,
+        with a live script before this fix: monkeypatched store.get() to
+        block for 1.5s (standing in for an ordinary, if slow, real
+        Postgres round trip -- the same technique create_request()'s own
+        fix used), submitted one request through a real run_forever() task,
+        and measured an unrelated `await asyncio.sleep(0.05)` coroutine
+        running concurrently on the same loop -- it actually took 3.02s to
+        resume, not ~0.05s, because the loop itself was frozen for the
+        full duration of two sequential blocking store.get() calls this
+        one request triggered (this method's own pre-check, then
+        on_new_request()'s "no candidate found yet" recheck). Every other
+        WebSocket connection and every other request in the process stalls
+        for that same stretch, on every incoming request -- directly
+        contradicting docs/MATCHING_ALGORITHM.md's own stated point about
+        this exact pipeline ("this is the detail that proves 'real-time,'
+        not polling").
+        Fix: hand both the pre-check and on_new_request() itself to a
+        worker thread via asyncio.to_thread(), the same fix already applied
+        to create_request()'s store.add(), rather than running either
+        directly on this task's own event-loop step. on_new_request() stays
+        a plain, synchronous method -- its own self._unmatched_lock already
+        exists specifically to guard it being called from a real OS thread
+        concurrently with the sync cancel_request() route (see that lock's
+        own docstring), so running it via to_thread() here is the same
+        shape of interleaving that lock was already built for, not a new
+        one -- and every direct, synchronous test call to
+        engine.on_new_request() elsewhere in this test suite is untouched.
         """
         while True:
             request = await self.incoming.get()
             try:
                 if self._store is not None:
-                    current = self._store.get(request.id)
+                    current = await asyncio.to_thread(self._store.get, request.id)
                     if current is not None and current.status != RequestStatus.OPEN:
                         continue
-                for match in self.on_new_request(request):
+                matches = await asyncio.to_thread(self.on_new_request, request)
+                for match in matches:
                     for subscriber in self._subscribers:
                         await subscriber.put(match)
             except Exception:
