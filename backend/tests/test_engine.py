@@ -1443,3 +1443,90 @@ async def test_run_forever_does_not_match_a_request_cancelled_while_still_queued
     assert store.get(rider_a.id).status == RequestStatus.CANCELLED
     assert store.get(rider_a.id).matched_with is None
     assert store.get(rider_b.id).status == RequestStatus.OPEN
+
+
+@pytest.mark.asyncio
+async def test_run_forever_does_not_block_the_event_loop_on_a_slow_store_call():
+    # run_forever() is a single async task on the process's one event
+    # loop, and it used to call self._store.get() (its own pre-check) and
+    # self.on_new_request() (which makes several more self._store.get()/
+    # save_pair_if_both_open() calls internally) directly, inline -- real,
+    # genuinely blocking Postgres round trips, with nothing handing them
+    # off to a thread the way app/router.py's create_request() already
+    # does for its own store.add() call (TASKS.md's "Stop POST /requests
+    # blocking every other request on a slow DB write" fix). Confirmed
+    # this was real, not theoretical, before this fix: monkeypatching
+    # RequestStore.get() to block for a fixed, realistic delay and
+    # submitting one ordinary request through a real run_forever() task
+    # froze a concurrent, unrelated coroutine on the same loop for that
+    # entire delay -- not the sub-tick latency it should have seen.
+    #
+    # Local import: this module's own top-level `time` name is
+    # datetime.time (used throughout this file for recurring-schedule
+    # fields), not the time module -- aliasing here instead of shadowing
+    # that at module scope.
+    from time import monotonic as real_monotonic
+    from time import sleep as real_sleep
+
+    STORE_DELAY_SECONDS = 0.3
+
+    session_factory = make_session_factory()
+    store = RequestStore(session_factory)
+
+    def slow_get(request_id):
+        real_sleep(STORE_DELAY_SECONDS)
+        return RequestStore.get(store, request_id)
+
+    engine = MatchingEngine(store=store)
+    store.get = slow_get  # instance-level override, real store.get() underneath
+
+    max_tick_gap = {"value": 0.0}
+
+    async def ticker() -> None:
+        # A trivial, unrelated coroutine on the *same* event loop --
+        # standing in for every other WebSocket's own message-forwarding
+        # loop and every other request this one process ever has to
+        # serve concurrently with the matching pipeline.
+        while True:
+            tick_start = real_monotonic()
+            await asyncio.sleep(0.01)
+            gap = real_monotonic() - tick_start
+            if gap > max_tick_gap["value"]:
+                max_tick_gap["value"] = gap
+
+    worker = asyncio.create_task(engine.run_forever())
+    ticker_task = asyncio.create_task(ticker())
+    try:
+        # Give both tasks a real chance to actually start running (and the
+        # ticker a chance to get into its own `await asyncio.sleep(0.01)`)
+        # before submitting -- engine.submit() on an empty, unbounded
+        # asyncio.Queue never actually suspends, so without this, nothing
+        # here hands control back to the scheduler early enough for either
+        # task to run even once before this test's own await on
+        # incoming.join() resolves.
+        await asyncio.sleep(0.02)
+        await engine.submit(_store_backed_request("rider-slow-store", 38.8462, -77.3064))
+        await engine.incoming.join()
+        # join() resolving only means run_forever() called task_done() --
+        # if the blocking call already pushed the ticker's own pending
+        # asyncio.sleep(0.01) well past its deadline, that overdue wakeup
+        # still has to actually run (and record its own gap) before this
+        # test tears anything down, or it's lost to the cancel() below
+        # without ever being observed.
+        await asyncio.sleep(0.05)
+    finally:
+        worker.cancel()
+        ticker_task.cancel()
+        for task in (worker, ticker_task):
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    # A tick that actually took anywhere near STORE_DELAY_SECONDS means
+    # the loop was frozen solid for that stretch -- store.get() ran
+    # in-line on this task instead of a worker thread. An un-frozen loop
+    # only ever sees ordinary scheduling jitter, nowhere close to it.
+    assert max_tick_gap["value"] < STORE_DELAY_SECONDS / 2, (
+        f"an unrelated coroutine on the same event loop stalled for "
+        f"{max_tick_gap['value']:.3f}s while run_forever() called the "
+        f"store -- the event loop was blocked, not just busy"
+    )

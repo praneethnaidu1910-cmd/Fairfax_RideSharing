@@ -85,6 +85,65 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 83. Stop run_forever()'s own pipeline from blocking every other request and every match on the one event loop while it calls the store
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19/82 on it
+  and none of them are automatable (13/19 are manual-only, 82 is a decision
+  I still need to make), so this evening run went looking for a real bug
+  again. I read through essentially the whole backend fresh before finding
+  this one -- it's the same shape as task 72 (`create_request()` blocking
+  the event loop on a slow `store.add()`), just sitting in a different,
+  arguably more important place that fix never reached.
+- `MatchingEngine.run_forever()` is a single `async def` task, started once
+  at app startup, running on the process's one asyncio event loop -- the
+  same loop every open `/matches` WebSocket's own message-forwarding loop
+  runs on, and the same loop `POST /requests`' own `await engine.submit()`
+  depends on being responsive. Its own loop body called
+  `self._store.get(request.id)` (its pre-check) and `self.on_new_request
+  (request)` directly, inline, with nothing handing either off to a
+  thread -- and `on_new_request()` itself makes several more plain,
+  synchronous `self._store.get()`/`self._store.save_pair_if_both_open()`
+  calls internally (its own "store-backed race" rechecks). All of those are
+  real, blocking Postgres round trips. Task 72's own fix comment even says
+  "every other route in this file that touches the store... is a plain
+  `def`, which Starlette already dispatches to a threadpool worker" --
+  but `run_forever()` isn't a route at all, it's the pipeline's own
+  background task, so that free threadpool dispatch never applied to it,
+  and nobody had wrapped it by hand the way task 72 wrapped `store.add()`.
+  Unlike task 72's bug (one slow POST), this one fires on *every single*
+  incoming request that reaches this loop, not just a rare slow case.
+- Confirmed this was real, not theoretical, with a live script before
+  writing any fix (same technique as task 72's own repro, applied to
+  `store.get()` instead of `store.add()`): monkeypatched `RequestStore.get()`
+  to block for a fixed delay, ran a real `run_forever()` task on a real
+  event loop, and had an unrelated `ticker()` coroutine on the same loop
+  doing nothing but `await asyncio.sleep(0.01)` in a loop. Submitting one
+  ordinary request froze that completely unrelated ticker for the full
+  delay -- not the sub-tick latency it should have seen -- direct proof the
+  loop itself was frozen, not just this one request's own processing.
+  First pass at the repro script looked clean (no stall observed) purely
+  because the ticker's own overdue wakeup never got a chance to actually
+  run and record itself before the test tore the tasks down right after
+  `incoming.join()` resolved -- had to let the loop settle one more beat
+  after that join before the stall showed up, the same "don't trust a
+  negative result until you've checked you gave the other coroutine a real
+  chance to run" lesson this log has hit before.
+- Fix: wrapped both the pre-check `store.get()` call and the
+  `on_new_request()` call itself in `asyncio.to_thread()`, the same
+  treatment task 72 already gave `store.add()`. `on_new_request()` stays a
+  plain, synchronous method -- its own `self._unmatched_lock` already
+  exists specifically to guard it being called from a real OS thread
+  concurrently with the sync `cancel_request()` route, so running it via
+  `to_thread()` here is the same shape of interleaving that lock was
+  already built for, not a new one, and every direct, synchronous test
+  call to `engine.on_new_request()` elsewhere in this suite is untouched.
+- Tests: `tests/test_engine.py` adds
+  `test_run_forever_does_not_block_the_event_loop_on_a_slow_store_call`,
+  the real reproduction above against a real `run_forever()` task. Ran it
+  against the pre-fix code first (stashing just `app/matching/engine.py`)
+  to confirm it actually fails there, then confirmed it passes with the
+  fix, then ran it (and the full suite) three times in a row to confirm
+  neither is flaky. Full suite: 259 tests, up from 258, all green.
+
 ### 81. Fix /new's error re-render leaving neither schedule-type radio checked for a non-literal value
 
 - Not a numbered "Up next" item -- same story as the last several entries:
