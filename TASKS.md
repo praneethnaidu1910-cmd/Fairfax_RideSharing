@@ -85,6 +85,72 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 84. Stop expand_schedule()'s live "today" path from keeping a recurring rider's own already-elapsed window for today instead of rolling to next week
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19/82 on it
+  and none of them are automatable, so this morning run went looking for a
+  real bug again. Had a fork read fresh through the whole Done log plus the
+  backend before I touched anything, specifically to avoid re-finding
+  something tasks 1-83 already closed.
+- `expand_schedule()` (`app/matching/scoring.py`) is how a `RecurringSchedule`
+  gets turned into concrete one-off windows for scoring. Its `reference_date`
+  defaults to `date.today()` for the one caller that never passes one --
+  `_instances_for_pair()` (`app/matching/engine.py`) calling plain
+  `expand_schedule(schedule)` with no `reference_date`, which is exactly
+  the RecurringSchedule-vs-RecurringSchedule comparison path
+  `on_new_request()`/`match_batch()` run live. For a weekday matching
+  today's own weekday, `days_ahead` comes out `0` -- today's own calendar
+  date -- with no check anywhere that today's own `latest_departure_time`
+  had already passed. `is_expired()` exists in this exact file specifically
+  to stop a `OneOffSchedule` from being matched once its own window has
+  passed, but a `RecurringSchedule` always reads `is_expired() == False` by
+  design (it's a standing pattern, not a one-off), and nothing filled the
+  equivalent gap for *today's specific instance* of that pattern.
+- Confirmed real with a live script before writing any fix, same technique
+  this log always uses: two `RecurringSchedule` riders, both
+  `weekdays=[today's real weekday]`, window `00:00`-`00:01` (minutes after
+  midnight, so already hours past by any normal time of day) -- the real
+  engine still produced a `MatchGroup` for "today," score 0.996, even
+  though today's own instance of that window was long gone.
+- Honest limit on how far this actually reaches: because the shift (once
+  added) applies identically to both sides of the same weekday comparison,
+  it never changes *whether* two `RecurringSchedule` requests end up
+  matched or *which* candidate a greedy pass picks today -- I couldn't find
+  anywhere in the API, templates, or stored rows that exposes which
+  calendar date the engine picked for a recurring-vs-recurring match in the
+  first place. So this is a real, confirmed violation of the invariant
+  `is_expired()` exists to enforce (same shape as task 77's finding), not a
+  currently-reachable wrong HTTP response or wrong render the way tasks
+  76/81 were. Fixing it anyway because leaving a provably-wrong "which date
+  did we actually match on" computation sitting underneath the scoring
+  engine is exactly the kind of latent bug this log has already seen bite a
+  later caller that isn't symmetric (tasks 48/64 are both exactly that:
+  this same function's `reference_date` handling breaking the moment a
+  `RecurringSchedule` got compared against something that *isn't* another
+  `RecurringSchedule` expanding with the same default).
+- Fix: `expand_schedule()` takes an optional `now` (defaults to
+  `datetime.utcnow()`, same pattern `is_expired()` already uses). Only on
+  the live "today" path (`reference_date` left at its default) and only
+  for a weekday landing on `days_ahead == 0`, it now checks whether
+  `reference_date`'s own `latest_departure_time` has already passed `now`;
+  if so, `days_ahead` becomes `7` (next week's occurrence) instead of `0`.
+  The anchored path `_instances_for_pair()` uses for recurring-vs-one-off
+  (an explicit `reference_date` taken from the one-off rider's own real
+  date) is completely untouched -- that side's one-off counterpart already
+  can't be expired itself, since `is_expired()` is checked upstream before
+  either side ever reaches scoring.
+- Tests: `tests/test_scoring.py` adds
+  `test_expand_schedule_recurring_live_today_shifts_to_next_week_once_todays_window_has_passed`
+  and a boundary sibling,
+  `test_expand_schedule_recurring_live_today_keeps_today_before_todays_window_ends`,
+  both pinning `date.today()` to a fixed real Thursday (same technique
+  `test_engine.py`'s `_FixedDate` already uses) and passing an explicit
+  `now` on either side of today's window close. Ran both against the
+  pre-fix signature first (stashed just `app/matching/scoring.py`) to
+  confirm they fail there -- `TypeError: expand_schedule() got an
+  unexpected keyword argument 'now'`, since the parameter didn't exist yet
+  -- then confirmed both pass with the fix. Full suite, run three times in
+  a row: 261 tests, up from 259, all green every time.
+
 ### 83. Stop run_forever()'s own pipeline from blocking every other request and every match on the one event loop while it calls the store
 - Not a numbered "Up next" item -- "Up next" only has tasks 13/19/82 on it
   and none of them are automatable (13/19 are manual-only, 82 is a decision

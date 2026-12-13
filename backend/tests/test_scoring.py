@@ -1,5 +1,6 @@
 from datetime import date, datetime, time, timedelta
 
+import app.matching.scoring as scoring_module
 from app.matching.scoring import (
     can_ever_be_matched,
     capacity_fits,
@@ -228,6 +229,65 @@ def test_expand_schedule_recurring_keeps_todays_own_weekday_on_reference_date():
         ),
         reference_date=thursday,
     )
+    assert instances[0].earliest_departure.date() == thursday
+
+
+class _FixedThursday(date):
+    """Pins expand_schedule()'s own `date.today()` default to a real
+    Thursday, the same technique test_engine.py's `_FixedDate` already
+    uses -- so these two tests don't depend on which real weekday/time of
+    day the suite happens to run on."""
+
+    @classmethod
+    def today(cls) -> date:
+        return cls(2026, 11, 19)
+
+
+def test_expand_schedule_recurring_live_today_shifts_to_next_week_once_todays_window_has_passed(
+    monkeypatch,
+):
+    # expand_schedule()'s live "today" path (reference_date left at its
+    # default, the only way engine.py's on_new_request()/match_batch() ever
+    # call it for a RecurringSchedule-vs-RecurringSchedule pair) used to
+    # always keep today's own weekday, with no check that today's own
+    # latest_departure_time had already passed -- there's no equivalent
+    # here of is_expired()'s check for a OneOffSchedule. Confirmed real
+    # with a live script before this fix: two RecurringSchedule riders,
+    # both weekdays=[today's weekday], a window already hours in the past,
+    # still matched for "today" by the real engine.
+    monkeypatch.setattr(scoring_module, "date", _FixedThursday)
+    thursday = _FixedThursday.today()
+    assert thursday.weekday() == 3
+
+    schedule = RecurringSchedule(
+        weekdays=[3], earliest_departure_time=time(9, 0), latest_departure_time=time(9, 30)
+    )
+    well_past_todays_window = datetime(2026, 11, 19, 15, 0)  # 3pm, window ended at 9:30am
+
+    instances = expand_schedule(schedule, now=well_past_todays_window)
+
+    assert len(instances) == 1
+    assert instances[0].earliest_departure.date() == date(2026, 11, 26)  # next Thursday
+
+
+def test_expand_schedule_recurring_live_today_keeps_today_before_todays_window_ends(
+    monkeypatch,
+):
+    # The boundary this test pins down: the shift above only fires once
+    # today's own window has actually passed, not just because it's "live
+    # today" at all -- a rider checking in before their own 9:30 cutoff
+    # still gets today's own instance, exactly as before this fix.
+    monkeypatch.setattr(scoring_module, "date", _FixedThursday)
+    thursday = _FixedThursday.today()
+
+    schedule = RecurringSchedule(
+        weekdays=[3], earliest_departure_time=time(9, 0), latest_departure_time=time(9, 30)
+    )
+    before_todays_window_ends = datetime(2026, 11, 19, 8, 0)  # 8am, window ends at 9:30am
+
+    instances = expand_schedule(schedule, now=before_todays_window_ends)
+
+    assert len(instances) == 1
     assert instances[0].earliest_departure.date() == thursday
 
 
