@@ -188,11 +188,33 @@ def compatibility_score(
 def expand_schedule(
     schedule: Union[OneOffSchedule, RecurringSchedule],
     reference_date: Optional[date] = None,
+    now: Optional[datetime] = None,
 ) -> list[OneOffSchedule]:
     """Concrete one-off windows, one per weekday in schedule.weekdays, each
     anchored to that weekday's *next* occurrence on or after reference_date
     (today, by default) -- e.g. weekdays=[0, 1, 2, 3, 4] becomes 5
     instances.
+
+    When reference_date is left at its default (the live "today" path --
+    recurring-vs-recurring scoring in on_new_request()/match_batch(), via
+    _instances_for_pair() in engine.py), a weekday matching today's own
+    weekday used to always land on today's calendar date, even once
+    today's own latest_departure_time had already passed -- there's no
+    equivalent here of is_expired()'s check for a OneOffSchedule. Confirmed
+    real with a live script: two RecurringSchedule riders, both
+    weekdays=[today's weekday], window 00:00-00:01 (minutes after midnight,
+    so already hours past by any normal time of day) still matched for
+    "today," even though today's own instance of that window is long gone.
+    Harmless when both sides of a RecurringSchedule-vs-RecurringSchedule
+    comparison expand with this same default reference_date (both shift the
+    same way, so the overlap check still agrees with itself), but still a
+    real violation of what is_expired()'s own logic exists to prevent, so
+    fixed at the source rather than left for a future caller that isn't
+    symmetric to trip over. Only applies when reference_date wasn't passed
+    explicitly -- _instances_for_pair()'s own recurring-vs-one-off anchor
+    (always a specific date the one-off rider actually asked for, never
+    "today") is untouched; that side's one-off counterpart already can't be
+    expired itself (is_expired() is checked upstream before scoring).
 
     A OneOffSchedule expands to itself (single-element list) -- already a
     one-off window, nothing to do.
@@ -230,10 +252,16 @@ def expand_schedule(
     if isinstance(schedule, OneOffSchedule):
         return [schedule]
 
+    live_today = reference_date is None
     reference_date = reference_date or date.today()
+    now = now or datetime.utcnow()
     instances = []
     for weekday in schedule.weekdays:
         days_ahead = (weekday - reference_date.weekday()) % 7
+        if live_today and days_ahead == 0 and now > datetime.combine(
+            reference_date, schedule.latest_departure_time
+        ):
+            days_ahead = 7
         instance_date = reference_date + timedelta(days=days_ahead)
         instances.append(
             OneOffSchedule(
