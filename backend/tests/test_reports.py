@@ -145,6 +145,26 @@ def test_post_report_with_a_reason_made_only_of_invisible_characters_is_rejected
     assert _row_count(make_session_factory(), created["id"]) == 0
 
 
+def test_post_report_with_a_reason_made_only_of_control_characters_is_rejected():
+    # Same gap as app/schemas.py's RideRequestCreate fields -- the
+    # invisible-characters fix just above only ever covered Unicode
+    # category Cf (zero-width space, BOM, ...), not category Cc (the
+    # C0/C1 control characters), which renders exactly as invisibly in a
+    # real browser but isn't whitespace or Cf. Confirmed this was real
+    # before this fix: this exact reason validated cleanly and was durably
+    # stored by a real 201.
+    payload = _one_off_payload("rider-report-control-reason", contact="555-0609")
+
+    with TestClient(app) as client:
+        created = client.post("/requests", json=payload).json()
+        response = client.post(
+            f"/requests/{created['id']}/report", json={"reason": "\x01\x02\x03"}
+        )
+
+    assert response.status_code == 422
+    assert _row_count(make_session_factory(), created["id"]) == 0
+
+
 def test_post_report_with_a_reason_past_the_length_ceiling_is_rejected():
     # Same gap as app/schemas.py's RideRequestCreate fields (rider_id/
     # contact) -- Field(min_length=1) put a floor on `reason` but never a

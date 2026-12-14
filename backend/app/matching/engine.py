@@ -14,6 +14,7 @@ plus incremental matching (#5) below.
 
 import asyncio
 import logging
+import threading
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 from uuid import UUID
@@ -29,12 +30,65 @@ from app.matching.scoring import (
     is_expired,
     temporal_score,
 )
-from app.schemas import MatchGroup, OneOffSchedule, RequestStatus, RideRequest
+from app.schemas import MatchGroup, OneOffSchedule, RecurringSchedule, RequestStatus, RideRequest
 
 if TYPE_CHECKING:
     from app.store import RequestStore
 
 logger = logging.getLogger(__name__)
+
+
+def _instances_for_pair(
+    schedule: "OneOffSchedule | RecurringSchedule",
+    other_schedule: "OneOffSchedule | RecurringSchedule",
+) -> list[OneOffSchedule]:
+    """expand_schedule()'s own `reference_date` defaults to today, which
+    only ever reaches the *nearest* upcoming occurrence of each weekday
+    (0-6 days out) -- correct for RecurringSchedule-vs-RecurringSchedule
+    (both sides anchor to the same "today", so a shared weekday's
+    instances land on the same calendar date and only the time-of-day
+    actually matters), but wrong for RecurringSchedule-vs-OneOffSchedule:
+    a one-off rider's own date can be arbitrarily far in the future
+    (nothing in OneOffSchedule bounds how far ahead earliest_departure/
+    latest_departure can be), and "today" has no relation to it at all.
+
+    Confirmed this was real, not theoretical, with a live script before
+    this fix: a recurring commuter ("every Monday, 9:00-9:30") pooled via
+    on_new_request(), then a one-off rider posting for a Monday *three
+    weeks out* at the same origin/destination with an overlapping time
+    window (9:05-9:20) -- a textbook match on every other dimension --
+    never matched. expand_schedule(candidate.schedule) (the recurring
+    side) always anchored to today's real date, so it only ever produced
+    *this* week's Monday, not the one three weeks out the one-off rider
+    actually asked for; temporal_score() saw two different calendar dates
+    and scored 0.0 overlap no matter how good the rest of the score was.
+    The same gap exists for any one-off request dated beyond the
+    recurring side's single nearest occurrence, which is the common case
+    for a weekly commuter and a rider planning more than a few days
+    ahead -- not a rare edge case.
+
+    Fix: when scoring a RecurringSchedule against a OneOffSchedule,
+    anchor the recurring side's expansion at the one-off side's own
+    date(s) instead of "today", so a shared weekday's instance lands
+    exactly where the one-off rider actually needs it, however far out
+    that is. Anchors at both earliest_departure's and latest_departure's
+    own dates (usually the same day, so no extra work in the common case)
+    so a one-off window that happens to straddle midnight doesn't miss
+    the weekday on the later side of it either. Leaves
+    RecurringSchedule-vs-RecurringSchedule and the one-off side itself
+    (already a concrete date, nothing to anchor) exactly as before.
+    """
+    if isinstance(schedule, RecurringSchedule) and isinstance(other_schedule, OneOffSchedule):
+        anchor_dates = {
+            other_schedule.earliest_departure.date(),
+            other_schedule.latest_departure.date(),
+        }
+        instances: list[OneOffSchedule] = []
+        for anchor_date in anchor_dates:
+            instances.extend(expand_schedule(schedule, reference_date=anchor_date))
+        return instances
+    return expand_schedule(schedule)
+
 
 # A typical sedan's usable passenger capacity for a shared ride -- the
 # "vehicle/trip capacity" docs/MATCHING_ALGORITHM.md's hard constraint
@@ -71,6 +125,58 @@ class MatchingEngine:
         store: Optional["RequestStore"] = None,
     ) -> None:
         self._unmatched: list[RideRequest] = []
+        # Guards every read-modify-write of self._unmatched (the prune-and-
+        # rebuild at the top of on_new_request(), the append/remove calls
+        # further down, and remove_from_pool()). on_new_request() runs on
+        # this engine's single asyncio event loop (run_forever()'s own
+        # task), but POST /requests/{id}/cancel's cancel_request()
+        # (app/router.py) is a sync FastAPI route -- Starlette dispatches
+        # those to a real threadpool worker, a genuinely different OS
+        # thread, and it calls remove_from_pool() directly and
+        # synchronously from there, with nothing serializing it against
+        # whatever this engine's own event-loop thread is doing to the
+        # same list at that exact moment.
+        #
+        # Without this lock, the prune step's `self._unmatched = [r for r
+        # in self._unmatched if ...]` -- a read-then-write that takes real
+        # wall-clock time over a real pool, not one atomic step -- can
+        # start iterating a snapshot of the list, have a concurrent
+        # remove_from_pool() call (on the other thread) read that same
+        # snapshot, remove its target, and write the result back first,
+        # and then have the prune step finish and write *its* result back
+        # on top -- built from the stale snapshot that still included the
+        # just-cancelled request, silently undoing the removal and putting
+        # a request its own poster already got a 200 for cancelling right
+        # back into live contention for a future match. Confirmed real,
+        # not theoretical, with a deterministic reproduction before this
+        # fix (tests/test_engine.py's
+        # test_on_new_request_does_not_resurrect_a_request_cancelled_mid_prune):
+        # pausing the prune step's own predicate mid-iteration (standing in
+        # for a real thread-scheduler preemption, same technique the
+        # other store-backed races in this file already use), running a
+        # real remove_from_pool() to completion in that exact window, then
+        # letting the prune step resume -- the cancelled request was back
+        # in self._unmatched afterward, with nothing having reverted the
+        # removal on purpose.
+        #
+        # This doesn't by itself risk corrupting a stored match: on_new_request()
+        # already rechecks the store (not this in-memory list) right before
+        # ever committing a match, so a resurrected-but-actually-cancelled
+        # pool entry can still only ever be caught and dropped there, never
+        # silently matched for real. But a resurrected entry that's never
+        # caught that way either (nothing else ever matches it, e.g. a
+        # cancelled RecurringSchedule, which never expires on its own) sits
+        # in this pool, rescored against every future candidate, for the
+        # rest of the process's life -- the same unbounded-growth-over-a-
+        # real-reachable-path shape as every other self._unmatched leak
+        # already fixed in this file (expired members, capacity-impossible
+        # members), just reached by a genuine data race instead of a
+        # missing check. A plain threading.Lock (not asyncio.Lock) is what
+        # actually closes this: the hazard is between a real OS thread and
+        # this engine's own event-loop thread, the same shape
+        # app/geocoding.py's own rate-limit lock already guards against for
+        # a different piece of shared state.
+        self._unmatched_lock = threading.Lock()
         self.vehicle_capacity = vehicle_capacity
         # Optional (TASKS.md #9): when set, persists a request's status/
         # matched_with the moment this engine flips them, so a match
@@ -80,16 +186,42 @@ class MatchingEngine:
         self._store = store
         # The real-time pipeline docs/MATCHING_ALGORITHM.md describes:
         # requests trickle in via `incoming` (fed by submit(), drained by
-        # run_forever()), and each resulting match is published to
-        # `matches` for a subscriber -- TASKS.md #6's WebSocket -- to read.
+        # run_forever()), and each resulting match is published to every
+        # subscribe()'d queue -- TASKS.md #6's WebSocket -- to read.
         self.incoming: "asyncio.Queue[RideRequest]" = asyncio.Queue()
-        self.matches: "asyncio.Queue[MatchGroup]" = asyncio.Queue()
-        # Real fan-out for TASKS.md #12: `self.matches` alone only lets one
+        # Real fan-out for TASKS.md #12: a single shared queue only lets one
         # reader ever drain a given match (a second simultaneous WS
         # connection would just starve, per the gap router.py's own
         # docstring used to flag). Each subscribe() call hands out an
-        # independent queue that run_forever() also feeds, so N connected
+        # independent queue that run_forever() feeds, so N connected
         # clients each get a copy of every match, not N-1 of them starving.
+        #
+        # This used to be a single `self.matches` queue, kept alongside
+        # `_subscribers` once task 12 introduced the latter -- but nothing
+        # in this app's actual request path ever reads `self.matches`:
+        # app/router.py's stream_matches() only ever reads from a
+        # subscribe()'d queue (the whole point of task 12's fix), and
+        # app/simulate.py stopped reading it even earlier, once its own
+        # single-global-connection approach turned out to be a real
+        # privacy leak and got replaced with one real WebSocket connection
+        # per posted request (see simulate.py's own docstring). That left
+        # `self.matches` with no consumer anywhere outside this module's
+        # own tests, while run_forever() kept `put()`ing every match onto
+        # it regardless, for the life of the process. Confirmed this was
+        # real, not theoretical, with a live script before this fix: ran
+        # 200 ordinary, compatible request pairs through a real engine with
+        # no WebSocket ever connected (the actual shape of a long-running
+        # deployed process between individual matches, not a contrived
+        # setup) -- `engine.matches.qsize()` came back 200, growing by one
+        # for every match made, exactly the kind of unbounded,
+        # never-collected growth over a real reachable path SCOPE.md's
+        # ~1,000-person real deployment (not a one-off demo process) would
+        # hit for as long as it stayed up. Dropping the dead queue entirely
+        # (not just draining it somewhere) removes the leak at the source;
+        # `subscribe()`'s own per-connection queues are already bounded by
+        # the connection's own lifetime (stream_matches()'s own
+        # unsubscribe() in its `finally`), so there's nothing else here
+        # that grows without a real consumer to match it.
         self._subscribers: list["asyncio.Queue[MatchGroup]"] = []
 
     def match_batch(self, requests: list[RideRequest]) -> list[MatchGroup]:
@@ -111,7 +243,6 @@ class MatchingEngine:
         scored_pairs: list[tuple[float, UUID, UUID, OneOffSchedule, OneOffSchedule]] = []
         seen_pairs: set[frozenset[UUID]] = set()
         for request in open_requests:
-            windows_a = expand_schedule(request.schedule)
             for candidate in candidates[request.id]:
                 pair_key = frozenset((request.id, candidate.id))
                 if pair_key in seen_pairs:
@@ -123,7 +254,13 @@ class MatchingEngine:
                 if directional_score(request, candidate) < MIN_DIRECTIONAL_SCORE:
                     continue
 
-                windows_b = expand_schedule(candidate.schedule)
+                # Anchored per-pair, not once per `request` -- see
+                # _instances_for_pair()'s own docstring for why a
+                # recurring side's expansion has to depend on which
+                # specific one-off date (if any) it's being compared
+                # against, not just "today".
+                windows_a = _instances_for_pair(request.schedule, candidate.schedule)
+                windows_b = _instances_for_pair(candidate.schedule, request.schedule)
                 # Track which window pair actually produced the best score,
                 # not just the score itself -- explain_match() below needs
                 # the real overlapping windows, not an arbitrary one.
@@ -243,12 +380,13 @@ class MatchingEngine:
         # normally, but the seats_needed=4 request was still sitting in
         # self._unmatched afterward, with nothing anywhere having ever
         # touched it.
-        if self._unmatched:
-            self._unmatched = [
-                r
-                for r in self._unmatched
-                if not is_expired(r) and can_ever_be_matched(r, self.vehicle_capacity)
-            ]
+        with self._unmatched_lock:
+            if self._unmatched:
+                self._unmatched = [
+                    r
+                    for r in self._unmatched
+                    if not is_expired(r) and can_ever_be_matched(r, self.vehicle_capacity)
+                ]
 
         # Same expiry gate as match_batch(): an already-expired request
         # (TASKS.md #14) never joins the pool or wins a match, and an
@@ -259,7 +397,6 @@ class MatchingEngine:
 
         origin_index, destination_index = build_indexes(self._unmatched)
         candidates = candidates_for(request, origin_index, destination_index)
-        windows_new = expand_schedule(request.schedule)
 
         best_score: Optional[float] = None
         best_candidate: Optional[RideRequest] = None
@@ -272,7 +409,12 @@ class MatchingEngine:
                 continue
             if directional_score(request, candidate) < MIN_DIRECTIONAL_SCORE:
                 continue
-            windows_existing = expand_schedule(candidate.schedule)
+            # Anchored per-pair, not once per incoming `request` -- see
+            # _instances_for_pair()'s own docstring for why a recurring
+            # side's expansion has to depend on which specific one-off
+            # date (if any) it's being compared against, not just "today".
+            windows_new = _instances_for_pair(request.schedule, candidate.schedule)
+            windows_existing = _instances_for_pair(candidate.schedule, request.schedule)
             for window_a in windows_new:
                 for window_b in windows_existing:
                     # Same hard cutoff as match_batch() above -- a window
@@ -292,7 +434,8 @@ class MatchingEngine:
             # starting from the very first call that ever sees it instead
             # of a later one.
             if can_ever_be_matched(request, self.vehicle_capacity):
-                self._unmatched.append(request)
+                with self._unmatched_lock:
+                    self._unmatched.append(request)
             return []
 
         # best_candidate came from the self._unmatched pool read above, but
@@ -317,8 +460,9 @@ class MatchingEngine:
         if self._store is not None:
             current_candidate = self._store.get(best_candidate.id)
             if current_candidate is not None and current_candidate.status != RequestStatus.OPEN:
-                self._unmatched = [r for r in self._unmatched if r.id != best_candidate.id]
-                self._unmatched.append(request)
+                with self._unmatched_lock:
+                    self._unmatched = [r for r in self._unmatched if r.id != best_candidate.id]
+                    self._unmatched.append(request)
                 return []
 
         # Same race, the other side of the pair: `request` itself (not yet
@@ -370,18 +514,21 @@ class MatchingEngine:
                 # pooling something is worth doing at all).
                 current_candidate = self._store.get(best_candidate.id)
                 if current_candidate is None or current_candidate.status != RequestStatus.OPEN:
-                    self._unmatched = [
-                        r for r in self._unmatched if r.id != best_candidate.id
-                    ]
+                    with self._unmatched_lock:
+                        self._unmatched = [
+                            r for r in self._unmatched if r.id != best_candidate.id
+                        ]
                 current_request = self._store.get(request.id)
                 if (
                     current_request is not None
                     and current_request.status == RequestStatus.OPEN
                     and can_ever_be_matched(current_request, self.vehicle_capacity)
                 ):
-                    self._unmatched.append(request)
+                    with self._unmatched_lock:
+                        self._unmatched.append(request)
                 return []
-        self._unmatched.remove(best_candidate)
+        with self._unmatched_lock:
+            self._unmatched.remove(best_candidate)
         return [
             MatchGroup(
                 request_ids=[request.id, best_candidate.id],
@@ -402,15 +549,22 @@ class MatchingEngine:
         object this pool holds, so flipping that fresh copy's status alone
         wouldn't stop a still-pooled request from winning a future match --
         this is what actually does. A no-op if the request was never
-        pooled (already matched, or still sitting in `incoming`)."""
-        self._unmatched = [r for r in self._unmatched if r.id != request_id]
+        pooled (already matched, or still sitting in `incoming`).
+
+        Called directly from POST /requests/{id}/cancel -- a sync route
+        Starlette runs on a real threadpool worker, a different OS thread
+        than the one this engine's own on_new_request()/run_forever() runs
+        on -- so this shares self._unmatched_lock with every other mutation
+        of self._unmatched instead of racing them. See that lock's own
+        docstring (__init__) for the real interleaving this closes."""
+        with self._unmatched_lock:
+            self._unmatched = [r for r in self._unmatched if r.id != request_id]
 
     def subscribe(self) -> "asyncio.Queue[MatchGroup]":
         """Registers a new queue that receives a copy of every future match
-        alongside the shared `self.matches` queue -- call this once per
-        WebSocket connection (TASKS.md #12 needs two simultaneous tabs to
-        both see the same match) and unsubscribe() when that connection
-        closes."""
+        -- call this once per WebSocket connection (TASKS.md #12 needs two
+        simultaneous tabs to both see the same match) and unsubscribe()
+        when that connection closes."""
         queue: "asyncio.Queue[MatchGroup]" = asyncio.Queue()
         self._subscribers.append(queue)
         return queue
@@ -421,9 +575,9 @@ class MatchingEngine:
     async def run_forever(self) -> None:
         """Drain `incoming` one request at a time, running each through
         on_new_request() (never a full recompute) and publishing any
-        resulting match to `matches` plus every subscribe()'d queue. Runs
-        until cancelled -- intended to be launched as a background task,
-        e.g. by TASKS.md #6's app startup and by #8's simulator.
+        resulting match to every subscribe()'d queue. Runs until cancelled
+        -- intended to be launched as a background task, e.g. by TASKS.md
+        #6's app startup and by #8's simulator.
 
         on_new_request() failing for one request (e.g. a transient DB
         error from store.save()) must not take the whole loop down -- this
@@ -464,7 +618,6 @@ class MatchingEngine:
                     if current is not None and current.status != RequestStatus.OPEN:
                         continue
                 for match in self.on_new_request(request):
-                    await self.matches.put(match)
                     for subscriber in self._subscribers:
                         await subscriber.put(match)
             except Exception:

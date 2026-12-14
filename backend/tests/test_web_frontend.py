@@ -101,6 +101,49 @@ def test_submitting_recurring_schedule_creates_request_visible_on_browse_page():
     assert "recurring-rider" in browse_response.text
 
 
+def test_browse_page_shows_recurring_weekdays_as_day_names_not_raw_integers():
+    # Not a numbered "Up next" item -- found while reading app/templates/
+    # for a real bug. /new's own form (new_request.html) already maps
+    # weekdays=[0..6] to "Mon".."Sun" for its checkboxes, but /browse
+    # (browse.html) -- the page SCOPE.md's whole "privacy-safe browsing"
+    # MVP item is about, the one a real stranger reads to decide whether a
+    # recurring commuter's days line up with their own -- rendered the raw
+    # Python list straight through instead: "Recurring: days [0, 2, 4],
+    # ...". That's genuinely misleading, not just unpolished: 0-indexed,
+    # Monday-first weekday numbering isn't a convention most people know on
+    # sight (plenty would guess 0 means Sunday), so a real reader has no
+    # way to tell which days this request actually covers without reading
+    # this app's own source. Confirmed real, not theoretical, with a live
+    # TestClient call before this fix: posting weekdays=["0","2","4"] and
+    # then reading /browse's own response text showed the literal
+    # substring "[0, 2, 4]", not "Mon, Wed, Fri".
+    form_data = {
+        "rider_id": "weekday-names-rider",
+        "origin_place": "Fairfax",
+        "origin_lat": str(FAIRFAX[0]),
+        "origin_lng": str(FAIRFAX[1]),
+        "destination_place": "Aldie",
+        "destination_lat": str(ALDIE[0]),
+        "destination_lng": str(ALDIE[1]),
+        "schedule_type": "recurring",
+        "weekdays": ["0", "2", "4"],
+        "earliest_departure_time": "09:00",
+        "latest_departure_time": "09:30",
+        "seats_needed": "1",
+        "contact": "555-0201",
+    }
+
+    with TestClient(app) as client:
+        post_response = client.post("/new", data=form_data, follow_redirects=False)
+        assert post_response.status_code == 303
+
+        browse_response = client.get("/browse")
+
+    assert browse_response.status_code == 200
+    assert "Mon, Wed, Fri" in browse_response.text
+    assert "[0, 2, 4]" not in browse_response.text
+
+
 def test_missing_geocoded_coordinates_reprompts_form_without_creating_request():
     form_data = _one_off_form("no-geocode-rider")
     form_data["origin_lat"] = ""

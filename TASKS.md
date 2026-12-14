@@ -61,6 +61,549 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 71. Reject a rider_id/contact/report-reason made only of control characters, not just Cf-category invisible ones
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this evening run went looking for a real bug the
+  same way the last several runs did. Full suite passed clean first
+  (241/241), and I read through essentially the entire backend again
+  (schemas, store, privacy, retention, reports, geo, geocoding, the
+  matching engine/scoring/bucketing, router, web, both templates, both
+  static JS files, the migrations, sample_data, simulate.py) without
+  finding anything new in any of that -- so I went back to task 58's own
+  fix in `app/schemas.py`'s `_reject_blank()` and asked whether it actually
+  covers every Unicode category that renders as nothing, or just the one
+  category that bug happened to be reported with.
+- Task 58 made `_reject_blank()` reject a rider_id/contact/report-reason
+  made up of nothing but whitespace or Unicode category Cf (zero-width
+  space, the BOM, the joiner/non-joiner, the directional marks) -- every
+  one of those is "designed to render as nothing," which is exactly why
+  that fix closed the gap it closed. But category Cc -- the C0/C1 control
+  characters, e.g. U+0001-U+0008, U+000B-U+001F, U+007F, U+0080-U+009F --
+  renders exactly as invisibly in a real browser, and the fix never
+  checked for it: none of those characters are `isspace()` (only the
+  whitespace-shaped controls `\t\n\r\x0b\x0c` are, and those were already
+  caught), and none of them are category Cf either, so they sailed
+  straight through the same check task 58 wrote to catch this whole class
+  of input. Confirmed this was real, not theoretical, with a live
+  TestClient call before writing any fix: `POST /requests` with
+  `rider_id="\x01\x02\x03"` and `contact="\x01\x02\x03"` (three ordinary
+  C0 control characters, no NUL byte involved) validated cleanly through
+  `_reject_blank()` and returned a real `201`, not the `422` this
+  function's whole job is to produce for exactly this shape of input --
+  the identical "Matched! Your ride partner, :" blank-name gap task 58
+  already fixed once, just reached through a different invisible Unicode
+  category than the one that bug report happened to name.
+- Fix: `_reject_blank()` now rejects a value where every character is
+  whitespace or Unicode category Cf *or Cc*, instead of just Cf. Still
+  deliberately narrow and still doesn't strip or normalize anything -- a
+  real value that merely contains an incidental control character
+  alongside real content (e.g. a stray control byte pasted into the
+  middle of a name) is left exactly as typed, same stance this function
+  already takes on incidental whitespace and incidental Cf characters.
+  U+0000 (NUL) is itself category Cc, so an all-NUL value now gets caught
+  here too, ahead of `_reject_nul()` -- harmless overlap, since
+  `_reject_nul()` still does the separate job this new check doesn't
+  touch: catching a NUL mixed into otherwise-real content ("John\x00doe"),
+  which isn't "every character is blank" and so wouldn't be caught here.
+- Tests: `tests/test_schemas.py` adds
+  `test_ride_request_create_rejects_a_rider_id_or_contact_made_only_of_control_characters`
+  (three control-only payloads, both fields, directly against
+  `RideRequestCreate`) and
+  `test_ride_request_create_keeps_a_real_value_with_an_incidental_control_character`
+  (a real value with one incidental control character isn't over-rejected,
+  mirroring task 58's own equivalent test for Cf characters).
+  `tests/test_requests_api.py` adds
+  `test_create_request_rejects_a_rider_id_or_contact_made_only_of_control_characters`,
+  the real `POST /requests` reproduction above. `tests/test_reports.py`
+  adds `test_post_report_with_a_reason_made_only_of_control_characters_is_rejected`,
+  the same shape through `POST /requests/{id}/report`. Ran all eight
+  (parametrized) new rejection cases against the pre-fix code first
+  (temporarily stashing just `app/schemas.py`) to confirm they actually
+  fail there -- a real `201` instead of `422` on every one of them, not
+  just that they pass now; the "keeps a real value" test correctly passed
+  both before and after, confirming this isn't over-rejecting. Full suite:
+  250 tests, up from 241, all green.
+
+### 70. Stop /browse from showing a recurring request's weekdays as a raw Python list of integers
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this morning run went looking for a real bug the
+  same way the last several runs did. Full suite passed clean first
+  (240/240), and a long re-read of the matching engine, scoring, store,
+  retention, privacy, router, and the frontend JS (all the usual places
+  recent runs have found real bugs) didn't turn up anything new there --
+  so I widened the search to the templates themselves and found a genuine
+  inconsistency between the two places this app renders `weekdays`.
+- `app/templates/new_request.html` (the posting form) already solved this
+  exact problem for its own weekday checkboxes: `{% set day_names =
+  ["Mon", "Tue", ...] %}` maps the 0-6 (Monday=0) convention
+  `RecurringSchedule.weekdays` actually uses to something a person reads
+  without having to know that convention exists. But
+  `app/templates/browse.html` -- the page SCOPE.md's own "privacy-safe
+  browsing" MVP item is about, the one a real stranger actually reads to
+  decide whether a recurring commuter's days line up with their own --
+  just interpolated `{{ r.schedule.weekdays }}` directly, rendering
+  Jinja's default `str()` of the raw Python list. Confirmed real, not
+  theoretical, with a live TestClient call before this fix: posting a
+  recurring request with `weekdays=["0","2","4"]` and reading `/browse`'s
+  own response text back showed the literal substring "Recurring: days
+  [0, 2, 4], 08:45:00 - 09:45:00" -- meaningless to a real person without
+  reading this app's own source to learn that 0 means Monday, not Sunday
+  (a very common alternate convention plenty of people would guess
+  instead). For an app whose whole point is a real ~1,000-person community
+  reading this exact list to find a compatible ride (SCOPE.md), showing a
+  developer-facing list literal instead of day names is a real, if
+  smaller, instance of the same "a real reader sees something misleading"
+  shape as the invisible-rider_id/contact fixes already in this log, not
+  just unpolished formatting.
+- Fix: `browse.html` now reuses the same `day_names` list `new_request.html`
+  already defines, mapped over `r.schedule.weekdays` with a `{% for %}`
+  loop joined by ", " -- same convention, same mapping, now rendered
+  consistently in the one other place this app shows weekdays to a human.
+  Left the time-of-day fields (`08:45:00` instead of a trimmed `08:45`)
+  and everything else on this page untouched -- a `datetime.time`'s own
+  `str()` is at least unambiguous once read, not actively misleading the
+  way a bare list of 0-indexed integers is, so that's a separate, smaller
+  polish item, not this fix's scope.
+- Tests: `tests/test_web_frontend.py` adds
+  `test_browse_page_shows_recurring_weekdays_as_day_names_not_raw_integers`
+  (the real reproduction above, through the actual `POST /new` ->
+  `GET /browse` flow), asserting the rendered page contains "Mon, Wed,
+  Fri" and not the literal "[0, 2, 4]". Ran it against the pre-fix
+  template first (temporarily stashing just `app/templates/browse.html`)
+  to confirm it actually fails there -- the raw-list substring really was
+  in the response, not just that the new assertion passes now. Full
+  suite: 241 tests, up from 240, all green.
+
+### 69. Stop a concurrent cancel from getting silently undone by `on_new_request()`'s own prune step
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this evening run went looking for a real bug the
+  same way the last several runs did. Full suite passed clean first
+  (239/239), so I read through the whole backend again, paying particular
+  attention to the concurrency-hazard shape tasks 49/51/53/57 already found
+  real bugs in (a sync FastAPI route running on a threadpool worker, racing
+  against this engine's own asyncio event-loop thread) -- and found one
+  more instance of it that those fixes didn't actually close.
+- `app/matching/engine.py`'s `on_new_request()` opens with an unconditional
+  prune step -- `self._unmatched = [r for r in self._unmatched if not
+  is_expired(r) and can_ever_be_matched(r, self.vehicle_capacity)]` -- that
+  runs on *every single call*, on this engine's one event-loop thread
+  (`run_forever()`'s own task). But `POST /requests/{id}/cancel`'s
+  `cancel_request()` (`app/router.py`) is a sync route, which Starlette
+  dispatches to a real threadpool worker, and it calls
+  `remove_from_pool()` directly and synchronously from there -- a
+  genuinely different OS thread, with nothing serializing it against
+  whatever this engine's own event-loop thread is doing to
+  `self._unmatched` at that exact moment. Tasks 49/51/53 already closed
+  the races where a cancel lands *during the scoring* of a specific
+  `on_new_request()` call (by rechecking the store right before
+  committing a match); this is a different gap, one level up: the prune
+  step's own `self._unmatched = [...]` is a read-then-write over the
+  *whole pool* that takes real wall-clock time (not one atomic step), and
+  it runs before any of those scoring rechecks even start, for *every*
+  incoming request, not just ones that happen to be scoring against the
+  cancelled request's own id.
+- Confirmed this was real, not theoretical, with a deterministic
+  reproduction before writing any fix (the same "pause mid-call via a
+  monkeypatched function, run the real concurrent call from another
+  thread in that exact window" technique tasks 49/51/53's own tests
+  already use): paused the prune step's `can_ever_be_matched()` check
+  while it was still looking at an unrelated pool member -- *after* it had
+  already decided to keep a separate, real "cancel target" earlier in the
+  same list -- then ran a real `remove_from_pool()` for that cancel
+  target from another thread in that exact window, then let the paused
+  prune step resume into its own reassignment. Pre-fix, the cancel target
+  was back in `self._unmatched` afterward: the prune step's own write,
+  built from a snapshot that pre-dated the removal, landed on top of it
+  and silently undid it, putting a request its own poster already got a
+  200 for cancelling right back into live contention for a future match.
+- This doesn't risk corrupting a stored match on its own -- `on_new_request()`
+  already rechecks the *store* (not this in-memory list) right before ever
+  committing one, so a resurrected-but-actually-cancelled pool entry can
+  still only ever be caught and dropped there, never silently matched for
+  real. But an entry that's never caught that way either (nothing else
+  ever matches it -- a cancelled `RecurringSchedule`, say, which never
+  expires on its own) just sits in this pool, rescored against every
+  future candidate, for the rest of the process's life -- the same
+  unbounded-growth-over-a-real-reachable-path shape as every other
+  `self._unmatched` leak already fixed in this log (tasks 44, 47, 68),
+  just reached by a genuine data race between two real threads instead of
+  a missing check.
+- Fix: a plain `threading.Lock` (`self._unmatched_lock`, not an
+  `asyncio.Lock` -- the hazard is between a real OS thread and this
+  engine's own event-loop thread, the same shape `app/geocoding.py`'s own
+  rate-limit lock from task 30 already guards against for different
+  shared state), held around every read-modify-write of `self._unmatched`:
+  the prune step, both append sites, both remove-and-reinsert sites in the
+  store-recheck/`save_pair_if_both_open` failure paths, the final success
+  `.remove()`, and `remove_from_pool()` itself. No behavior change for the
+  single-threaded case this suite already exercises -- same prune logic,
+  same append/remove calls, just serialized against `remove_from_pool()`'s
+  own real-thread entry point now.
+- Tests: `tests/test_engine.py` adds
+  `test_on_new_request_does_not_resurrect_a_request_cancelled_mid_prune`,
+  the real reproduction above, using real `threading.Thread`s and
+  `threading.Event`s the same way the existing mid-scoring race tests in
+  this file already do. Ran it against the pre-fix code first (temporarily
+  stashing just the `self._unmatched_lock` additions in
+  `app/matching/engine.py`) to confirm it actually fails there -- the
+  cancelled request really did come back in `self._unmatched`, not just
+  that it passes now. Full suite: 240 tests, up from 239, all green; ran
+  the new test (and the full `test_engine.py` module) several times in a
+  row to confirm it isn't flaky now that real threads are involved.
+
+### 68. Stop every successful match from leaking forever in an unread `engine.matches` queue
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this morning run went looking for a real bug the
+  same way the last several runs did. Full suite passed clean first
+  (238/238), so I read through the whole backend again and found this one
+  in `app/matching/engine.py`'s `MatchingEngine.__init__`/`run_forever()` --
+  not a crash, a race, or an edge-case input, but an ordinary-path resource
+  leak that's been sitting there since task 12 (back when I only had the
+  localhost-demo version of this project, before SCOPE.md's real-deployment
+  goal existed).
+- `run_forever()` published every match it found to two places: every
+  `subscribe()`'d queue (the real fan-out `WS /matches` actually reads from,
+  since task 12's own fix), and a single `self.matches` queue task 12 kept
+  around "for `test_engine.py` and `simulate.py`'s existing single-
+  subscriber usage." That second part stopped being true without anyone
+  going back to remove the queue it justified: `simulate.py` was rewritten,
+  separately, to open one real WebSocket connection per posted request
+  (its own docstring: the old single-global-connection approach "turned out
+  to be a real, exploitable privacy leak"), so it hasn't touched
+  `engine.matches` directly in a long time. That left `self.matches` with
+  no reader anywhere in the actual running app -- `app/router.py`'s
+  `stream_matches()` only ever reads from a `subscribe()`'d queue, which is
+  the whole point of task 12's own fix -- while `run_forever()` kept
+  `put()`ing every match onto it regardless, for the life of the process.
+  `asyncio.Queue()` has no size limit by default, so nothing ever bounded
+  it or ever will on its own.
+- Confirmed this was real, not theoretical, with a live script before
+  writing any fix: ran 200 ordinary, compatible request pairs through a
+  real `MatchingEngine` with `run_forever()` actually running and no
+  WebSocket ever connected -- the normal shape of a long-running deployed
+  process between individual matches, not a contrived setup.
+  `engine.matches.qsize()` came back 200, growing by exactly one per match,
+  with `engine._subscribers` empty the whole time. SCOPE.md's whole point
+  now is shipping this to the real ~1,000-person community as a process
+  that stays up for real, continuous use, not a demo that gets restarted
+  after every run -- a queue that grows by one for every match ever made,
+  forever, with nothing to ever read or garbage-collect its contents, is
+  exactly the kind of unbounded-growth-over-a-real-reachable-path bug this
+  log already has several entries for (duplicate weekdays, the unpruned
+  `_unmatched` pool), just reached by ordinary, successful matching instead
+  of a crafted bad input.
+- Fix: dropped `self.matches` entirely instead of just draining it
+  somewhere -- it had no real consumer left to preserve. `subscribe()`'s
+  own per-connection queues aren't at risk the same way: each one is
+  already bounded by its own connection's lifetime (`stream_matches()`'s
+  `unsubscribe()` in its own `finally`, from the leak task 57 already
+  closed), so there's nothing else here that grows without a matching
+  consumer. Updated the handful of comments that referenced `self.matches`
+  (`__init__`, `subscribe()`'s docstring, `run_forever()`'s docstring, and
+  one in `app/router.py`'s `create_request()`) to describe the real
+  `subscribe()`-based fan-out instead of the now-removed queue.
+- Tests: `tests/test_engine.py` had three tests asserting directly against
+  `engine.matches` (`test_run_forever_publishes_match_for_two_submitted_requests`,
+  `test_run_forever_broadcasts_match_to_every_subscriber`,
+  `test_run_forever_survives_on_new_request_raising`) -- moved all three
+  onto a `subscribe()`'d queue instead, same assertions otherwise. Added
+  `test_run_forever_does_not_retain_a_match_anywhere_when_nothing_is_subscribed`,
+  the real reproduction above (minus the 200x repeat -- two requests is
+  enough to prove a match is made and not retained anywhere on the engine
+  with zero subscribers). Ran the new test against the pre-fix code first
+  (temporarily stashing `app/matching/engine.py`/`app/router.py`) to
+  confirm it actually fails there (`hasattr(engine, "matches")` is `True`
+  pre-fix), not just that it passes now. Full suite: 239 tests, up from
+  238, all green; coverage unchanged at 99% overall.
+
+### 67. Stop /new from silently posting a stale pickup/destination when the retry lookup itself fails
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this morning run went looking for a real bug the
+  same way the last several runs did, and found a real gap in task 61's own
+  fix in `app/static/app.js` -- not a new kind of bug, the same one task 61
+  already named and fixed once, just reachable through a path that fix
+  didn't close.
+- Task 61 made the form's `submit` event handler `await`
+  `ensureGeocodeFieldsMatchTypedPlace(form)` before letting a submission
+  through, specifically so editing a resolved place field and submitting
+  before a fresh lookup for the new text ever finishes (or ever runs) can't
+  silently post the old place's lat/lng under the new place's name. But
+  `geocodeField()` swallows its own fetch failures internally -- a 404 it
+  treats as "place not found" and clears the field, but a transient
+  non-2xx response or a thrown network error just updates the status text
+  and leaves whatever lat/lng was already sitting in the hidden fields
+  alone, on purpose (so a blip doesn't wipe out a field the rider already
+  resolved correctly once). That's the right call for the field itself, but
+  `ensureGeocodeFieldsMatchTypedPlace()` never looked at it: it just
+  `await`ed `geocodeField()` and moved on, and the submit handler treated
+  that `await` finishing as "safe to submit" regardless of whether the
+  lookup it just ran actually caught the field up to what's typed now. So a
+  transient failure on the *retry* lookup reopened the exact hole task 61
+  closed -- just gated behind "the retry itself fails" instead of "no retry
+  ever ran at all."
+- Confirmed this was real, not theoretical, with a live headless-Chromium
+  (Playwright, Node's since this venv has no Python Playwright installed)
+  script against a running server -- same tool and technique task 61's own
+  verification already used for this exact file: resolved `origin_place` to
+  "Fairfax" (lat/lng correctly set to 38.8462/-77.3064), edited the field to
+  "Reston" without blurring, then pressed Enter directly in that field with
+  the next `/geocode` call stubbed to a transient 503 -- before this fix,
+  the form still submitted for real (landed on `/mine/<id>`, a genuine `201`
+  from `POST /requests`), and the row that actually got stored in Postgres
+  held Fairfax's coordinates under a request that reads "Reston" everywhere
+  a human looks at it. Exactly task 61's own failure mode, with "the lookup
+  for the new text fails" standing in for "the lookup never ran."
+- Fix: `ensureGeocodeFieldsMatchTypedPlace()` now returns whether every
+  geocode-tracked field actually ended up matching its own currently-typed
+  place (the same `input.dataset.resolvedFor === place` check task 61
+  already uses to decide whether a field needs re-resolving at all, just
+  checked again *after* attempting it, not only before). The submit
+  handler only calls `form.submit()` when that comes back true; otherwise
+  it re-enables the submit button and resets the `submitting` guard instead
+  of posting a pairing that was never actually confirmed, leaving whatever
+  status text `geocodeField()` already wrote (why the lookup failed) on
+  screen so the rider can just retry. Re-ran the exact reproduction above
+  against the fixed code: the submission is now blocked (stays on `/new`,
+  button re-enabled, status text reads "Lookup failed..."), and confirmed
+  directly against Postgres that no row was ever written for that attempt.
+  Separately re-ran an ordinary resolve-then-submit flow (no failures at
+  all) against the fixed code to confirm the common path is unaffected --
+  lands on `/mine/<id>` same as before, same as task 62's own double-click
+  guard still working unchanged underneath this.
+- No backend change -- this is a pure `app/static/app.js` fix, verified the
+  same way the root README's own task #12 section already establishes as
+  this repo's way of checking frontend-only behavior no backend test can
+  reach. Full backend suite (`pytest`, 238 tests) reruns clean, unchanged by
+  this fix, since nothing here touches `app/*.py`.
+
+### 66. Drop the unused scipy dependency from requirements.txt
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this evening run went looking for a real bug
+  the same way the last several runs did. I read through the whole
+  backend again (every module under `app/`, plus the templates, the
+  static JS, the migrations, and the dispatch side-module) without
+  finding a new one -- the one candidate I thought I'd found (a gap in
+  `engine._instances_for_pair()` for a one-off window spanning more than
+  a week, missing the recurring side's *middle* occurrences) turned out
+  not to actually change any match outcome once I wrote a live
+  reproduction and ran it against the pre-fix code: the existing
+  anchor-at-the-window's-start-date logic already always finds the
+  *first* in-window occurrence of a given weekday whenever one exists
+  (a short proof: the earliest occurrence of a weekday on/after the
+  window's start date is, by definition, no later than any other
+  occurrence of that weekday inside the window, so it's always `<=` the
+  window's own end). That's enough for the greedy engine to notice a
+  match exists at all -- the only thing the old code actually missed was
+  *redundant* later occurrences of the same weekday, which can't change
+  whether a match happens, only (marginally) which exact score two
+  already-matchable requests get. I reverted that change rather than
+  commit a fix for a bug that isn't real.
+- Instead, I found a smaller, real, easily-verified issue while reading
+  `requirements.txt` against `docs/MATCHING_ALGORITHM.md`'s own
+  "Grouping" section: `scipy` has been listed as a dependency since this
+  repo's very first commit, but nothing anywhere actually imports it
+  (`grep -rn "scipy" --include="*.py"` across the whole repo, outside
+  `.venv`, comes back empty). The doc itself explains why: scipy's
+  `linear_sum_assignment` is named only as the "if time allows" *upgrade*
+  path past the greedy baseline ("Ship this first; it's the honest
+  MVP") -- that upgrade was never built, so the dependency it would need
+  was never actually used, just carried along since the start. That's
+  exactly the kind of thing this repo's own stated principles (root
+  CLAUDE.md-equivalent guidance: "don't design for hypothetical future
+  requirements... no half-finished implementations") argue against -- a
+  real person deploying this (task 13) pays for every extra package in
+  install time and image size (`backend/Dockerfile`'s `pip install -r
+  requirements.txt` layer) for a dependency that does nothing today.
+- Fix: dropped `scipy` from `requirements.txt`. Confirmed safe before
+  committing, not just by reasoning about the grep result: uninstalled
+  `scipy` from the backend's own `.venv` and reran the full suite --
+  238 tests, same count and same result as with it installed, nothing
+  anywhere actually needed it at runtime either. If the "upgrade" phase
+  docs/MATCHING_ALGORITHM.md describes ever actually gets built,
+  `scipy` goes back in `requirements.txt` at that point, same as any
+  other real dependency a real feature needs.
+- No code change -- this is a one-line dependency removal, verified by
+  running the existing suite (238 tests, unchanged) against a venv with
+  `scipy` actually absent, not just inferred from the grep.
+
+### 65. Stop /mine/{id} from getting stuck on "Waiting for a match..." forever when the post-match reveal fetch fails once
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this morning run went looking for a real bug the
+  same way the last several runs did. Full suite passed clean first
+  (238/238, same as last run), and I'd already read through every backend
+  module without finding anything new, so I went back to `app/static/
+  live.js` -- the one file `pytest` can never exercise at all (no browser,
+  no JS test runner in this project's automated sandbox, same posture the
+  root README's own task #12 section and tasks 60-62's entries already
+  describe for `app/static/app.js`) -- and found a gap in the half of this
+  exact file those tasks hadn't touched: what happens when the one fetch
+  this page makes after a match arrives doesn't succeed the first time.
+- `live.js`'s WebSocket `message` handler, on seeing a `MatchGroup` that
+  names this page's own request id, does exactly one thing: fetch the
+  counterpart's reveal (`GET /requests/{id}?viewer_request_id=`) and render
+  it. Before this fix, `if (!response.ok) { return; }` treated any non-2xx
+  response -- a transient 500, a dropped connection -- as silent nothing,
+  leaving `waitingMessage` reading "Waiting for a match... this page
+  updates itself, no need to reload" forever. That's a real trap, not a
+  cosmetic one: the server-side match had already happened for real by the
+  time this fetch even ran (the engine commits MATCHED before publishing
+  the event this handler is reacting to), and nothing ever fires a second
+  `MatchGroup` event for the same id to give this handler another chance --
+  so a single failed fetch was the only chance this page ever got, and
+  failing it meant the rider's own page would never say anything different,
+  no matter how long they left it open, directly contradicting the message
+  still on screen. Confirmed this was real, not theoretical, with a live
+  headless-Chromium (Playwright) script against a running server -- same
+  tool and technique the root README's own task #12 section and tasks
+  60-62 already use for this exact file, since there's no other way to
+  exercise client-side JS in this project's sandbox: posted a rider, opened
+  `/mine/<id>`, stubbed the one `GET /requests/<counterpart>
+  ?viewer_request_id=` call this handler makes to return a transient 500,
+  then posted a real compatible rider from another connection -- the real
+  match landed (confirmed server-side: `GET /requests/<id>` came back
+  `"matched"`), but the page sat on "Waiting for a match..." for as long as
+  I left it running, with nothing on screen ever reflecting what had
+  actually happened.
+- Fix: the fetch is now wrapped in `fetchReveal()`, which retries up to 5
+  times, 1 second apart, on either a non-ok response or a thrown network
+  error (the same "treat a transient failure as retry-worthy, not fatal"
+  stance `app/static/app.js`'s `geocodeField()` already takes on its own
+  `/geocode` call). If every attempt still fails -- a real outage, not just
+  a blip -- `waitingMessage` is updated to say plainly that a match
+  happened but the details couldn't load and the rider should reload,
+  instead of leaving the original "no need to reload" message sitting
+  there as something that, for this one rider, just stopped being true.
+  Reloading genuinely works once told to: `my_request_status()`
+  (`app/web.py`) already renders the same reveal server-side from the
+  already-matched row, it's just this page's own live-update path that was
+  missing a way to tell the rider that's what they now need to do. The
+  common, already-working case (first attempt succeeds) is unaffected --
+  confirmed with the same live script, both for an ordinary first-try
+  success and for a fetch that fails once and succeeds on retry, which
+  recovers silently with no error ever shown, exactly as before this fix.
+- No backend change -- this is a pure `app/static/live.js` fix, verified
+  the same way the root README's task #12 section already establishes as
+  this repo's way of checking frontend-only behavior no backend test can
+  reach. Full backend suite (`pytest`, 238 tests) reruns clean, unchanged
+  by this fix, since nothing here touches `app/*.py`.
+
+### 64. Stop a recurring commuter from only ever matching a one-off rider within the current week
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this evening run went looking for a real bug the
+  same way the last several runs did, and found a gap in how
+  `app/matching/engine.py`'s `match_batch()`/`on_new_request()` call
+  `scoring.expand_schedule()` for a `RecurringSchedule` -- not in
+  `expand_schedule()` itself, which does exactly what task 48's own fix
+  already made it do (anchor a weekday to its next real occurrence, not a
+  date in the past).
+- `expand_schedule(schedule)` with no `reference_date` defaults to
+  `date.today()`, which only ever reaches the *nearest* upcoming
+  occurrence of each weekday in a `RecurringSchedule` -- 0 to 6 days out.
+  That's correct for RecurringSchedule-vs-RecurringSchedule (both sides
+  anchor to the same "today," so a shared weekday's instances land on the
+  same calendar date and only the time-of-day actually matters), and it's
+  what task 48's own test already covers for RecurringSchedule-vs-
+  OneOffSchedule -- but only for a one-off date that happens to fall
+  within that same 0-6-day window. Nothing in `OneOffSchedule` bounds how
+  far in the future `earliest_departure`/`latest_departure` can be, and
+  a recurring request is a standing weekly pattern with no end date
+  (docs/MATCHING_ALGORITHM.md's "Request lifecycle" section) -- a weekly
+  Monday commuter really is making that same trip three Mondays from now,
+  not just the nearest one. Confirmed this was real, not theoretical, with
+  a live script before writing any fix: pooled a recurring commuter
+  ("every Monday, 9:00-9:30") via `on_new_request()`, then ran a one-off
+  rider through it for a Monday *three weeks out*, same origin/
+  destination, an overlapping 9:05-9:20 window -- a textbook match on
+  every other dimension -- and got back zero matches, because
+  `expand_schedule(candidate.schedule)` always anchored to today's real
+  date and only ever produced *this* week's Monday, not the one three
+  weeks out the one-off rider actually asked for. `temporal_score()` saw
+  two different calendar dates and scored 0.0 overlap no matter how good
+  the rest of the score was. This isn't a rare edge case -- it's the
+  ordinary shape of "a weekly commuter" matching "someone planning a ride
+  more than a few days ahead," which SCOPE.md's whole recurring-request
+  feature is supposed to cover.
+- Fix: a new `engine._instances_for_pair(schedule, other_schedule)`
+  replaces the bare `expand_schedule()` calls in both `match_batch()` and
+  `on_new_request()`. When `schedule` is a `RecurringSchedule` and
+  `other_schedule` is a `OneOffSchedule`, it anchors the recurring side's
+  expansion at the one-off side's own date(s) -- both
+  `earliest_departure.date()` and `latest_departure.date()` (usually the
+  same day, so no extra work in the common case, but covering a one-off
+  window that happens to straddle midnight too) -- instead of "today," so
+  a shared weekday's instance lands exactly where the one-off rider
+  actually needs it, however far out that is. Every other combination
+  (RecurringSchedule-vs-RecurringSchedule, or the one-off side itself,
+  already a concrete date with nothing to anchor) is untouched. Both
+  `windows_a`/`windows_b` (`match_batch()`) and `windows_new`/
+  `windows_existing` (`on_new_request()`) moved from being computed once
+  per outer request/candidate to once per *pair*, since the anchor now
+  depends on which specific schedule they're being compared against, not
+  just which request they belong to.
+- Tests: `tests/test_engine.py` adds
+  `test_on_new_request_matches_a_recurring_rider_against_a_one_off_occurrence_weeks_out`
+  (the real reproduction above, through the live `on_new_request()` path)
+  and
+  `test_match_batch_matches_a_recurring_rider_against_a_one_off_occurrence_weeks_out`
+  (same gap, `match_batch()`'s own call sites -- kept consistent with
+  `on_new_request()` even though nothing in this codebase actually calls
+  `match_batch()` outside tests, the same reasoning task 53's own note
+  already gives for why the two need to agree with each other). Ran both
+  against the pre-fix code first (temporarily stashing just
+  `app/matching/engine.py`) to confirm they actually fail there -- zero
+  matches instead of one, not just that they pass now. Full suite: 238
+  tests, up from 236, all green.
+
+### 63. Stop two test_engine.py tests from going red on their own in two days, with no code change in between
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this morning run went looking for a real bug the
+  same way the last several runs did. Full suite passed clean first
+  (236/236), so I went looking the same way task 54's own entry describes
+  doing once before: for a wall-clock dependency nothing had caught yet.
+  Found it in `tests/test_engine.py`'s
+  `test_match_batch_excludes_pair_with_no_window_overlap` and
+  `test_on_new_request_does_not_match_a_candidate_with_no_window_overlap` --
+  both built their "13 hours apart, no overlap" fixture from a hardcoded
+  `datetime(2026, 12, 1, 7/20, ...)` instead of an offset from the real
+  clock at run time. Today is 2026-11-29 -- two days before that date.
+- `is_expired()` reads the real `datetime.utcnow()`, not anything these
+  tests control, so the moment real wall-clock time passed 2026-12-01, both
+  fixture requests would read as already-expired. For the `match_batch`
+  version that's invisible -- expired requests get filtered out of
+  `open_requests` before scoring, so `matches == []` and
+  `status == OPEN` both still hold, just not for the reason the test
+  claims to be checking. For the `on_new_request` version it's a real,
+  confirmed failure: `on_new_request()`'s very first line is `if
+  request.status != RequestStatus.OPEN or is_expired(request): return []`,
+  which returns before `request_b` (the one with no candidate yet) ever
+  reaches the "pool it for a future candidate" line -- so the test's own
+  final assert, `request_b in engine._unmatched`, flips to false the
+  moment the real date passes 2026-12-01. Confirmed this was real, not
+  theoretical, with a live script before this fix: monkeypatched
+  `scoring.datetime` to read "now" as 2026-12-02 (the day after the
+  hardcoded windows) and ran the exact two `on_new_request()` calls this
+  test makes -- `request_b in engine._unmatched` came back `False`, the
+  literal opposite of what the test has always asserted, with nothing
+  about the matching engine itself having changed. Exactly the same
+  failure shape task 54's own entry already describes for a different
+  test in this same file (a fixed calendar date baked into a fixture
+  instead of an offset from "now"), just with a harder deadline -- that
+  one went red the day the pinned date actually arrived; this one would
+  have too, in two days, with nobody having touched either test or the
+  code it exercises in between.
+- Fix: both tests now build their "morning"/"evening" windows from
+  `datetime.utcnow() + timedelta(hours=2)` instead of a hardcoded calendar
+  date, the same pattern every other date-sensitive fixture in this file
+  already uses (e.g. `test_on_new_request_matches_a_precise_departure_
+  time_inside_the_others_window`, a few tests up). Same 13-hour gap
+  between the two windows, same zero-overlap intent, just anchored to the
+  real clock at test-run time instead of a date that was always going to
+  become the past eventually.
+- Ran the full suite before and after: 236 tests pass both times (this
+  fixes two existing tests, it doesn't add new ones -- same as task 54's
+  own entry), confirming this isn't a behavior change in the matching
+  engine itself, only in how these two fixtures pin "now."
+
 ### 62. Stop a double-click/double-Enter on /new from posting the same request twice -- and matching it with itself
 - Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
   both are manual-only, so this evening run went looking for a real bug the

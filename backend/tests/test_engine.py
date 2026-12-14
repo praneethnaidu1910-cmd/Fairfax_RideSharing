@@ -224,13 +224,25 @@ def test_match_batch_excludes_pair_with_no_window_overlap():
     point_p = Location(lat=38.8462, lng=-77.3064)
     point_q = Location(lat=38.8500, lng=-77.3100)
     destination = Location(lat=38.9757, lng=-77.6122)
-    morning = OneOffSchedule(
-        earliest_departure=datetime(2026, 12, 1, 7, 0),
-        latest_departure=datetime(2026, 12, 1, 7, 30),
-    )
+    # Anchored to the real clock at test-run time (+2h, so neither window is
+    # ever in the past, however briefly a slow CI host takes to reach these
+    # asserts) rather than a hardcoded calendar date -- this test used to
+    # pin both windows to a fixed "2026-12-01," which is exactly the kind of
+    # wall-clock time bomb test 54's own fix already closed once elsewhere
+    # in this file (test_on_new_request_matches_a_recurring_rider_against_
+    # next_weeks_one_off_occurrence): is_expired() reads the real
+    # datetime.utcnow(), not anything pinned here, so the moment the actual
+    # date passed 2026-12-01, both requests would read as already-expired
+    # and silently filtered out of match_batch()'s own open_requests list
+    # before the no-overlap logic this test exists to exercise ever ran at
+    # all -- this particular test's own asserts (matches == [],
+    # status == OPEN) happen to hold either way, so it wouldn't have
+    # actually gone red, just stopped testing what it says it tests.
+    now = datetime.utcnow() + timedelta(hours=2)
+    morning = OneOffSchedule(earliest_departure=now, latest_departure=now + timedelta(minutes=30))
     evening = OneOffSchedule(
-        earliest_departure=datetime(2026, 12, 1, 20, 0),
-        latest_departure=datetime(2026, 12, 1, 20, 30),
+        earliest_departure=now + timedelta(hours=13),
+        latest_departure=now + timedelta(hours=13, minutes=30),
     )
 
     request_a = RideRequest(
@@ -251,17 +263,33 @@ def test_on_new_request_does_not_match_a_candidate_with_no_window_overlap():
     # Incremental counterpart of the match_batch test above -- same
     # disjoint-window fixture, arriving one at a time the way real traffic
     # does, through on_new_request() instead of a single match_batch() call.
+    #
+    # This one used to hardcode both windows to a fixed "2026-12-01," the
+    # same wall-clock time bomb the sibling test above just got fixed for --
+    # except *this* test's own final assert (`request_b in
+    # engine._unmatched`) doesn't survive that the way the sibling's did.
+    # on_new_request()'s very first check is `if request.status !=
+    # RequestStatus.OPEN or is_expired(request): return []`, which returns
+    # before request_b -- the one with no candidate yet -- ever reaches the
+    # "pool it for later" line below. Confirmed this was real, not
+    # theoretical, with a live script before this fix: monkeypatching
+    # scoring.datetime to read "now" as the day after these hardcoded
+    # windows (2026-12-02), both on_new_request() calls still return [] (no
+    # change there), but request_b was *not* in engine._unmatched afterward
+    # -- the literal opposite of what this test has always asserted. Today
+    # is 2026-11-29, so this test was two days from quietly going red with
+    # no code change at all, the exact failure mode test 54's own fix
+    # describes for a different test. Anchoring both windows to the real
+    # clock at run time instead closes it the same way that fix did.
     engine = MatchingEngine()
     point_p = Location(lat=38.8462, lng=-77.3064)
     point_q = Location(lat=38.8500, lng=-77.3100)
     destination = Location(lat=38.9757, lng=-77.6122)
-    morning = OneOffSchedule(
-        earliest_departure=datetime(2026, 12, 1, 7, 0),
-        latest_departure=datetime(2026, 12, 1, 7, 30),
-    )
+    now = datetime.utcnow() + timedelta(hours=2)
+    morning = OneOffSchedule(earliest_departure=now, latest_departure=now + timedelta(minutes=30))
     evening = OneOffSchedule(
-        earliest_departure=datetime(2026, 12, 1, 20, 0),
-        latest_departure=datetime(2026, 12, 1, 20, 30),
+        earliest_departure=now + timedelta(hours=13),
+        latest_departure=now + timedelta(hours=13, minutes=30),
     )
     request_a = RideRequest(
         rider_id="a", origin=point_p, destination=destination, schedule=morning, contact="555-0312"
@@ -450,6 +478,91 @@ def test_remove_from_pool_is_a_noop_for_an_id_never_pooled():
     assert engine._unmatched == [by_rider["rider-1"]]
 
 
+def test_on_new_request_does_not_resurrect_a_request_cancelled_mid_prune(monkeypatch):
+    # A different race than test_a_cancelled_pooled_request_cannot_win_a_
+    # later_match_slot below: that one's remove_from_pool() call happens
+    # cleanly, with nothing else touching self._unmatched at the same
+    # moment. This covers remove_from_pool() landing *during* the
+    # prune-and-rebuild step at the very top of on_new_request() -- a real
+    # possibility, not a contrived one: that prune step runs on this
+    # engine's one asyncio event-loop thread (run_forever()'s own task) on
+    # *every* call, but POST /requests/{id}/cancel's cancel_request()
+    # (app/router.py) calls remove_from_pool() directly from a sync
+    # FastAPI route, which Starlette dispatches to a real threadpool
+    # worker -- a genuinely different OS thread, with nothing
+    # serializing it against whatever this engine is doing to
+    # self._unmatched at that exact moment, before self._unmatched_lock.
+    #
+    # Without that lock, the prune step's `self._unmatched = [r for r in
+    # self._unmatched if ...]` reads a snapshot, takes real time building
+    # the filtered list (not one atomic step), and writes the result back
+    # -- so a remove_from_pool() that reads the *same* snapshot, removes
+    # its target, and writes its own result back *first* gets silently
+    # undone the moment the prune step's own (stale) result lands on top
+    # of it, putting a request its own poster already got a 200 for
+    # cancelling right back into live contention for a future match.
+    #
+    # Forces that exact interleaving deterministically (same technique as
+    # test_on_new_request_does_not_revert_a_cancel_of_its_own_best_candidate
+    # below): pauses the prune step's own can_ever_be_matched() check
+    # mid-iteration -- while it's still looking at a *different*,
+    # unrelated pool member, after it's already decided to keep the real
+    # cancel target -- runs a real remove_from_pool() for that cancel
+    # target from another thread in that exact window, then lets the
+    # paused prune step resume into its own self._unmatched reassignment.
+    # Ran this against the pre-fix code (temporarily reverting just the
+    # self._unmatched_lock additions in app/matching/engine.py) to confirm
+    # it actually fails there -- cancel_target was back in self._unmatched
+    # afterward, not just that it passes now.
+    engine = MatchingEngine()
+    cancel_target = _store_backed_request("rider-prune-race-target", 38.0, -76.0)
+    unrelated_member = _store_backed_request("rider-prune-race-unrelated", 38.1, -76.1)
+    # Order matters: the prune step's list comprehension processes
+    # self._unmatched in order, so cancel_target is already kept in its
+    # own (stale) accumulator by the time the predicate pauses on
+    # unrelated_member -- the same shape a real cancel landing partway
+    # through a real pool's iteration would have.
+    engine._unmatched.extend([cancel_target, unrelated_member])
+
+    reached = threading.Event()
+    release = threading.Event()
+    real_can_ever_be_matched = engine_module.can_ever_be_matched
+
+    def pausing_can_ever_be_matched(request, vehicle_capacity):
+        if request.id == unrelated_member.id:
+            reached.set()
+            release.wait(timeout=5)
+        return real_can_ever_be_matched(request, vehicle_capacity)
+
+    monkeypatch.setattr(engine_module, "can_ever_be_matched", pausing_can_ever_be_matched)
+
+    # Far from both pool members (no shared H3 bucket), so this doesn't
+    # need to be a real candidate for either of them -- only the prune
+    # step at the top of on_new_request() matters here.
+    incoming = _store_backed_request("rider-prune-race-incoming", 39.5, -78.5)
+    result: dict = {}
+
+    def run_on_new_request():
+        result["matches"] = engine.on_new_request(incoming)
+
+    worker = threading.Thread(target=run_on_new_request)
+    worker.start()
+    assert reached.wait(timeout=5), "prune step never reached the paused member"
+
+    # Mirrors router.py's cancel_request() exactly, run concurrently from
+    # what's really a separate thread in production.
+    canceller = threading.Thread(target=engine.remove_from_pool, args=(cancel_target.id,))
+    canceller.start()
+    release.set()
+    worker.join(timeout=5)
+    canceller.join(timeout=5)
+
+    assert result["matches"] == []
+    assert cancel_target not in engine._unmatched
+    assert unrelated_member in engine._unmatched
+    assert incoming in engine._unmatched
+
+
 def test_a_cancelled_pooled_request_cannot_win_a_later_match_slot():
     # TASKS.md #15's own acceptance wording: prove a cancelled request
     # can't win a match slot. remove_from_pool() is what POST
@@ -583,13 +696,106 @@ def test_on_new_request_matches_a_recurring_rider_against_next_weeks_one_off_occ
     assert one_off_rider.status == RequestStatus.MATCHED
 
 
+def test_on_new_request_matches_a_recurring_rider_against_a_one_off_occurrence_weeks_out():
+    # The test just above fixed expand_schedule() anchoring a recurring
+    # weekday to the *past* instead of its next real occurrence -- but
+    # on_new_request()/match_batch() still called expand_schedule() with
+    # no reference_date at all, which defaults to today. That only ever
+    # reaches the *nearest* upcoming occurrence of each weekday (0-6 days
+    # out), which happens to be enough for a one-off rider whose own date
+    # falls within that window, but nothing bounds how far in the future a
+    # OneOffSchedule's own earliest_departure/latest_departure can be.
+    # Confirmed this was real, not theoretical, with a live script before
+    # this fix: a recurring commuter ("every Monday, 9:00-9:30") pooled via
+    # on_new_request(), then a one-off rider posting for a Monday *three
+    # weeks out* at the same origin/destination with an overlapping time
+    # window -- a textbook match on every other dimension -- never
+    # matched, because expand_schedule(candidate.schedule) (the recurring
+    # side) always anchored to today's real date and only ever produced
+    # *this* week's Monday, not the one three weeks out the one-off rider
+    # actually asked for.
+    origin = Location(lat=38.8462, lng=-77.3064)
+    destination = Location(lat=38.9757, lng=-77.6122)
+    recurring_rider = RideRequest(
+        rider_id="recurring-commuter-far-future",
+        origin=origin,
+        destination=destination,
+        schedule=RecurringSchedule(
+            weekdays=[0], earliest_departure_time=time(9, 0), latest_departure_time=time(9, 30)
+        ),
+        contact="555-0303",
+    )
+    today = date.today()
+    far_monday = today + timedelta(days=(0 - today.weekday()) % 7 + 14)
+    one_off_rider = RideRequest(
+        rider_id="one-off-rider-far-future",
+        origin=origin,
+        destination=destination,
+        schedule=OneOffSchedule(
+            earliest_departure=datetime.combine(far_monday, time(9, 5)),
+            latest_departure=datetime.combine(far_monday, time(9, 20)),
+        ),
+        contact="555-0304",
+    )
+
+    engine = MatchingEngine()
+    assert engine.on_new_request(recurring_rider) == []
+    matches = engine.on_new_request(one_off_rider)
+
+    assert len(matches) == 1
+    assert set(matches[0].request_ids) == {recurring_rider.id, one_off_rider.id}
+    assert recurring_rider.status == RequestStatus.MATCHED
+    assert one_off_rider.status == RequestStatus.MATCHED
+
+
+def test_match_batch_matches_a_recurring_rider_against_a_one_off_occurrence_weeks_out():
+    # Same gap as the on_new_request() version just above, in
+    # match_batch()'s own (separate) call sites for the same
+    # expand_schedule() helper -- kept consistent with it even though
+    # nothing in this codebase actually calls match_batch() outside tests
+    # (run_forever()/on_new_request() is the only path a real request ever
+    # goes through), the same reasoning task 53's own note already gives
+    # for why match_batch() and on_new_request() need to agree with each
+    # other on this.
+    origin = Location(lat=38.8462, lng=-77.3064)
+    destination = Location(lat=38.9757, lng=-77.6122)
+    recurring_rider = RideRequest(
+        rider_id="recurring-commuter-batch-far-future",
+        origin=origin,
+        destination=destination,
+        schedule=RecurringSchedule(
+            weekdays=[0], earliest_departure_time=time(9, 0), latest_departure_time=time(9, 30)
+        ),
+        contact="555-0305",
+    )
+    today = date.today()
+    far_monday = today + timedelta(days=(0 - today.weekday()) % 7 + 14)
+    one_off_rider = RideRequest(
+        rider_id="one-off-rider-batch-far-future",
+        origin=origin,
+        destination=destination,
+        schedule=OneOffSchedule(
+            earliest_departure=datetime.combine(far_monday, time(9, 5)),
+            latest_departure=datetime.combine(far_monday, time(9, 20)),
+        ),
+        contact="555-0306",
+    )
+
+    matches = MatchingEngine().match_batch([recurring_rider, one_off_rider])
+
+    assert len(matches) == 1
+    assert set(matches[0].request_ids) == {recurring_rider.id, one_off_rider.id}
+
+
 @pytest.mark.asyncio
 async def test_run_forever_publishes_match_for_two_submitted_requests():
     # The asyncio.Queue-backed pipeline: submit() feeds `incoming`,
-    # run_forever() drains it via on_new_request() and publishes matches
-    # to `matches` -- the consumer side TASKS.md #6 wires a WebSocket to.
+    # run_forever() drains it via on_new_request() and publishes matches to
+    # every subscribe()'d queue -- the consumer side TASKS.md #6 wires a
+    # WebSocket to.
     engine = MatchingEngine()
     by_rider = {r.rider_id: r for r in _sample_copy()}
+    subscriber = engine.subscribe()
 
     worker = asyncio.create_task(engine.run_forever())
     await engine.submit(by_rider["rider-1"])
@@ -600,9 +806,43 @@ async def test_run_forever_publishes_match_for_two_submitted_requests():
     with contextlib.suppress(asyncio.CancelledError):
         await worker
 
-    assert engine.matches.qsize() == 1
-    match = engine.matches.get_nowait()
+    assert subscriber.qsize() == 1
+    match = subscriber.get_nowait()
     assert set(match.request_ids) == {by_rider["rider-1"].id, by_rider["rider-7"].id}
+
+
+@pytest.mark.asyncio
+async def test_run_forever_does_not_retain_a_match_anywhere_when_nothing_is_subscribed():
+    # run_forever() used to put() every match onto a `self.matches` queue
+    # regardless of whether anything was subscribed to it -- in the actual
+    # app, nothing is: app/router.py's stream_matches() only ever reads
+    # from a subscribe()'d queue, and app/simulate.py reads one real
+    # WebSocket connection per posted request, not this engine attribute
+    # directly. With no consumer anywhere, every match ever made sat in
+    # that queue, growing by one per match, for the life of the process --
+    # a real, unbounded memory leak over SCOPE.md's actual ~1,000-person
+    # deployment (run continuously, not restarted after each match), not a
+    # one-off cost. Confirmed with a live script before this fix: 200
+    # ordinary compatible pairs run through a real engine with no
+    # WebSocket ever connected left `engine.matches.qsize() == 200`.
+    # There's nothing left on the engine to even ask this question of a
+    # bare `match_batch()`/`on_new_request()` call already proves it
+    # doesn't retain anything on its own; this proves the same for the
+    # real run_forever()/subscribe() pipeline, with zero subscribers.
+    engine = MatchingEngine()
+    by_rider = {r.rider_id: r for r in _sample_copy()}
+    assert not hasattr(engine, "matches")
+
+    worker = asyncio.create_task(engine.run_forever())
+    await engine.submit(by_rider["rider-1"])
+    await engine.submit(by_rider["rider-7"])
+    await engine.incoming.join()
+
+    worker.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await worker
+
+    assert engine._subscribers == []
 
 
 @pytest.mark.asyncio
@@ -630,9 +870,6 @@ async def test_run_forever_broadcasts_match_to_every_subscriber():
     match_b = subscriber_b.get_nowait()
     assert set(match_a.request_ids) == {by_rider["rider-1"].id, by_rider["rider-7"].id}
     assert set(match_b.request_ids) == {by_rider["rider-1"].id, by_rider["rider-7"].id}
-    # The pre-existing single-subscriber queue still gets it too -- nothing
-    # about adding subscribe() should regress it.
-    assert engine.matches.qsize() == 1
 
 
 @pytest.mark.asyncio
@@ -648,6 +885,7 @@ async def test_run_forever_survives_on_new_request_raising(monkeypatch):
     # normally on the same still-running worker.
     engine = MatchingEngine()
     by_rider = {r.rider_id: r for r in _sample_copy()}
+    subscriber = engine.subscribe()
 
     original_on_new_request = engine.on_new_request
     calls = {"n": 0}
@@ -671,8 +909,8 @@ async def test_run_forever_survives_on_new_request_raising(monkeypatch):
     with contextlib.suppress(asyncio.CancelledError):
         await worker
 
-    assert engine.matches.qsize() == 1
-    match = engine.matches.get_nowait()
+    assert subscriber.qsize() == 1
+    match = subscriber.get_nowait()
     assert set(match.request_ids) == {by_rider["rider-1"].id, by_rider["rider-7"].id}
 
 
