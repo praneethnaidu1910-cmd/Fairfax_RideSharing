@@ -40,3 +40,73 @@ uvicorn app.main:app --reload
 cd backend
 pytest
 ```
+
+## Simulator: watch the sample dataset match in real time
+
+With the server running (`uvicorn app.main:app --reload` from `backend/`),
+replay the full sample dataset against it with staggered, compressed timing
+and watch match events print as they're found, not just at the end:
+
+```bash
+python backend/simulate.py
+```
+
+## Manual smoke test: structured intake + live matches
+
+The simulator above is the automated version of this; the walkthrough below
+is the same thing done by hand, one request at a time, if you want to see
+each step. With the server running (`uvicorn app.main:app --reload` from
+`backend/`), open a WebSocket subscriber first so you can watch a match
+arrive, then post two compatible requests from another terminal.
+
+```bash
+# Terminal 1 -- subscribe to match events (websocat, or any WS client)
+websocat ws://127.0.0.1:8000/matches
+```
+
+```bash
+# Terminal 2 -- two riders on the same Fairfax->Aldie corridor, overlapping
+# windows, close-but-not-identical origins
+curl -X POST http://127.0.0.1:8000/requests \
+  -H "Content-Type: application/json" \
+  -d '{
+        "rider_id": "rider-a",
+        "origin": {"lat": 38.8462, "lng": -77.3064},
+        "destination": {"lat": 38.9757, "lng": -77.6122},
+        "schedule": {"earliest_departure": "2026-01-01T14:00:00", "latest_departure": "2026-01-01T14:30:00"},
+        "seats_needed": 1,
+        "contact": "555-0101"
+      }'
+
+curl -X POST http://127.0.0.1:8000/requests \
+  -H "Content-Type: application/json" \
+  -d '{
+        "rider_id": "rider-b",
+        "origin": {"lat": 38.8500, "lng": -77.3100},
+        "destination": {"lat": 38.9757, "lng": -77.6122},
+        "schedule": {"earliest_departure": "2026-01-01T14:05:00", "latest_departure": "2026-01-01T14:35:00"},
+        "seats_needed": 1,
+        "contact": "555-0102"
+      }'
+
+# Should show both requests, coarse area + fuzzed window only -- no
+# origin/destination lat-lng and no contact field.
+curl http://127.0.0.1:8000/requests
+```
+
+Terminal 1 should print a `MatchGroup` event (both request ids, a score, and
+a reason) shortly after the second `POST` -- that's the incremental matching
+engine (TASKS.md #5) picking it up off the real-time pipeline, not a
+database poll.
+
+Once matched, fetch either request by id -- pass the *other* rider's id as
+`viewer_request_id` to see the post-match reveal (precise location +
+contact), or leave it off (or pass your own id) to see the same redacted
+view everyone else gets:
+
+```bash
+# <request-a-id> / <request-b-id> are the "id" fields from the two POST
+# responses above.
+curl "http://127.0.0.1:8000/requests/<request-a-id>?viewer_request_id=<request-b-id>"  # full view
+curl "http://127.0.0.1:8000/requests/<request-a-id>"                                    # redacted view
+```

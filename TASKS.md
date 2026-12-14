@@ -29,110 +29,193 @@ section. Don't pull them forward without an explicit scope conversation.
 
 ## Up next
 
-### 1. Data models + sample dataset
-- `RideRequest` in `backend/app/schemas.py` needs to cover what Phase 1
-  actually requires, not just the original one-off case:
-  - `origin` / `destination`: keep precise `Location{lat, lng}` internally,
-    but add a `coarse_location()`-style way to derive a neighborhood-level
-    area from it (this can reuse the H3 cell from task 2 once it exists —
-    don't build a second geocoding scheme).
-  - `schedule`: either a one-off `{earliest_departure, latest_departure}`
-    window (existing) or a `recurring` pattern (set of weekdays + a time
-    window) — a request is one or the other, not both.
-  - `seats_needed`: already covers party size (a friend posting for a
-    group of 3 is just `seats_needed=3`); no separate party/group model
-    needed.
-  - `status`: `open | matched | expired`.
-  - `contact`: collected at request time (e.g. phone number), but must
-    never appear in any serialized response until the request is matched
-    — this is a response-shaping concern (task 6), not a schema-only one,
-    but flag the field here so it isn't bolted on later.
-- Update `backend/app/sample_data.py`: synthetic requests that exercise
-  both one-off and recurring patterns, and both stranger and
-  friend-group (`seats_needed > 1`) cases, modeled on the real message
-  patterns already reviewed (invented data, not the literal real
-  messages — no real phone numbers or addresses, ever, per the existing
-  rule below).
-- **Acceptance**: `pytest backend/tests/test_schemas.py` passes; sample
-  data loads and validates against the schema; one test asserts a
-  recurring request and a one-off request both validate; one test
-  asserts `contact` is present on the model but a separate serialization
-  test (can live here or in task 6) proves it's excluded from a
-  pre-match API response.
-
-### 2. Spatial bucketing
-- Implement H3-based bucketing in `backend/app/matching/bucketing.py`
-  (use the `h3` package). The H3 cell (resolution ~8) is also what gets
-  shown to other users as the "coarse area" for a request pre-match —
-  one index serves both candidate-reduction and privacy, don't build two.
-- **Acceptance**: given the sample dataset, bucketing returns candidate
-  groups that visibly exclude far-apart / opposite-direction requests.
-  Test with a fixture pair that should NOT match (e.g. opposite commute
-  directions) and assert it's excluded.
-
-### 3. Compatibility scoring
-- Implement scoring functions (spatial, directional, temporal, capacity)
-  per docs/MATCHING_ALGORITHM.md, in `backend/app/matching/scoring.py`.
-- Recurring requests get expanded to concrete one-off instances (e.g. a
-  "weekdays at 9am" request becomes 5 candidate instances for the current
-  week) before scoring — scoring itself should only ever see one-off time
-  windows, so this stays a pre-processing step, not new scoring logic.
-- **Acceptance**: unit tests for each scoring dimension independently,
-  plus one test asserting a known-good pair scores higher than a
-  known-bad pair, plus one test proving a recurring request expands to
-  the expected number of instances and each scores independently.
-
-### 4. Greedy matching engine
-- Implement `MatchingEngine.match_batch()` in
-  `backend/app/matching/engine.py` using bucketing + scoring + greedy
-  assignment.
-- A successful match flips both requests' `status` to `matched` (task 1's
-  field) — this is the only place `status` transitions away from `open`
-  in a batch run.
-- **Acceptance**: running the full sample dataset through the engine
-  produces a matches list with no capacity violations and no
-  opposite-direction false matches; test asserts both, plus asserts
-  matched requests' `status` updates correctly.
-
-### 5. Incremental matching + in-process pub/sub
-- Add `MatchingEngine.on_new_request()` for incremental (not full-recompute)
-  matching, backed by an `asyncio.Queue`.
-- **Acceptance**: test simulates requests arriving one at a time and
-  asserts matches appear without re-scoring the entire dataset each time
-  (assert on call counts, not just output).
-
-### 6. Structured intake + privacy-safe read API
-- `POST /requests`: accepts the structured form fields (task 1), not raw
-  text — this replaces what would otherwise be a WhatsApp-message-parsing
-  task; there isn't one, by design.
-- `GET /requests`: returns open requests with **coarse location + fuzzed
-  time only** — this is the response-shaping step flagged in task 1.
-  Write a test that posts a request with a precise address-level
-  location and asserts the precise value never appears in this
-  endpoint's response.
-- `WS /matches`: streams match events, wired to the engine from task 5.
-- **Acceptance**: automated tests using FastAPI's `TestClient` for both
-  HTTP routes, including the privacy-shaping test above; manual
-  curl/websocket smoke test documented in README.
-
-### 7. Post-match reveal
-- Once two requests are matched, both parties' precise location and
-  `contact` become visible **to each other only** (e.g. `GET
-  /requests/{id}` returns precise/contact fields when the requester is
-  the matched counterpart, coarse/redacted otherwise).
-- **Acceptance**: test asserts a non-matched caller gets the redacted
-  view and the matched counterpart gets the full view of the same
-  request.
-
-### 8. Simulator + minimal live view
-- Script that replays the sample dataset with realistic (compressed)
-  timing against the running API; a barebones page or CLI subscriber
-  that prints matches as they arrive.
-- **Acceptance**: running `python backend/simulate.py` against a running
-  server produces visible match events during the run, not just at the
-  end.
-
 ## Done
 
-_(nothing yet on this track — the dispatch side-module is a separate,
-already-complete slice; see backend/app/dispatch/README.md)_
+### 1. Data models + sample dataset (`1329205300f1b225c1393eb17fbc848dca0e1861`)
+- `RideRequest` now has a `schedule: OneOffSchedule | RecurringSchedule`
+  union (one or the other, never both), `status` (open/matched/expired,
+  default open), and a required `contact` field. `Location.coarse_cell()`
+  wraps a shared `app/geo.py` H3 helper (resolution 8) so task 2's
+  bucketing reuses the same index rather than a second geocoding scheme.
+- `app/sample_data.py` seeds 10 invented requests across SCOPE.md's named
+  towns, covering one-off/recurring and stranger/group combinations, plus
+  an opposite-direction pair and a close-origin pair for task 2's
+  bucketing tests.
+- Excluding `contact` from pre-match API responses is left to task 6
+  (response-shaping), per that task's own acceptance criteria.
+
+### 2. Spatial bucketing (`66bdb57736584d7cfe3e6c2b394490ad5031558e`)
+- `app/matching/bucketing.py` builds origin/destination H3 cell indexes
+  once (`build_indexes()`) and reuses them for every candidate lookup
+  (`candidates_for()` / `candidate_groups()`), so this stays a
+  hash-bucket lookup rather than an all-pairs scan. Reuses
+  `Location.coarse_cell()` from task 1 -- same H3 index, no second
+  geocoding scheme.
+- A request is a candidate only if its origin cell AND destination cell
+  are both within one hex ring (`NEIGHBOR_RING = 1`) of the query
+  request's -- same-or-adjacent, "close enough to share a pickup."
+- rider-1 (Fairfax->Aldie) / rider-2 (Aldie->Fairfax) in the sample
+  dataset are the opposite-direction fixture: same two towns, opposite
+  order, ~15mi apart on each leg, so their origin (and destination)
+  cells aren't neighbors and bucketing excludes the pair -- tested in
+  `tests/test_bucketing.py`. True same-corridor opposite-direction
+  false positives (close origins, opposite bearing) are task 3's
+  directional-scoring job, not bucketing's -- bucketing only prunes on
+  distance.
+
+### 3. Compatibility scoring (`cbc6655c5d03e476bad0f70a7154733f9692ef28`)
+- `app/matching/scoring.py` implements the four dimensions from
+  docs/MATCHING_ALGORITHM.md: `spatial_score()` and `directional_score()`
+  (haversine distance + bearing cosine similarity, both new in
+  `app/geo.py` so the pooling engine has its own copy rather than reaching
+  into the separate dispatch module's), `temporal_score()` (window overlap
+  normalized by the shorter window), and `capacity_fits()` as a hard
+  boolean constraint kept out of the weighted sum, per the doc. Weights
+  (`WEIGHT_SPATIAL`/`WEIGHT_DIRECTIONAL`/`WEIGHT_TEMPORAL`) are named
+  module constants, not magic numbers.
+- `expand_schedule()` is the recurring -> one-off pre-processing step: a
+  `RecurringSchedule` becomes one `OneOffSchedule` per weekday in the
+  current Monday-Sunday week, so `temporal_score()`/`compatibility_score()`
+  only ever see one-off windows, never a recurring pattern directly.
+- rider-1/rider-7 (close origin, same Aldie destination, overlapping
+  window) score higher via `compatibility_score()` than rider-1/rider-2
+  (opposite direction) -- the known-good-vs-known-bad acceptance test.
+
+### 4. Greedy matching engine (`10a92dd`)
+- `app/matching/engine.py`'s `MatchingEngine.match_batch()` scores every
+  bucketed candidate pair once (bucketing #2 + scoring #3), sorts
+  descending, and assigns greedily with no backtracking, per the design
+  doc's baseline. Only produces pairs -- `MatchGroup`s of size >2 are the
+  doc's explicit "upgrade, if time allows" phase, not built here.
+- `DEFAULT_VEHICLE_CAPACITY = 4` is a new named constant standing in for
+  "how many people can realistically share one car" -- there's no
+  separate driver/vehicle entity in rider-to-rider pooling (that's the
+  unrelated dispatch module), so this is my own reasonable default rather
+  than something SCOPE.md specifies; worth revisiting if real usage shows
+  a different typical party size.
+- Added a directional hard cutoff (`MIN_DIRECTIONAL_SCORE = 0.5`,
+  alongside `capacity_fits()`) because the weighted `compatibility_score`
+  alone wasn't enough to reject a same-cell, opposite-direction pair --
+  perfect spatial/temporal scores could otherwise outweigh a directional
+  score of 0. Tested with a synthetic close-points-reversed-direction
+  fixture in `test_engine.py`, since the sample dataset's real
+  opposite-direction pair (rider-1/rider-2) is already excluded at the
+  bucketing stage and wouldn't exercise this cutoff.
+- A successful match flips both requests' `status` to `matched` in place;
+  everything else stays `open` (verified against the full sample dataset).
+
+### 5. Incremental matching + in-process pub/sub (`7f8cb1f`)
+- `MatchingEngine.on_new_request()` is match_batch()'s incremental sibling:
+  it builds bucketing indexes over just `self._unmatched` (the running
+  pool, not every open request) and scores `request` only against its own
+  H3 neighborhood within that pool -- "re-run bucketing/scoring only
+  against relevant existing unmatched requests," per
+  docs/MATCHING_ALGORITHM.md. A match flips both requests' `status` and
+  drops the matched candidate from the pool; a non-match adds `request` to
+  the pool for the next call. Returns a list of zero or one `MatchGroup`
+  (a new request matches at most one existing one) so it keeps
+  match_batch()'s return shape.
+- Added `submit()`/`run_forever()`, an `asyncio.Queue`-backed pipeline
+  (`incoming` in, `matches` out) around `on_new_request()` -- the
+  real-time entry/exit points TASKS.md #6's WebSocket and #8's simulator
+  will plug into, so neither has to build its own queue wiring.
+- Tested with a monkeypatched `compatibility_score` call counter (per this
+  task's own acceptance wording: assert on call counts, not just output)
+  proving a 5-request pool only gets scored once, not five times, when
+  just one request shares the new request's bucket; a two-arrivals test
+  (`on_new_request` called twice, matching on the second call); and an
+  `asyncio`-driven test exercising `submit()`/`run_forever()` end to end.
+
+### 6. Structured intake + privacy-safe read API (`4e645ef`)
+- `app/router.py` adds `POST /requests` (structured `RideRequestCreate`
+  body, no free text -- task 1's form fields directly) and `GET /requests`
+  (coarse area + fuzzed window only). `WS /matches` streams each
+  `MatchGroup` as the engine finds it.
+- `POST /requests` doesn't match inline -- it stores the request in a new
+  `app/store.py` `RequestStore` (all requests, any status; separate from
+  `MatchingEngine._unmatched`, which drops a request the moment it's no
+  longer relevant to bucketing) and `await`s `engine.submit()`, letting
+  task 5's `run_forever()` pipeline do the actual matching in the
+  background -- now actually started, as a FastAPI lifespan task in
+  `app/main.py`, which is what that function's own docstring said task 6
+  should do.
+- `engine`/`store` live on `app.state`, set up fresh in the lifespan, not
+  as module-level singletons -- so every `with TestClient(app) as
+  client:` block in a test gets its own empty pool instead of leaking
+  matched requests into the next test.
+- `app/privacy.py`'s `to_public()` is the one place a full `RideRequest`
+  becomes the coarse/fuzzed `RideRequestPublic` shape: `Location.coarse_cell()`
+  (task 1) for both origin and destination instead of lat/lng, and
+  `fuzz_schedule()` widens the departure window by 15 minutes on each
+  side (`FUZZ_PADDING`) so the fuzzed window never reveals the real one
+  even when the posted window is already narrow. `contact` never appears
+  in this path at all.
+- `WS /matches` reads directly off `engine.matches`, so with more than one
+  connection open, matches split competing-consumer style instead of
+  broadcasting to every subscriber -- fine for a single subscriber (task
+  8's simulator/live view); real fan-out would need a per-connection
+  queue, not worth building before something needs it.
+- Tests (`tests/test_requests_api.py`) cover: the privacy-shaping
+  acceptance criterion itself (a precise-location, real-contact request
+  posted, then asserted absent from both the `POST` response and `GET
+  /requests`, by key and by substring); the fuzzed window actually being
+  wider than the one posted; and a `TestClient` websocket test proving a
+  same-corridor pair (mirroring the sample dataset's rider-1/rider-7
+  fixture) shows up as a match event on `/matches` after two `POST`s, not
+  just in the return value of some function. Manual curl/websocket smoke
+  test documented in the root README.
+
+### 7. Post-match reveal (`0258de7`)
+- `RideRequest` gets a new `matched_with: Optional[UUID]` field, set by
+  `MatchingEngine` (both `match_batch()` and `on_new_request()`) right
+  alongside the existing `status = MATCHED` flip -- so a matched pair's
+  linkage lives on the request objects themselves, the same objects
+  `RequestStore` already holds, with no new plumbing needed to get it from
+  engine to store.
+- `GET /requests/{request_id}` (`app/router.py`) returns the coarse/fuzzed
+  `to_public()` view (task 6) to anyone, *except* when the caller passes
+  `viewer_request_id` equal to that request's `matched_with`, in which
+  case it returns the full `RideRequest` (precise `Location` + `contact`).
+- There's no login/session system (SCOPE.md: no SMS/OTP for the MVP), so
+  `viewer_request_id` -- the caller's own request id, handed back by
+  `POST /requests` and never shown to anyone else -- is standing in as
+  the one proof of "I'm the matched counterpart." Same open, no-membership
+  trust model SCOPE.md already accepts for contact exchange itself,
+  applied one step earlier to who gets to ask; noting this here in case
+  a real auth story ever needs to replace it.
+- Tests (`tests/test_requests_api.py`): the matched counterpart's request
+  gets the full view (real `contact`, real `origin`), a random/absent/
+  even the *same* request's own id as `viewer_request_id` all still get
+  the redacted view, an unmatched request's own `GET` is redacted too, and
+  an unknown id 404s.
+
+### 8. Simulator + minimal live view (`8188ce5`)
+- `backend/simulate.py` replays `app/sample_data.py`'s `SAMPLE_REQUESTS`
+  against a *running* server (`POST /requests`, staggered across a
+  compressed `--seconds` window, default 15s) while a second `asyncio`
+  task subscribes to `WS /matches` the whole time and prints each match as
+  it arrives -- interleaved with the posts, not batched at the end, which
+  is the acceptance criterion itself and the actual point: proving
+  task 5's incremental pipeline is real-time, not a batch job wearing a
+  websocket.
+- The two tasks are coordinated with an `asyncio.Event` the subscriber
+  sets once its websocket is actually connected, so the publisher never
+  starts posting before there's a subscriber to miss an early match (the
+  matches queue wouldn't lose it either way -- `WS /matches` reads off
+  `engine.matches`, a queue, so a match posted before any subscriber
+  connects just waits there -- but connecting first makes the run's timing
+  honest instead of accidental). Racing that same event against the
+  subscriber task's own completion (via `asyncio.wait(...,
+  return_when=FIRST_COMPLETED)`) is what turns "server isn't running" into
+  an immediate, readable error instead of hanging forever waiting for a
+  websocket that's never going to connect -- caught this the hard way
+  running it against a killed server before writing the fix.
+- Manually verified against a live `uvicorn` instance (not something
+  `pytest` covers, since the acceptance criterion is about a running
+  process's interleaved output, not a return value): `rider-7`'s POST at
+  ~4.1s produces a `MATCH rider-7 <-> rider-1` line at that same ~4.1s
+  mark, three full posts (rider-8/9/10) before the run even finishes --
+  see the root README's new "Simulator" section for the command.
+- Added `websockets` to `requirements.txt` as a direct dependency, since
+  `simulate.py` imports it directly rather than relying on it coming along
+  transitively through `uvicorn[standard]`.
