@@ -22,14 +22,153 @@ scheduled agent):
   a shortfall.
 - I merge `nightly` into `main` myself, by hand, after I've reviewed it —
   automated runs never do this.
+- **Anything requiring a real account, billing, or a secret only I have
+  (hosting signup, a database connection string, an API key) is off
+  limits to automated runs, no exceptions** — task 13 below is explicitly
+  marked for this reason. Claude doesn't create accounts or enter payment
+  details on my behalf whether I'm watching or not; that step is mine to
+  do by hand, in an interactive session.
 
 Phase 2 items (multi-region, payments, SMS/OTP identity, moderation
 tooling) are intentionally not listed here — see SCOPE.md's "Phase 2"
 section. Don't pull them forward without an explicit scope conversation.
 
+The original 8-task backlog (matching engine + API) is done -- see
+"Done" below. What's up next is what it takes to get from "backend
+that works" to "something a real person can actually open and use."
+
 ## Up next
 
+### 13. Deployment (manual only -- not for automated runs)
+- Get the API, frontend, and database onto a real public URL. This does
+  **not** go through the scheduled routines -- see the rule above. It
+  needs a hosting account and billing setup, which is mine to do by
+  hand; once that account exists, an interactive session can configure
+  the app against whatever connection details/env vars I hand over.
+- **Acceptance**: the app is reachable at a real URL from a phone or
+  laptop that isn't the machine running it.
+
 ## Done
+
+### 12. Minimal frontend — live matches + reveal (`c04feed`)
+- `GET /mine/{request_id}` (`app/web.py`) is the rider's own "waiting for a
+  match" page -- lands there straight off `POST /new`'s redirect (changed
+  from redirecting to `/browse`, since this page is what needs to know
+  "my own request id"). `app/static/live.js` opens a WebSocket to the
+  existing `/matches` route and, the moment a `MatchGroup` mentioning this
+  page's own id arrives, calls `GET /requests/{counterpart_id}
+  ?viewer_request_id={my_id}` (task 7's exact mechanism) and renders the
+  reveal in place -- no reload. If the request is already matched when the
+  page loads (e.g. a reload after the fact), the reveal renders
+  server-side instead of waiting on a WebSocket event that already fired.
+- Fixed a real gap this task's own acceptance criterion (two browser tabs,
+  both see the same match) would have failed on: `WS /matches` used to
+  read every connection off one shared `engine.matches` queue,
+  competing-consumer style -- task 6's own docstring already flagged this
+  as fine "for a single subscriber" but not built for more. Two
+  simultaneous tabs need the *same* match event each, not one queue split
+  between them, so `MatchingEngine.subscribe()`/`unsubscribe()`
+  (`app/matching/engine.py`) hand out one independent queue per WebSocket
+  connection, and `run_forever()` now feeds every subscriber, not just the
+  original `self.matches` queue (kept as-is for `test_engine.py` and
+  `simulate.py`'s existing single-subscriber usage).
+- Tests: `tests/test_engine.py`'s new
+  `test_run_forever_broadcasts_match_to_every_subscriber` proves two
+  `subscribe()`'d queues both get a copy of the same match.
+  `tests/test_live_matches.py` proves the same thing at the HTTP/WS level
+  (two simultaneous `TestClient` WebSocket connections both receive one
+  match), and that `/mine/{id}` renders "waiting" before a match and the
+  correct counterpart's reveal (never your own contact) after one.
+  `tests/test_web_frontend.py` updated for the new `/mine/<id>` redirect
+  target (was `/browse`).
+- Manually verified the actual acceptance criterion -- two browser tabs,
+  live update, no reload -- with a headless-Chromium (Playwright) script
+  against a live server, since this sandbox has no real browser to drive
+  by hand and `/geocode`'s real network call is blocked here the same way
+  TASKS.md #10 documents (the script stubs only that one endpoint, the
+  rest of the flow -- posting, redirecting, the live WebSocket update, the
+  reveal -- runs for real). That run surfaced and led to fixing a real bug
+  in `app/static/app.js`: a failed `/geocode` call was treating a
+  transient 500 the same as a confirmed 404 "not found," clearing a
+  hidden lat/lng field the rider had already filled in correctly. Steps
+  to reproduce this by hand are in the root README's new "Web frontend"
+  section.
+
+### 11. Minimal frontend — submit + browse (`81827b3`)
+- `app/web.py` adds `GET`/`POST /new` (the submission form) and
+  `GET /browse` (the open-requests list), served as plain Jinja2 templates
+  (`app/templates/`) plus one vanilla-JS file (`app/static/app.js`) --
+  `StaticFiles`/`Jinja2Templates` off the same FastAPI app, no separate
+  frontend process, per this task's own wording.
+- The form collects free-text place names, not raw coordinates --
+  `app.js` calls task 10's `GET /geocode` on blur and fills hidden
+  `origin_lat`/`origin_lng`/`destination_lat`/`destination_lng` inputs, so
+  the actual `POST /new` body is the same lat/lng shape the JSON API
+  already expects. A failed geocode, or any other validation problem,
+  re-renders the form with an error and everything the rider already
+  typed rather than clearing the form.
+- `POST /new` builds a `RideRequestCreate` and calls `app/router.py`'s
+  `create_request()` directly instead of reimplementing intake -- one more
+  caller of the existing store/engine pipeline, not a second one with its
+  own rules. `GET /browse` renders the same `to_public()` coarse view
+  `GET /requests` already returns, so there's no new redaction logic here
+  to get wrong.
+- The form supports both schedule shapes (one-off window, recurring
+  weekdays), not just one-off -- SCOPE.md calls recurring "first-class,"
+  and the whole point of a structured form over the WhatsApp group is not
+  making people repost the same request daily.
+- Tests (`tests/test_web_frontend.py`) hit the page routes themselves
+  through `TestClient`, per this task's own acceptance wording: `GET /new`
+  renders a form, `POST /new` (both one-off and recurring) redirects to
+  `/browse` and the posted rider shows up there, and neither the precise
+  coordinates nor the contact info leak onto that page. Also manually
+  verified against a live `uvicorn` instance with `curl` (no browser in
+  this sandbox) -- posted through `/new`, confirmed the rider shows up on
+  `/browse` and the contact string doesn't.
+- Added `jinja2` and `python-multipart` to `requirements.txt` --
+  `Jinja2Templates` and FastAPI's `Form()` parsing both need them and
+  neither came in transitively already.
+
+### 10. Geocoding — informal place names to coordinates (`5e6f523`)
+- `app/geocoding.py`'s `geocode_place()` wraps Nominatim's `/search`
+  endpoint: a `viewbox` covering every town SCOPE.md names (Fairfax,
+  Ashburn, Herndon, Chantilly, Reston, Aldie, Manassas, Sterling, South
+  Riding, Vienna, Falls Church, Centerville) plus `bounded=1` so a place
+  name never silently resolves to a same-named place outside Northern
+  Virginia, a real identifying `User-Agent` (not a browser spoof), and a
+  module-level `_wait_for_rate_limit()` that sleeps as needed to respect
+  Nominatim's 1-request/second usage policy across calls, not just
+  document it. An empty/blank place name is rejected before any HTTP call
+  is made; no match, or any HTTP error, raises rather than returning a
+  guessed location.
+- `GET /geocode?q=<place name>` (`app/router.py`) is the seam this task's
+  own wording asks for -- "before it reaches the existing `POST
+  /requests` shape, the request schema itself doesn't change" --
+  `RideRequestCreate` is untouched; this is what a client (task 11's
+  frontend) calls first to turn free text into the `Location` that
+  endpoint already expects. 404s with the place name in the error detail
+  on no match.
+- This sandbox's network policy denies `nominatim.openstreetmap.org`
+  outright (confirmed by the 2026-08-28 morning run, via the agent-proxy
+  status endpoint -- a policy `403`, not a timeout or a Nominatim-side
+  rate limit), and almost any external API would hit the same wall, so
+  switching providers wouldn't have helped either -- decided to keep
+  Nominatim and have automated runs build/test this with `httpx.get`
+  mocked only. `tests/test_geocoding.py` covers the viewbox/User-Agent
+  request shape, the empty-input short-circuit, the not-found path, HTTP
+  errors propagating instead of a silent wrong match, the rate limiter's
+  sleep math, and the `/geocode` route's 200/404 paths through a real
+  `TestClient`. None of this calls the real API, and none of it is
+  credited as verifying the live half of this task's acceptance
+  criterion.
+- **Not yet manually verified.** This run (like the ones before it) is
+  the sandboxed automated environment that can't reach
+  `nominatim.openstreetmap.org` at all -- so per the decision above, I'm
+  marking the mocked half of this task done and leaving the live check
+  (`GET /geocode?q=...` against a real running server, from a session
+  with normal network access) as a real to-do for me, by hand, before I'd
+  call this fully trustworthy. Steps are in the README's new "Geocoding"
+  section.
 
 ### 1. Data models + sample dataset (`1329205300f1b225c1393eb17fbc848dca0e1861`)
 - `RideRequest` now has a `schedule: OneOffSchedule | RecurringSchedule`
@@ -219,3 +358,49 @@ section. Don't pull them forward without an explicit scope conversation.
 - Added `websockets` to `requirements.txt` as a direct dependency, since
   `simulate.py` imports it directly rather than relying on it coming along
   transitively through `uvicorn[standard]`.
+
+### 9. Persistence: PostgreSQL-backed request store (`f296292`)
+- `app/store.py`'s `RequestStore` is now Postgres-backed: `app/models.py`
+  has the SQLAlchemy `RideRequestORM` table, `app/db.py`'s
+  `make_session_factory()` builds a session factory from `DATABASE_URL`
+  (always read from the environment, never hardcoded), and `migrations/`
+  is a real Alembic setup (`0001_initial.py`) -- schema changes go through
+  a migration, not `Base.metadata.create_all()`.
+- The schedule union (`OneOffSchedule | RecurringSchedule`) doesn't map to
+  a single SQL column, so the table stores `schedule_type` +
+  a JSONB `schedule` blob, and `app/store.py`'s `_to_orm`/`_from_orm` are
+  the one place that conversion happens -- mirrors how `app/privacy.py`'s
+  `to_public()` is the one place the public-view conversion happens.
+- `MatchingEngine` takes an optional `store` (default `None`, so every
+  existing `MatchingEngine()` call in `test_engine.py` is unaffected) and
+  calls `store.save(request)` right where it already flips `status`/
+  `matched_with` on a match, in both `match_batch()` and
+  `on_new_request()` -- so a match survives a restart the same way the
+  original open request does, without engine.py needing to know anything
+  about SQL. `app/main.py`'s lifespan wires `MatchingEngine(store=...)`.
+- Deliberately did **not** rebuild `MatchingEngine._unmatched` from the
+  store on startup -- that pool stays in-memory/ephemeral by design (it's
+  a bucketing working set, not the source of truth) and TASKS.md's own
+  acceptance wording only asks for `GET /requests[/{id}]` to survive a
+  restart, not for in-flight matching to resume mid-pool. Worth revisiting
+  if a real restart losing not-yet-matched requests' matchability turns
+  out to matter in practice.
+- Tests (`tests/test_store_persistence.py`): a request posted through one
+  `RequestStore`/session factory is still there through a second,
+  independent one pointed at the same database (the literal "simulate a
+  restart" acceptance criterion), same for `list_open()`, and a `save()`
+  status flip persists across that same restart simulation too.
+  `tests/conftest.py` runs the real `alembic upgrade head` against a local
+  `fairfax_ridesharing_test` database once per test session (not
+  `create_all()`, so the migration itself is what's under test) and
+  truncates `ride_requests` between tests. `test_requests_api.py` passes
+  completely unchanged -- confirmed with a diff-free `git status` on that
+  file -- since the store's public interface (`add`/`get`/`list_open`)
+  didn't change shape, only its backing.
+- Manually verified restart-survival at the actual HTTP level too, not
+  just via the store directly: posted a request to a live `uvicorn`
+  process, killed it, started a fresh process against the same
+  `DATABASE_URL`, and `GET /requests/{id}` still returned it.
+- Added `sqlalchemy`, `alembic`, and `psycopg2-binary` to
+  `requirements.txt`, and documented local Postgres setup (dev + the
+  separate test database) in the root README.

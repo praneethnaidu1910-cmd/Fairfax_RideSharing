@@ -30,15 +30,53 @@ doesn't do.
 
 ## Running locally
 
+Requests are stored in Postgres (TASKS.md #9), so a running Postgres
+instance and a `DATABASE_URL` are required — nothing falls back to
+in-memory or SQLite.
+
 ```bash
+# once: create a database and point DATABASE_URL at it
+createdb fairfax_ridesharing
+export DATABASE_URL="postgresql+psycopg2://<user>:<password>@127.0.0.1:5432/fairfax_ridesharing"
+
 cd backend
 pip install -r requirements.txt
+alembic upgrade head
 uvicorn app.main:app --reload
 ```
 
 ```bash
 cd backend
 pytest
+```
+
+The test suite doesn't reuse `DATABASE_URL` above — it defaults (see
+`tests/conftest.py`) to a separate local `fairfax_ridesharing_test`
+database so test runs never touch dev data, applying the real Alembic
+migrations at the start of the run and truncating `ride_requests` between
+tests. Override with `DATABASE_URL` if your local Postgres role/database
+names differ from the default `fairfax_app`/`fairfax_ridesharing_test`.
+
+## Geocoding: place names to coordinates
+
+`GET /geocode?q=<place name>` (TASKS.md #10) wraps Nominatim (OpenStreetMap)
+to turn something like "GMU" or "Fairfax Corner" into a `{lat, lng}` — this
+is what a client calls *before* `POST /requests`, not a change to that
+endpoint's shape. It 404s with a clear error for an unrecognized place
+rather than guessing.
+
+`pytest` only exercises this with the real Nominatim call mocked — this
+sandbox's own outbound network policy denies `nominatim.openstreetmap.org`
+outright, so automated runs can prove the request-shaping and
+error-handling logic but not that the live API actually resolves a real
+place. That live check is manual, from a machine with normal network
+access:
+
+```bash
+curl "http://127.0.0.1:8000/geocode?q=George+Mason+University"
+# {"lat": 38.83..., "lng": -77.30...} -- plausible Fairfax-area coordinates
+curl "http://127.0.0.1:8000/geocode?q=Definitely+Not+A+Real+Place+XYZ"
+# 404, clear error, not a silent wrong match
 ```
 
 ## Simulator: watch the sample dataset match in real time
@@ -110,3 +148,38 @@ view everyone else gets:
 curl "http://127.0.0.1:8000/requests/<request-a-id>?viewer_request_id=<request-b-id>"  # full view
 curl "http://127.0.0.1:8000/requests/<request-a-id>"                                    # redacted view
 ```
+
+## Web frontend: submit, browse, and watch for a live match
+
+With the server running (`uvicorn app.main:app --reload` from `backend/`),
+`GET /new` (TASKS.md #11) is the structured intake form -- type a place name
+in the pickup/destination fields and it geocodes to lat/lng in the
+background (TASKS.md #10) before the form posts. Submitting redirects to
+`GET /mine/<request-id>` (TASKS.md #12), which opens a WebSocket to
+`/matches` and reveals the counterpart's real pickup point and contact the
+moment a match is found -- no page reload. `GET /browse` lists every open
+request in the same coarse, privacy-safe shape `GET /requests` returns.
+
+Manual smoke test, the UI equivalent of the WebSocket/curl one above --
+this is what TASKS.md #12's acceptance criterion asks for, since there's no
+browser in this project's automated test sandbox to drive two tabs at once:
+
+1. Open `http://127.0.0.1:8000/new` in **two separate browser tabs**.
+2. In tab 1, post a one-off request (e.g. Fairfax -> Aldie, a departure
+   window a couple hours out). You land on `/mine/<id>`, showing "Waiting
+   for a match..."
+3. In tab 2, post a compatible request (close-but-not-identical origin,
+   same destination, an overlapping window -- mirroring the root README's
+   curl example above).
+4. Both tabs should update **within a second or two, without reloading**:
+   tab 1 shows tab 2's rider/contact/pickup/dropoff, and vice versa.
+
+Verified this exact flow with a headless-Chromium (Playwright) script
+against a live server in this sandbox, since `/geocode`'s own real-network
+call is blocked here the same way TASKS.md #10 already documents -- the
+script stubs that one endpoint and drives the rest of the app for real: two
+tabs, two posted requests, both reveals appearing live. That run also
+caught a real bug fixed alongside this: `app/static/app.js` was treating
+any failed `/geocode` call (including a transient 500) the same as a
+confirmed 404 "place not found," silently wiping out a field the rider had
+already filled in correctly.

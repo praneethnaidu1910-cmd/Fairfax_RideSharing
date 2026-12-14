@@ -13,7 +13,7 @@ plus incremental matching (#5) below.
 """
 
 import asyncio
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 from uuid import UUID
 
 from app.matching.bucketing import build_indexes, candidate_groups, candidates_for
@@ -24,6 +24,9 @@ from app.matching.scoring import (
     expand_schedule,
 )
 from app.schemas import MatchGroup, RequestStatus, RideRequest
+
+if TYPE_CHECKING:
+    from app.store import RequestStore
 
 # A typical sedan's usable passenger capacity for a shared ride -- the
 # "vehicle/trip capacity" docs/MATCHING_ALGORITHM.md's hard constraint
@@ -43,15 +46,32 @@ MIN_DIRECTIONAL_SCORE = 0.5
 
 
 class MatchingEngine:
-    def __init__(self, vehicle_capacity: int = DEFAULT_VEHICLE_CAPACITY) -> None:
+    def __init__(
+        self,
+        vehicle_capacity: int = DEFAULT_VEHICLE_CAPACITY,
+        store: Optional["RequestStore"] = None,
+    ) -> None:
         self._unmatched: list[RideRequest] = []
         self.vehicle_capacity = vehicle_capacity
+        # Optional (TASKS.md #9): when set, persists a request's status/
+        # matched_with the moment this engine flips them, so a match
+        # survives a restart the same way the original open request does.
+        # None everywhere the engine's own tests construct it directly --
+        # no store, no persistence, same in-memory-only behavior as before.
+        self._store = store
         # The real-time pipeline docs/MATCHING_ALGORITHM.md describes:
         # requests trickle in via `incoming` (fed by submit(), drained by
         # run_forever()), and each resulting match is published to
         # `matches` for a subscriber -- TASKS.md #6's WebSocket -- to read.
         self.incoming: "asyncio.Queue[RideRequest]" = asyncio.Queue()
         self.matches: "asyncio.Queue[MatchGroup]" = asyncio.Queue()
+        # Real fan-out for TASKS.md #12: `self.matches` alone only lets one
+        # reader ever drain a given match (a second simultaneous WS
+        # connection would just starve, per the gap router.py's own
+        # docstring used to flag). Each subscribe() call hands out an
+        # independent queue that run_forever() also feeds, so N connected
+        # clients each get a copy of every match, not N-1 of them starving.
+        self._subscribers: list["asyncio.Queue[MatchGroup]"] = []
 
     def match_batch(self, requests: list[RideRequest]) -> list[MatchGroup]:
         """Score every bucketed candidate pair once, sort descending, then
@@ -99,6 +119,9 @@ class MatchingEngine:
             by_id[b_id].status = RequestStatus.MATCHED
             by_id[a_id].matched_with = b_id
             by_id[b_id].matched_with = a_id
+            if self._store is not None:
+                self._store.save(by_id[a_id])
+                self._store.save(by_id[b_id])
             matches.append(
                 MatchGroup(
                     request_ids=[a_id, b_id],
@@ -154,6 +177,9 @@ class MatchingEngine:
         best_candidate.status = RequestStatus.MATCHED
         request.matched_with = best_candidate.id
         best_candidate.matched_with = request.id
+        if self._store is not None:
+            self._store.save(request)
+            self._store.save(best_candidate)
         self._unmatched.remove(best_candidate)
         return [
             MatchGroup(
@@ -168,16 +194,31 @@ class MatchingEngine:
         puts it on `incoming` for run_forever() to pick up."""
         await self.incoming.put(request)
 
+    def subscribe(self) -> "asyncio.Queue[MatchGroup]":
+        """Registers a new queue that receives a copy of every future match
+        alongside the shared `self.matches` queue -- call this once per
+        WebSocket connection (TASKS.md #12 needs two simultaneous tabs to
+        both see the same match) and unsubscribe() when that connection
+        closes."""
+        queue: "asyncio.Queue[MatchGroup]" = asyncio.Queue()
+        self._subscribers.append(queue)
+        return queue
+
+    def unsubscribe(self, queue: "asyncio.Queue[MatchGroup]") -> None:
+        self._subscribers.remove(queue)
+
     async def run_forever(self) -> None:
         """Drain `incoming` one request at a time, running each through
         on_new_request() (never a full recompute) and publishing any
-        resulting match to `matches`. Runs until cancelled -- intended to
-        be launched as a background task, e.g. by TASKS.md #6's app
-        startup and by #8's simulator."""
+        resulting match to `matches` plus every subscribe()'d queue. Runs
+        until cancelled -- intended to be launched as a background task,
+        e.g. by TASKS.md #6's app startup and by #8's simulator."""
         while True:
             request = await self.incoming.get()
             try:
                 for match in self.on_new_request(request):
                     await self.matches.put(match)
+                    for subscriber in self._subscribers:
+                        await subscriber.put(match)
             finally:
                 self.incoming.task_done()
