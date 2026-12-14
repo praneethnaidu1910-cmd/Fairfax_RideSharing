@@ -61,6 +61,554 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 33. Add a hard cutoff so a pair with zero departure-window overlap can't match on spatial/directional fit alone
+- Not a numbered "Up next" item -- same as the last many entries here,
+  "Up next" only has tasks 13/19 on it and both are manual-only, so this
+  evening run went looking for a real bug instead of stopping, and found
+  one in `app/matching/engine.py` right next to the directional cutoff
+  task 4 added back when this engine was first built.
+- `match_batch()`/`on_new_request()` already have a hard cutoff on
+  `directional_score` (`MIN_DIRECTIONAL_SCORE`, task 4's own note: "the
+  weighted `compatibility_score` alone wasn't enough to reject a same-cell,
+  opposite-direction pair") and a hard constraint on `capacity_fits()` --
+  but nothing analogous existed for `temporal_score`, even though
+  docs/MATCHING_ALGORITHM.md names time overlap as one of the same three
+  real matching dimensions (space, direction, time) spatial/directional
+  already get hard cutoffs for. Confirmed this was real, not theoretical,
+  with a live script before writing any fix: two one-off riders, same
+  corridor, close origins, departing **13 hours apart on the same day**
+  (7am and 8pm) -- `temporal_score()` correctly computed `0.0` for that
+  pair, but `compatibility_score()`'s `WEIGHT_SPATIAL + WEIGHT_DIRECTIONAL`
+  (0.75 combined) was enough on its own to win a greedy match slot anyway.
+  The resulting `MatchGroup.reason` (task 20's own explain_match() output)
+  literally read `"...0min window overlap, capacity fits"` -- the engine
+  was matching two riders it could plainly see don't overlap in time at
+  all, the exact "perfect spatial/temporal... could otherwise outweigh"
+  failure mode task 4's own note already describes for direction, just
+  never closed for time.
+- Fix: new `MIN_TEMPORAL_SCORE = 0.0` hard cutoff, same pattern as
+  `MIN_DIRECTIONAL_SCORE` -- a window pair now has to clear
+  `temporal_score(window_a, window_b) > MIN_TEMPORAL_SCORE` (i.e. the two
+  windows have to actually overlap at all) before `compatibility_score()`
+  ever gets computed for it, in both `match_batch()`'s per-pair window loop
+  and `on_new_request()`'s. Deliberately the narrowest version of this fix
+  -- requiring *some* real overlap, not picking an arbitrary minimum
+  fraction of overlap, since the weighted sum already handles "how good is
+  a small-but-real overlap" on its own; only the "literally zero overlap"
+  case needed a hard floor, the same way only "literally opposite
+  direction" needed one for bearing.
+- Separate, bigger gap I found right next to this one but am **not**
+  fixing here, flagging instead since it's a real design question, not a
+  pure bug: `expand_schedule()` always expands a `RecurringSchedule` to
+  "the Monday-Sunday week containing `date.today()`" with no way to target
+  a different week. That means a recurring Monday rider can only ever be
+  scored against *this calendar week's* Monday occurrence -- so a one-off
+  request dated any week other than the current one (e.g. "next Monday," 7
+  days out) gets compared against a recurring rider's stale/already-passed
+  occurrence from this week instead of the actual future date they'd really
+  share, scoring `0min window overlap` and (correctly, now) never matching,
+  even though the two riders really would be compatible on the date that
+  actually matters. Fixing this needs a real decision -- e.g. should
+  `on_new_request()`/`match_batch()` expand a recurring schedule across
+  several weeks ahead, or key off the *incoming* one-off request's own
+  date instead of `date.today()` -- not something to guess at while also
+  touching the exact-zero-overlap fix above in the same pass.
+- Tests: `tests/test_engine.py` adds
+  `test_match_batch_excludes_pair_with_no_window_overlap` and
+  `test_on_new_request_does_not_match_a_candidate_with_no_window_overlap`,
+  both using the same 13-hours-apart-same-day fixture the manual script
+  above used. Ran both against the pre-fix code first to confirm they
+  actually fail there (a real `MatchGroup` comes back instead of `[]`) --
+  they did, on both tests -- not just that they pass now. Full suite: 155
+  tests, up from 153, all green.
+
+### 32. Stop `/mine/{id}` from telling a cancelled/expired poster their request is still "waiting for a match"
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this morning run went looking for a real bug the
+  same way the last several runs did, and found one in the web frontend
+  this time instead of the matching engine/race-condition territory the
+  last several entries all lived in.
+- `GET /mine/{request_id}` (`app/web.py`) only ever passed the template a
+  `reveal` (the matched counterpart, or `None`) -- never the request's own
+  `status`. `mine.html`'s `{% else %}` branch, meant for "still open, no
+  match yet," was the *only* non-reveal branch, so a cancelled request
+  (TASKS.md #15's `POST /requests/{id}/cancel`) or an expired one (TASKS.md
+  #14) rendered the exact same "Waiting for a match... this page updates
+  itself, no need to reload" message as a genuinely still-open one, and
+  still loaded `live.js` to open a WebSocket that can never receive a match
+  for either. Confirmed this was real, not theoretical, with a live
+  `TestClient` before writing any fix: posted a request, cancelled it
+  through the real cancel endpoint, then reloaded `/mine/<id>` -- "Waiting
+  for a match" was still right there, with nothing on the page telling the
+  poster their own cancel had actually gone through.
+- Fix: `my_request_status()` now also passes `to_public(mine).status.value`
+  -- the same computed status `GET /requests` already reports (so
+  "expired" means the same thing here it means there, no duplicated
+  `is_expired()` logic) -- and `mine.html` gets two new branches ahead of
+  the fallback: `cancelled` and `expired` each get their own plain message,
+  neither one loads `live.js` or opens a pointless WebSocket, and the
+  original "waiting" branch is now reached only for a genuinely still-open
+  request.
+- Tests: `tests/test_live_matches.py` adds
+  `test_mine_page_shows_cancelled_not_still_waiting_after_cancel` and
+  `test_mine_page_shows_expired_not_still_waiting_once_window_passes`. Ran
+  both against the pre-fix code first (temporarily stashing just
+  `app/web.py`/`mine.html`) to confirm they actually fail there -- they
+  did, on the exact "Waiting for a match" text the fix removes -- not just
+  that they pass now. Full suite: 153 tests, up from 151, all green.
+
+### 31. Stop on_new_request() from reverting a cancel of the *incoming* request itself, mid-scoring
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this evening run went looking for a real bug the
+  same way the last several runs did, and found the third leg of a triangle
+  the last two runs already closed two sides of. Task 28 (this morning, two
+  runs ago) covers a request cancelled while still sitting in `incoming`,
+  before `on_new_request()` ever sees it. Task 29 (last evening) covers an
+  already-pooled candidate getting cancelled *while* `on_new_request()` is
+  mid-scoring it against a new incoming request. Neither covers the
+  remaining case: the *incoming* request itself getting cancelled by its
+  own poster during that same scoring window -- it's not in `incoming`
+  anymore (already dequeued) and not in `self._unmatched` yet (not pooled
+  until/unless no match is found), so neither task 28's nor task 29's fix,
+  nor `remove_from_pool()`, has anything to grab onto for it.
+- `on_new_request()` already rechecks `best_candidate`'s current store
+  status right before committing a match (task 29's fix), but never
+  rechecked `request`'s own status the same way -- so a cancel racing the
+  *other* half of the pair sailed straight through untouched. Confirmed
+  this was real, not theoretical, with the same kind of script task 29's
+  own entry describes: pause `on_new_request()` mid-scoring (monkeypatched
+  `compatibility_score`), run the real `cancel_request()` sequence against
+  the *incoming* request (not the candidate) from another thread in that
+  gap, then let scoring finish -- without a fix, the incoming request's
+  stored status came back `MATCHED`, silently overwriting the `CANCELLED`
+  its poster already got a `200` for, with its location/contact revealed
+  to a stranger it explicitly tried to withdraw from matching before the
+  cancel had even made it to disk.
+- Fix: a second recheck, right after `best_candidate`'s, re-reads
+  `request`'s own current status from the store (when one is configured)
+  before touching anything. If it's no longer `OPEN`, `on_new_request()`
+  returns `[]` without matching *and* without pooling it into
+  `self._unmatched` -- a cancelled request has nothing left to pool for.
+  `best_candidate` is left exactly where it was (still in the pool,
+  un-mutated), since it's still a perfectly good open request for whatever
+  arrives next.
+- Tests: new
+  `tests/test_engine.py::test_on_new_request_does_not_revert_a_cancel_of_the_incoming_request_itself`
+  mirrors task 29's own test almost exactly -- same pausing-scorer trick,
+  same real `cancel_request()` sequence -- just run against the incoming
+  request instead of the candidate. Ran it against the pre-fix code first
+  to confirm it actually fails there (`matches == []` assertion fails
+  because a real match came back), not just that it passes now. Full
+  suite: 151 tests, up from 150, all green.
+
+### 30. Fix a race in the geocoding rate limiter that let concurrent callers skip the 1-request/second spacing
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this morning run went looking for a real bug the
+  same way the last several runs did, this time in `app/geocoding.py`,
+  which none of the recent bug-hunting passes had touched yet.
+- `GET /geocode` (`app/router.py`) is a plain sync route, which Starlette
+  dispatches to a threadpool worker, not a single event loop -- two riders
+  blurring a pickup/destination field at close to the same moment (both
+  tabs on `/new`, task 11) really can call `_wait_for_rate_limit()` from
+  two different threads at once. The old function read the module-level
+  `_last_request_at`, decided how long to sleep, slept, then wrote
+  `_last_request_at` back -- a classic check-then-act race with no lock
+  around any of it, so two threads doing this concurrently both read the
+  same stale value, both compute the same "elapsed," and both proceed (or
+  both sleep the same amount) without ever seeing each other's in-flight
+  wait. Confirmed this was real, not theoretical, with a script before
+  writing any fix: five threads released at once via a `threading.Barrier`,
+  each calling the real `_wait_for_rate_limit()` -- all five landed their
+  actual "requests" within about 0.3ms of each other instead of
+  `MIN_SECONDS_BETWEEN_REQUESTS` apart, the exact spacing this function
+  exists to guarantee against Nominatim's 1-request/second usage policy.
+- Fix: a module-level `threading.Lock` (`_rate_limit_lock`) now wraps the
+  whole read-sleep-write sequence in `_wait_for_rate_limit()`, so two
+  concurrent callers are forced to actually take turns -- the second one
+  blocks on the lock until the first finishes its sleep and records its
+  call time, then re-reads a now-fresh `_last_request_at` and sleeps the
+  right amount itself, instead of racing off the same stale snapshot.
+- Tests: new
+  `tests/test_geocoding.py::test_rate_limit_keeps_concurrent_callers_spaced_out_too`
+  reproduces the exact scenario above (five threads, a barrier, a shrunk
+  `MIN_SECONDS_BETWEEN_REQUESTS` so the test stays fast) and asserts every
+  consecutive pair of actual call times is at least that far apart. Ran it
+  against the pre-fix code first (by temporarily reverting just
+  `app/geocoding.py`) to confirm it reliably fails there -- it did, on
+  every one of several runs -- and reliably passes with the fix, on every
+  one of several runs, before trusting it as a real regression test and
+  not a flaky one. Full suite: 150 tests, up from 149, all green.
+
+### 29. Stop a pool-sitting request's cancel from getting silently reverted by a match that's already mid-flight
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this evening run went looking for a real bug the
+  same way the last several runs did, and found a close cousin of the race
+  task 28 (this morning) just closed: same cancel-vs-match race, but the
+  *other* side of it.
+- Task 28 covered a request still sitting in `incoming`, queued by
+  `submit()` but not yet drained by `run_forever()`, getting cancelled out
+  from under it. This is the other window: a request already sitting in
+  `self._unmatched` (pooled, a real match candidate for whatever arrives
+  next) getting cancelled *while* `on_new_request()` is in the middle of
+  scoring it as the best candidate for a brand-new incoming request.
+  `POST /requests/{id}/cancel`'s `cancel_request()` (`app/router.py`) is a
+  plain sync `def`, which Starlette dispatches to a threadpool worker, not
+  the event loop `on_new_request()` runs on -- so the two really can run at
+  the same time, not just interleave cooperatively. First suspected this
+  reading the router/engine code side by side; ruled out the "two threads
+  mutating `self._unmatched` at once" angle with an actual multi-thousand-
+  trial stress script first (CPython's list iterator is live, not a
+  snapshot, so a plain append/filter-and-reassign pair turned out *not* to
+  lose data the way I first guessed), then found the *logical* race was
+  real: wrote a script that pauses `on_new_request()` mid-scoring (via a
+  monkeypatched `compatibility_score`, which releases the GIL on every
+  call anyway) with a real, store-backed cancel running against its only
+  candidate in the gap, then lets scoring finish -- without a fix, the
+  candidate's own DB row came back `MATCHED` (reverting the cancel a caller
+  already got a `200` for) and `self._unmatched.remove(best_candidate)`
+  raised `ValueError` right after (caught by task 25's `run_forever()`
+  guard in production, so the pipeline survives, but silently -- the match
+  event never gets published, and nothing tells anyone the DB now
+  disagrees with the cancel that just happened). Worse than just a
+  dropped event: since `store.save()` runs *before* the failing
+  `self._unmatched.remove()`, the DB write already landed -- a second
+  rider's own page (`app/web.py`'s `/mine/{id}`) reading straight from the
+  store afterward would show a reveal naming the cancelled rider's real
+  contact/location, even though that rider thinks they successfully
+  withdrew.
+- Fix: `on_new_request()` now re-reads `best_candidate`'s current status
+  from the store (when one is configured) right after scoring decides on
+  it, before touching anything -- mirrors the exact recheck task 28 added
+  to `run_forever()`, just on the other request in the pair. If the store
+  says `best_candidate` is no longer `OPEN`, it's dropped from
+  `self._unmatched` (it was never going to be matchable anyway) and
+  `request` is treated as a non-match this round -- pooled for the next
+  arrival, same as any other no-candidate-found case, rather than trying
+  to retry against whatever's left in the same pass.
+- Tests: new
+  `tests/test_engine.py::test_on_new_request_does_not_revert_a_cancel_of_its_own_best_candidate`
+  forces the exact interleaving deterministically (no sleeps, no
+  probabilistic retries) with a monkeypatched `compatibility_score` plus
+  two `threading.Event`s: pause scoring, run the real cancel sequence
+  against the pooled candidate from another thread, release, assert no
+  exception, the candidate stays `CANCELLED` with no `matched_with`, and
+  the incoming request ends up pooled rather than matched. Ran this test
+  against the pre-fix code first to confirm it actually fails there (the
+  same `ValueError` the manual script hit), not just that it passes now.
+  Full suite: 149 tests, up from 148, all green.
+
+### 28. Stop a request cancelled while still queued from getting silently matched anyway
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this morning run went looking for a real bug
+  the same way the last several runs did, and found one right next to the
+  one task 25 closed in `run_forever()`.
+- Task 25 made the matching pipeline survive one bad request; this is a
+  different bug in the same loop. `remove_from_pool()` (task 15's cancel
+  path) only drops a request from `self._unmatched` -- it can't do
+  anything about a request still sitting in `incoming`, queued by
+  `submit()` but not yet drained by `run_forever()`. That window is real:
+  `POST /requests` calls `engine.submit()` and returns immediately,
+  without waiting for the background worker to actually process the
+  item. `POST /requests/{id}/cancel` (`app/router.py`) fetches a *fresh*
+  `RideRequest` from the store (`store.get()` always builds a new
+  instance), flips that copy to `cancelled`, and saves it -- but the
+  object still sitting in `incoming` is a different Python instance
+  entirely, whose in-memory `.status` never left `open`.
+  `remove_from_pool()` no-ops for it since it was never pooled, so when
+  `run_forever()` finally reaches it, `on_new_request()` happily matches
+  it against someone else and `store.save()`s it right back to `matched`
+  -- silently overwriting the `cancelled` status the poster had already
+  gotten back a `200` for, and revealing their location/contact to a
+  stranger they'd explicitly tried to withdraw from. Confirmed this was
+  real, not theoretical, with a script that submits a request, cancels it
+  the same way the real endpoint does (fresh copy from the store, not the
+  queued object), submits a second compatible one, then lets
+  `run_forever()` run -- the cancelled request came back `matched` every
+  time before the fix.
+- Fix: `run_forever()` now re-checks the request's *current* status in
+  the store (when one is configured) the moment it dequeues it from
+  `incoming`, before calling `on_new_request()` at all -- if the store
+  says it's no longer `open` (cancelled, or anything else), it's skipped
+  outright instead of being pooled or matched. Scoped to `run_forever()`
+  itself rather than `on_new_request()`, since the gap is specifically
+  about trusting a possibly-stale queued object over the store's live
+  state, not about `on_new_request()`'s own logic (its existing tests
+  construct it without a store and still rely on the passed-in object's
+  status being authoritative, which is still true for every caller that
+  isn't this one race).
+- Tests: new
+  `tests/test_engine.py::test_run_forever_does_not_match_a_request_cancelled_while_still_queued`
+  reproduces the race directly against a real store/engine pair (submit,
+  cancel via a fresh store copy the way the endpoint does, submit a
+  second compatible request, let the worker drain both) and asserts the
+  cancelled request stays `cancelled` with no `matched_with`, and the
+  other request stays `open` rather than getting matched to a
+  ghost. Ran it against the pre-fix code first to confirm it actually
+  fails there (`cancelled` != `matched`), not just that it passes now.
+  Full suite: 148 tests, up from 147, all green.
+
+### 27. Reject a whitespace-only rider_id/contact/report-reason too, not just the empty string
+- Not a numbered "Up next" item -- this evening run went looking for a
+  real bug the same way the last several runs did, since "Up next" only
+  has tasks 13/19 on it and both are manual-only, and found a gap right
+  next to the one this morning's run (task 26) just closed.
+- Task 26's `Field(min_length=1)` fix checks string *length*, not
+  content -- a whitespace-only value like `"   "` has length 3, so it
+  sailed straight through untouched. Confirmed this was real, not
+  theoretical, with a live `TestClient` call before writing any fix:
+  `POST /requests` with `rider_id="   "` and `contact="    "` returned
+  `201` and stored both fields exactly as typed -- the identical
+  "Matched! Your ride partner, :" / blank Contact line failure task 26
+  was supposed to close, just one whitespace character away from it.
+  `AbuseReportCreate.reason` (task 16) had the exact same
+  `Field(min_length=1)` shape and the exact same gap -- a report whose
+  `reason` is `"   "` is "stored," but exactly as uninformative as the
+  empty string that field already rejects.
+- Fix: `app/schemas.py`'s new `NonBlankStr` (`Annotated[str,
+  Field(min_length=1), AfterValidator(_reject_blank)]`) rejects a value
+  that's empty *after* `.strip()`, not just literally zero-length --
+  replaces the bare `Field(min_length=1)` on `RideRequestCreate.rider_id`/
+  `contact` and `AbuseReportCreate.reason`. Doesn't strip the stored
+  value itself -- a real value with incidental surrounding whitespace
+  (`" John "`) is left exactly as typed, only genuinely blank input is
+  rejected. Left `RideRequest`/`AbuseReport` (the internal/stored shapes)
+  untouched, same reasoning as task 26: `RideRequest` has to keep
+  accepting an already-anonymized row's deliberately-blanked `contact`.
+- Tests: `tests/test_schemas.py` adds a parametrized whitespace-variant
+  case (space, multiple spaces, tab, newline-plus-space) for both
+  `rider_id` and `contact`, plus one proving a real value's surrounding
+  whitespace is preserved, not stripped. `tests/test_requests_api.py` adds
+  the HTTP-level reproduction -- the exact `"   "`/`"    "` payload above
+  now `422`s. `tests/test_reports.py` adds the same case for
+  `AbuseReportCreate.reason`. Full suite: 147 tests, up from 136, all
+  green.
+
+### 26. Reject an empty rider_id/contact at intake instead of silently matching on them
+- Not a numbered "Up next" item -- same pattern as the last several
+  entries here: "Up next" only has tasks 13/19 on it and both are
+  manual-only, so this morning run kept looking for a real bug instead of
+  stopping, and found one right next to the lat/lng gap tasks 23/24 closed.
+- `app/schemas.py`'s `RideRequestCreate.rider_id`/`contact` had no
+  non-empty constraint -- confirmed with a direct call that
+  `RideRequestCreate(rider_id="", ..., contact="")` validated cleanly.
+  SCOPE.md is explicit about why `contact` exists at all ("collected at
+  request time so a matched pair can reach each other"); an empty one
+  sails through intake, gets stored, and can get matched exactly like a
+  real one -- the counterpart's reveal (`app/web.py`'s `mine.html` /
+  `app/static/live.js`) would then show "Matched! Your ride partner, :"
+  and an empty Contact line, with literally no way to reach the person
+  they just matched with. Silently defeats the one stated purpose of
+  collecting the field, not a product/design call.
+- Fix: `Field(min_length=1)` on both `rider_id` and `contact`, but only on
+  `RideRequestCreate` (the intake boundary), not on `RideRequest` itself.
+  Tried putting it on `RideRequest` first and broke two existing
+  `tests/test_retention.py` tests -- `app/store.py`'s `_from_orm()`
+  reconstructs a `RideRequest` straight from a stored row, including an
+  already-anonymized one, and TASKS.md #17's `anonymize_stale()`
+  deliberately overwrites `contact` with `""` on purpose as part of
+  scrubbing a stale row. A constraint on `RideRequest` would have made
+  that already-stored, intentionally-blanked state fail to load at all.
+  `app/router.py`'s `create_request()` always builds `RideRequest` from
+  an already-validated `RideRequestCreate`, so enforcing it only at that
+  boundary doesn't weaken intake validation anywhere real client data
+  flows through.
+- Tests: `tests/test_schemas.py` covers `RideRequestCreate` directly
+  (rejects an empty `rider_id` or `contact`) and proves `RideRequest`
+  itself still accepts a blank `contact` (the anonymized-row case).
+  `tests/test_requests_api.py` adds the HTTP-level reproduction --
+  `POST /requests` with an empty `rider_id` or `contact` now `422`s.
+  Checked the `POST /new` web-form path too: an empty `contact` there
+  already 422s on its own, independent of this fix -- turns out
+  Starlette's `Form(...)` already treats an empty-but-present form field
+  as "missing" for a required field in the installed version, a
+  pre-existing, unrelated quirk I didn't touch. Full suite: 136 tests, up
+  from 131, all green.
+
+### 25. Stop one bad request from permanently killing the live-matching pipeline
+- Not a numbered "Up next" item -- "Up next" only has tasks 13 and 19 on it
+  right now and both are manual-only, so this morning run went looking for
+  a real bug the same way the last few runs did, and found one in
+  `MatchingEngine.run_forever()`: the background task FastAPI starts once
+  at app startup, with nothing that ever restarts it.
+- `run_forever()`'s loop called `self.on_new_request(request)` inside a
+  `try`/`finally` with no `except` -- `finally` ran `incoming.task_done()`
+  either way, but any exception (a transient DB error from `store.save()`,
+  or anything else unexpected) still propagated straight out of the `while
+  True` loop and ended the task for good. Confirmed this was real, not
+  theoretical: wrote a script that starts `run_forever()`, monkeypatches
+  `on_new_request` to raise once, submits that request, then submits a
+  second, completely normal one -- the task was dead
+  (`task.done() == True`) after the first exception, and the second
+  request just sat in `incoming` forever, `qsize() == 1`, never matched.
+  `POST /requests` would still return `201` the whole time, since that
+  response never depended on matching actually happening -- a caller
+  would have no way to tell the entire live-matching pipeline had quietly
+  died until they noticed nobody was ever matching again.
+- Fix: wrap the loop body in `except Exception` that logs
+  (`logger.exception(...)`) and moves on to the next queued request,
+  instead of letting the exception escape the `while True` loop. The one
+  request involved in a failure is dropped from that pass, not retried --
+  retrying/backoff would be a bigger, separate design question than "the
+  pipeline must not die," so I didn't build that here.
+- Tests: new `tests/test_engine.py::test_run_forever_survives_on_new_request_raising`
+  monkeypatches `on_new_request` to raise on the first call, then submits
+  a real rider-1/rider-7 pair after it and asserts they still match on the
+  same still-running worker (`not worker.done()`). Ran this test against
+  the pre-fix code first to make sure it actually catches the regression
+  -- without the fix it hangs forever on `await engine.incoming.join()`
+  (the worker dies after the first item, so `task_done()` never gets
+  called for the later ones), instead of just failing fast; with the fix,
+  it passes normally. Full suite: 131 tests, up from 130, all green.
+
+### 24. Reject physically-impossible coordinates in the dispatch module too
+- Not a numbered "Up next" item -- "Up next" only has tasks 13 and 19 on it
+  right now and both are explicitly manual-only, so this evening run went
+  looking for a real bug the same way the last few runs did, and found one:
+  the exact same gap task 23 just closed, but in the dispatch side-module's
+  own `Location`, which wasn't touched by that fix since the two modules
+  deliberately don't share schemas.
+- `app/dispatch/schemas.py`'s `Location` had no range check on `lat`/`lng`
+  either. Confirmed this was real with a live `TestClient`: `POST /match`
+  with `rider_location.lat=999.0, lng=-500.0` returned `200` with a
+  "nearest" driver and a `distance_miles` of several thousand -- a
+  physically meaningless number computed from an impossible point, not
+  even the kind of number a real location could ever produce, returned as
+  if it were a normal match. `app/dispatch/matching.py`'s
+  `haversine_miles` doesn't raise on this (checked the actual trig math:
+  the haversine `h` term stays mathematically bounded in `[0, 1]`
+  regardless of how far outside real-world range the input is, so there's
+  no `math.asin` domain error either -- this is a silent-garbage bug, not
+  a crash).
+- Fix: same as task 23, same reasoning -- `lat`/`lng` are now
+  `Field(ge=-90, le=90)` / `Field(ge=-180, le=180)`. `POST /match` now
+  422s on an out-of-range `rider_location` instead of returning a bogus
+  match; a normal in-range request right after it still works the same as
+  before.
+- Tests: new `tests/test_dispatch_schemas.py` mirrors
+  `tests/test_schemas.py`'s coverage of the main `Location` (rejects just
+  past each of the four bounds, accepts the poles/antimeridian themselves).
+  `tests/test_dispatch_api.py` gets the HTTP-level reproduction as a
+  regression test -- the exact `lat=999`/`lng=-500` case now `422`s. Full
+  suite: 130 tests, up from 122, all green.
+
+### 23. Reject physically-impossible coordinates instead of silently matching on them
+- Not a numbered "Up next" item -- found this while poking at the API with
+  edge-case inputs this run, same pattern as tasks 20-22: a pure
+  data-validation bug against behavior SCOPE.md/docs/MATCHING_ALGORITHM.md
+  already assume (real geographic coordinates everywhere), not a product
+  call, so I'm closing it instead of just noting it.
+- `app/schemas.py`'s `Location` had no range check on `lat`/`lng` at all.
+  Confirmed this was real, not theoretical, with a live `TestClient`:
+  `POST /requests` with `origin.lat=999.0, origin.lng=-500.0` returned
+  `201`, and the request showed up on `GET /requests` with a real-looking
+  H3 `origin_area` -- `app/geo.py`'s `haversine_miles`/`bearing_degrees`
+  don't raise on an impossible point, `math.sin`/`math.cos` just keep
+  going, so a client typo (or a bad Nominatim parse slipping past task
+  10's geocoding wrapper some other way) would silently feed garbage
+  distance/bearing numbers into the matching engine instead of getting
+  rejected at intake, with nothing anywhere surfacing that the point was
+  nonsense.
+- Fix: `lat`/`lng` are now `Field(ge=-90, le=90)` / `Field(ge=-180,
+  le=180)` -- real-world bounds, inclusive of the poles/antimeridian
+  themselves. `POST /requests` now 422s on an out-of-range point instead
+  of accepting it; `app/web.py`'s form path already had a catch-all
+  `except (ValidationError, ValueError, TypeError)` around `Location`
+  construction, so an out-of-range value there just re-renders the form
+  with an error, no new code needed. Re-ran the same `TestClient` script
+  after the fix: `422` with a clear `lat`/`lng` message, and a normal
+  Fairfax-area request right after it still gets `201` -- the fix doesn't
+  touch valid input.
+- Tests: `tests/test_schemas.py` covers `Location` directly (rejects
+  lat/lng just past each of the four real-world bounds, accepts the
+  bounds themselves -- the poles and the antimeridian are valid points,
+  not off-by-one rejects). `tests/test_requests_api.py`'s new test is the
+  HTTP-level acceptance check -- `POST /requests` with the exact
+  `lat=999`/`lng=-500` reproduction above now `422`s. Full suite (122
+  tests, up from 114) still green.
+
+### 22. Fix a 500 on browsing/posting an early-morning or late-night recurring request
+- Not a numbered "Up next" item -- found it while reading `app/privacy.py`
+  this run, same pattern as tasks 20/21: a pure bug against already-decided
+  behavior (the fuzzing SCOPE.md already requires for every pre-match view
+  has to actually not crash), not a product/design call, so I closed it
+  instead of just noting it.
+- `fuzz_schedule()`'s `_shift_time()` helper widens a `RecurringSchedule`'s
+  bare `time`-of-day fields by `FUZZ_PADDING` (15min) on each end by
+  combining the time with a throwaway date, shifting it, then dropping the
+  date again -- and its own comment already said this "doesn't handle
+  wrapping across midnight," reasoning that was "fine for this demo's
+  daytime commute windows." That reasoning was wrong, not just imprecise:
+  for a recurring window starting within 15 minutes of midnight (e.g.
+  `earliest_departure_time=00:05`), subtracting 15 minutes and dropping the
+  date wrapped the time back around to `23:50` the *previous* day -- which
+  then reads as later than a same-day `latest_departure_time` and trips
+  `RecurringSchedule`'s own "latest must not be before earliest" validator.
+  Same thing in reverse for a window ending within 15 minutes of midnight.
+  Confirmed this wasn't theoretical: posted a recurring request with
+  `earliest_departure_time=00:05` through a real `TestClient` against a
+  running app before the fix and watched `POST /requests` itself 500 (the
+  response is built with `to_public()`, which calls `fuzz_schedule()`) --
+  so this wasn't just `GET /requests`/`GET /requests/{id}`, posting an
+  early-morning recurring request was broken outright. Re-ran the same
+  script after the fix: `201` on the post, `200` on the follow-up `GET`,
+  window correctly widened and clamped at `00:00:00`/`23:59:59.999999`
+  instead of wrapping.
+- Fix: `_shift_time()` now clamps the shifted time to the day's own
+  `time.min`/`time.max` boundary instead of letting the dropped date wrap
+  it. Since the original window already satisfies `latest >= earliest`
+  (the schedule's own validator), and clamping can only move the widened
+  earliest *up* toward the original and the widened latest *down* toward
+  the original, the widened pair can never cross -- no crash is possible
+  for any input, not just today's early-morning case, with no change to
+  how `OneOffSchedule` fuzzing works (full datetimes, no wraparound to
+  begin with).
+- There was no direct test coverage of `app/privacy.py` at all before this
+  -- `fuzz_schedule()`/`to_public()` were only ever exercised incidentally
+  through API tests with ordinary daytime windows, never with an edge case
+  that would catch this. New `tests/test_privacy.py` covers both normal
+  widening (one-off and recurring) and this exact regression (both the
+  early-morning and late-night wraparound cases), plus `to_public()`'s own
+  no-contact/no-precise-location and computed-`expired`-status behavior
+  directly rather than only through the HTTP layer.
+
+### 21. Fix stored XSS in the live-match reveal (`live.js`)
+- Not a numbered "Up next" item either -- found it while reading through
+  the frontend this run, same as task 20 was found last time: a pure
+  security/engineering fix against an already-decided requirement (the
+  reveal has to actually be safe to render, not just correctly gated to
+  the matched counterpart), not a product/design call, so I closed it
+  instead of just noting it.
+- `app/static/live.js`'s client-side reveal (the WebSocket path task 12
+  built, as opposed to `mine.html`'s server-rendered/Jinja2-escaped path
+  for a reload after the fact) built the matched counterpart's `rider_id`
+  and `contact` straight into an HTML string and assigned it to
+  `revealBox.innerHTML`. Both fields are free text another rider typed
+  into `POST /requests` with zero sanitization -- SCOPE.md never asks
+  `contact` to look like a phone number, it's just "contact info... same
+  trust level as the group today" -- so anyone could post a request with
+  `contact` (or `rider_id`) set to an `<img src=x onerror=...>` payload
+  and have it execute in the browser of whoever they matched with, the
+  instant the reveal rendered. Confirmed this was real, not theoretical,
+  by temporarily swapping the pre-fix `live.js` back onto a running
+  server and driving the actual flow with headless Chromium (Playwright):
+  posted a rider with that payload as `contact`, had another rider match
+  with them, and watched the `onerror` handler actually fire
+  (`window.__xss_fired` flips to `true`, a real `<img>` element lands in
+  the DOM) on the matched counterpart's `/mine/<id>` page. Re-ran the same
+  script against the fixed version afterward: the payload shows up as
+  literal text in the `<li>`, no `<img>` element, handler never fires.
+- Fix: build the reveal with `document.createElement`/`textContent`
+  (`addRevealItem()`) and `replaceChildren()` instead of a concatenated
+  HTML string -- `textContent` never interprets its argument as markup,
+  so this closes the hole for any string field here, not just today's PoC
+  payload, with no allowlist/escaping logic to keep in sync by hand.
+- No automated test added for this one: there's no JS test harness in
+  this repo at all (`static/*.js` has always been manual-smoke-test-only,
+  per TASKS.md #12's own note), and the real coverage here is the
+  before/after Playwright run described above, not something `pytest`
+  exercises. Worth a real JS test harness if `static/` grows much more --
+  noting that as a gap, not fixing it in this same pass.
+
 ### 20. Make match explanations real, not a canned string (`ce600a1`)
 - SCOPE.md's MVP item 6 says "for any match, the engine can state why --
   shared corridor, time overlap, capacity fit," but `MatchGroup.reason` was

@@ -10,6 +10,7 @@ from app.schemas import (
     RecurringSchedule,
     RequestStatus,
     RideRequest,
+    RideRequestCreate,
 )
 
 
@@ -91,6 +92,34 @@ def test_contact_present_on_model_but_not_required_serialized_elsewhere():
     assert "contact" in req.model_dump()
 
 
+@pytest.mark.parametrize(
+    "lat,lng",
+    [
+        (999.0, -77.3064),  # out-of-range latitude
+        (38.8462, -500.0),  # out-of-range longitude
+        (90.1, 0.0),  # just past the real-world pole boundary
+        (-90.1, 0.0),
+        (0.0, 180.1),
+        (0.0, -180.1),
+    ],
+)
+def test_location_rejects_out_of_range_coordinates(lat, lng):
+    # Without range validation, an impossible point like lat=999 was
+    # silently accepted and fed straight into app/geo.py's haversine/
+    # bearing math (no error -- math.sin/cos don't care that 999 isn't a
+    # real latitude), so a client typo or a bad geocoding parse would
+    # quietly produce nonsense match scores instead of a clear rejection.
+    with pytest.raises(ValidationError):
+        Location(lat=lat, lng=lng)
+
+
+def test_location_accepts_boundary_coordinates():
+    # The real-world edges themselves (poles, antimeridian) are valid and
+    # must not be rejected by an off-by-one bound.
+    Location(lat=90.0, lng=180.0)
+    Location(lat=-90.0, lng=-180.0)
+
+
 def test_coarse_cell_is_stable_h3_index():
     loc = Location(lat=38.8462, lng=-77.3064)
     cell = loc.coarse_cell()
@@ -111,3 +140,66 @@ def test_sample_data_has_both_schedule_kinds():
 def test_sample_data_has_both_stranger_and_group_requests():
     assert any(r.seats_needed == 1 for r in SAMPLE_REQUESTS)
     assert any(r.seats_needed > 1 for r in SAMPLE_REQUESTS)
+
+
+def _create_payload(**overrides):
+    base = dict(
+        rider_id="rider-x",
+        origin=Location(lat=38.8462, lng=-77.3064),
+        destination=Location(lat=38.9586, lng=-77.3570),
+        schedule=_one_off_schedule(),
+        contact="555-0199",
+    )
+    base.update(overrides)
+    return base
+
+
+@pytest.mark.parametrize("field", ["rider_id", "contact"])
+def test_ride_request_create_rejects_empty_rider_id_or_contact(field):
+    # Without this, an empty contact reached a real match untouched --
+    # the matched counterpart's reveal would show nothing to actually
+    # contact, silently defeating SCOPE.md's whole stated reason for
+    # collecting this field. RideRequest itself (the stored/internal
+    # shape) deliberately keeps no such constraint, since it also has to
+    # represent an already-anonymized row (TASKS.md #17) whose `contact`
+    # was intentionally blanked to "" -- the constraint only belongs at
+    # this intake boundary.
+    with pytest.raises(ValidationError):
+        RideRequestCreate(**_create_payload(**{field: ""}))
+
+
+@pytest.mark.parametrize("field", ["rider_id", "contact"])
+@pytest.mark.parametrize("blank", [" ", "   ", "\t", "\n "])
+def test_ride_request_create_rejects_whitespace_only_rider_id_or_contact(field, blank):
+    # Field(min_length=1) alone isn't enough -- a whitespace-only string
+    # has length >= 1, so it sailed through the fix above untouched.
+    # Confirmed this was real: RideRequestCreate(rider_id="   ", ...,
+    # contact="   ") validated cleanly before this test existed, and a
+    # live POST /requests with the same payload returned 201 -- the exact
+    # "Matched! Your ride partner, :" / blank Contact line gap the
+    # non-empty fix above was supposed to close, just one whitespace
+    # character away from it.
+    with pytest.raises(ValidationError):
+        RideRequestCreate(**_create_payload(**{field: blank}))
+
+
+def test_ride_request_create_keeps_incidental_surrounding_whitespace_on_a_real_value():
+    # The fix rejects blank-after-stripping input, but doesn't itself
+    # strip a value that has real content -- "John" typed with a stray
+    # leading/trailing space is still "John", not an error.
+    req = RideRequestCreate(**_create_payload(rider_id=" John "))
+    assert req.rider_id == " John "
+
+
+def test_ride_request_itself_still_accepts_an_anonymized_blank_contact():
+    # app/store.py's _from_orm() reconstructs a RideRequest straight from
+    # a stored row, including an already-anonymized one -- this must keep
+    # working after the intake-side fix above.
+    req = RideRequest(
+        rider_id="rider-anonymized",
+        origin=Location(lat=38.8462, lng=-77.3064),
+        destination=Location(lat=38.9586, lng=-77.3570),
+        schedule=_one_off_schedule(),
+        contact="",
+    )
+    assert req.contact == ""

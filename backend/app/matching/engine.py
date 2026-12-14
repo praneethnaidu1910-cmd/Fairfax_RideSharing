@@ -13,6 +13,7 @@ plus incremental matching (#5) below.
 """
 
 import asyncio
+import logging
 from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 from uuid import UUID
@@ -25,11 +26,14 @@ from app.matching.scoring import (
     expand_schedule,
     explain_match,
     is_expired,
+    temporal_score,
 )
 from app.schemas import MatchGroup, OneOffSchedule, RequestStatus, RideRequest
 
 if TYPE_CHECKING:
     from app.store import RequestStore
+
+logger = logging.getLogger(__name__)
 
 # A typical sedan's usable passenger capacity for a shared ride -- the
 # "vehicle/trip capacity" docs/MATCHING_ALGORITHM.md's hard constraint
@@ -46,6 +50,17 @@ DEFAULT_VEHICLE_CAPACITY = 4
 # a hard cutoff alongside capacity, not folded into the weighted score, so
 # a pair can't buy its way past it with a tight time window.
 MIN_DIRECTIONAL_SCORE = 0.5
+
+# A window pair that doesn't overlap at all (temporal_score == 0 -- see
+# scoring.temporal_score) isn't a real match no matter how good the
+# spatial/directional fit is -- two riders leaving 13 hours apart on the
+# same corridor were still getting matched before this cutoff existed,
+# since WEIGHT_SPATIAL + WEIGHT_DIRECTIONAL (0.75) alone was enough to
+# clear a greedy "best available" slot with zero time compatibility.
+# Same hard-cutoff pattern as MIN_DIRECTIONAL_SCORE just above -- the
+# weighted compatibility_score wasn't enough to reject this on its own,
+# the same way it wasn't enough to reject an opposite-direction pair.
+MIN_TEMPORAL_SCORE = 0.0
 
 
 class MatchingEngine:
@@ -114,9 +129,16 @@ class MatchingEngine:
                 best_score, best_window_a, best_window_b = None, None, None
                 for window_a in windows_a:
                     for window_b in windows_b:
+                        # A window pair with no actual overlap isn't a real
+                        # match candidate at all (MIN_TEMPORAL_SCORE above),
+                        # regardless of how good the rest of the score is.
+                        if temporal_score(window_a, window_b) <= MIN_TEMPORAL_SCORE:
+                            continue
                         score = compatibility_score(request, candidate, window_a, window_b)
                         if best_score is None or score > best_score:
                             best_score, best_window_a, best_window_b = score, window_a, window_b
+                if best_score is None:
+                    continue
                 scored_pairs.append(
                     (best_score, request.id, candidate.id, best_window_a, best_window_b)
                 )
@@ -192,6 +214,10 @@ class MatchingEngine:
             windows_existing = expand_schedule(candidate.schedule)
             for window_a in windows_new:
                 for window_b in windows_existing:
+                    # Same hard cutoff as match_batch() above -- a window
+                    # pair with no actual overlap isn't a real candidate.
+                    if temporal_score(window_a, window_b) <= MIN_TEMPORAL_SCORE:
+                        continue
                     score = compatibility_score(request, candidate, window_a, window_b)
                     if best_score is None or score > best_score:
                         best_score, best_candidate = score, candidate
@@ -200,6 +226,49 @@ class MatchingEngine:
         if best_candidate is None:
             self._unmatched.append(request)
             return []
+
+        # best_candidate came from the self._unmatched pool read above, but
+        # scoring it took a while (every candidate in the bucket, every
+        # window pair) with nothing holding this up -- and
+        # POST /requests/{id}/cancel's cancel_request() (app/router.py) is a
+        # sync FastAPI route, which Starlette runs on a threadpool worker,
+        # not this event loop, so it can run its own store.save(CANCELLED)
+        # + remove_from_pool() for this exact best_candidate at any point
+        # during that scoring. Without this recheck, the code below would
+        # still flip best_candidate back to MATCHED and store.save() it --
+        # silently reverting a cancel the poster already got a 200 for, and
+        # self._unmatched.remove(best_candidate) right after would raise
+        # ValueError, since remove_from_pool() already dropped it. Confirmed
+        # this was real, not theoretical: a script that pauses
+        # on_new_request() mid-scoring (monkeypatching this module's
+        # compatibility_score), runs the real cancel_request() sequence
+        # against best_candidate from another thread in that window, then
+        # lets scoring finish -- without this check, best_candidate's
+        # stored status came back MATCHED (not CANCELLED) and
+        # self._unmatched.remove() raised.
+        if self._store is not None:
+            current_candidate = self._store.get(best_candidate.id)
+            if current_candidate is not None and current_candidate.status != RequestStatus.OPEN:
+                self._unmatched = [r for r in self._unmatched if r.id != best_candidate.id]
+                self._unmatched.append(request)
+                return []
+
+        # Same race, the other side of the pair: `request` itself (not yet
+        # pooled -- it's just a local variable at this point, so
+        # remove_from_pool() can't reach it either) can just as easily get
+        # cancelled by its own poster during the exact same scoring window.
+        # Without this recheck, a cancel that already got a 200 back would
+        # get silently reverted to MATCHED below, the same bug as
+        # best_candidate's case above, just on the incoming side instead of
+        # the pooled side. Confirmed this was real, not theoretical, the
+        # same way: pausing on_new_request() mid-scoring and running the
+        # real cancel sequence against `request` (not best_candidate) from
+        # another thread in that window -- without this check, `request`'s
+        # stored status came back MATCHED, not CANCELLED.
+        if self._store is not None:
+            current_request = self._store.get(request.id)
+            if current_request is not None and current_request.status != RequestStatus.OPEN:
+                return []
 
         matched_at = datetime.utcnow()
         request.status = RequestStatus.MATCHED
@@ -253,13 +322,54 @@ class MatchingEngine:
         on_new_request() (never a full recompute) and publishing any
         resulting match to `matches` plus every subscribe()'d queue. Runs
         until cancelled -- intended to be launched as a background task,
-        e.g. by TASKS.md #6's app startup and by #8's simulator."""
+        e.g. by TASKS.md #6's app startup and by #8's simulator.
+
+        on_new_request() failing for one request (e.g. a transient DB
+        error from store.save()) must not take the whole loop down -- this
+        task is started once, at app startup, with nothing that restarts
+        it, so an unguarded exception here used to propagate out of
+        run_forever() entirely and silently end the background task for
+        good: every request submitted after that point would just sit in
+        `incoming` forever, never matched, with POST /requests still
+        returning 201 as if nothing were wrong. Catching broad Exception
+        and logging it, instead of letting it escape the loop, keeps the
+        pipeline itself alive for every request after the failing one --
+        the one request involved in the failure is dropped from this
+        pass, not retried.
+
+        Also re-checks the request's status against the store (when one is
+        configured) before touching it at all. submit() hands this loop
+        the exact RideRequest object POST /requests built, and that object
+        sits in `incoming` until this loop gets around to it -- if
+        POST /requests/{id}/cancel runs in that window, it mutates a
+        *different*, freshly-fetched RideRequest instance (store.get()
+        always returns a fresh one) and calls remove_from_pool(), which
+        only drops a request that's already in self._unmatched. A request
+        still waiting in `incoming` isn't in self._unmatched yet, so
+        remove_from_pool() was a no-op for it, and on_new_request() would
+        go on to match (and store.save() back to MATCHED) a request the
+        store already had as CANCELLED -- confirmed this was real, not
+        theoretical, before this fix: submit a request, cancel it via the
+        store the same way the cancel endpoint does, then let this loop
+        reach it, and the cancelled row came back MATCHED. Treating
+        anything that's no longer OPEN in the store as "already handled
+        elsewhere" and skipping it closes that gap.
+        """
         while True:
             request = await self.incoming.get()
             try:
+                if self._store is not None:
+                    current = self._store.get(request.id)
+                    if current is not None and current.status != RequestStatus.OPEN:
+                        continue
                 for match in self.on_new_request(request):
                     await self.matches.put(match)
                     for subscriber in self._subscribers:
                         await subscriber.put(match)
+            except Exception:
+                logger.exception(
+                    "on_new_request failed for request %s -- dropping it, pipeline stays up",
+                    request.id,
+                )
             finally:
                 self.incoming.task_done()

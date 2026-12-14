@@ -1,19 +1,37 @@
 import asyncio
 import contextlib
+import threading
 from datetime import datetime, timedelta
 
 import pytest
 
+from app.db import make_session_factory
 from app.matching import engine as engine_module
 from app.matching.engine import DEFAULT_VEHICLE_CAPACITY, MatchingEngine
 from app.sample_data import SAMPLE_REQUESTS
 from app.schemas import Location, OneOffSchedule, RequestStatus, RideRequest
+from app.store import RequestStore
 
 
 def _sample_copy() -> list[RideRequest]:
     # match_batch() mutates .status in place -- copy so other test modules
     # importing the shared SAMPLE_REQUESTS list aren't affected.
     return [r.model_copy(deep=True) for r in SAMPLE_REQUESTS]
+
+
+def _store_backed_request(rider_id: str, lat: float, lng: float) -> RideRequest:
+    earliest = datetime.utcnow() + timedelta(hours=1)
+    return RideRequest(
+        rider_id=rider_id,
+        origin=Location(lat=lat, lng=lng),
+        destination=Location(lat=38.9757, lng=-77.6122),
+        schedule=OneOffSchedule(
+            earliest_departure=earliest,
+            latest_departure=earliest + timedelta(minutes=30),
+        ),
+        seats_needed=1,
+        contact="555-0199",
+    )
 
 
 def test_match_batch_matches_close_same_direction_pair():
@@ -101,6 +119,75 @@ def test_match_batch_excludes_opposite_direction_pair():
     assert matches == []
     assert request_a.status == RequestStatus.OPEN
     assert request_b.status == RequestStatus.OPEN
+
+
+def test_match_batch_excludes_pair_with_no_window_overlap():
+    # Same corridor, same direction, close origins -- spatial and
+    # directional scores both look great -- but the two departure windows
+    # are 13 hours apart on the same day, with zero overlap. Confirmed this
+    # was real, not theoretical, before adding MIN_TEMPORAL_SCORE:
+    # WEIGHT_SPATIAL + WEIGHT_DIRECTIONAL (0.75) alone was enough to win a
+    # greedy match slot even with temporal_score() == 0.0, and the match's
+    # own `reason` string literally read "0min window overlap" -- the same
+    # kind of false positive MIN_DIRECTIONAL_SCORE already exists to catch
+    # for direction, just never closed for time.
+    point_p = Location(lat=38.8462, lng=-77.3064)
+    point_q = Location(lat=38.8500, lng=-77.3100)
+    destination = Location(lat=38.9757, lng=-77.6122)
+    morning = OneOffSchedule(
+        earliest_departure=datetime(2026, 12, 1, 7, 0),
+        latest_departure=datetime(2026, 12, 1, 7, 30),
+    )
+    evening = OneOffSchedule(
+        earliest_departure=datetime(2026, 12, 1, 20, 0),
+        latest_departure=datetime(2026, 12, 1, 20, 30),
+    )
+
+    request_a = RideRequest(
+        rider_id="a", origin=point_p, destination=destination, schedule=morning, contact="555-0310"
+    )
+    request_b = RideRequest(
+        rider_id="b", origin=point_q, destination=destination, schedule=evening, contact="555-0311"
+    )
+
+    matches = MatchingEngine().match_batch([request_a, request_b])
+
+    assert matches == []
+    assert request_a.status == RequestStatus.OPEN
+    assert request_b.status == RequestStatus.OPEN
+
+
+def test_on_new_request_does_not_match_a_candidate_with_no_window_overlap():
+    # Incremental counterpart of the match_batch test above -- same
+    # disjoint-window fixture, arriving one at a time the way real traffic
+    # does, through on_new_request() instead of a single match_batch() call.
+    engine = MatchingEngine()
+    point_p = Location(lat=38.8462, lng=-77.3064)
+    point_q = Location(lat=38.8500, lng=-77.3100)
+    destination = Location(lat=38.9757, lng=-77.6122)
+    morning = OneOffSchedule(
+        earliest_departure=datetime(2026, 12, 1, 7, 0),
+        latest_departure=datetime(2026, 12, 1, 7, 30),
+    )
+    evening = OneOffSchedule(
+        earliest_departure=datetime(2026, 12, 1, 20, 0),
+        latest_departure=datetime(2026, 12, 1, 20, 30),
+    )
+    request_a = RideRequest(
+        rider_id="a", origin=point_p, destination=destination, schedule=morning, contact="555-0312"
+    )
+    request_b = RideRequest(
+        rider_id="b", origin=point_q, destination=destination, schedule=evening, contact="555-0313"
+    )
+
+    first_matches = engine.on_new_request(request_a)
+    second_matches = engine.on_new_request(request_b)
+
+    assert first_matches == []
+    assert second_matches == []
+    assert request_a.status == RequestStatus.OPEN
+    assert request_b.status == RequestStatus.OPEN
+    assert request_b in engine._unmatched
 
 
 def test_match_batch_skips_an_expired_open_request():
@@ -305,3 +392,232 @@ async def test_run_forever_broadcasts_match_to_every_subscriber():
     # The pre-existing single-subscriber queue still gets it too -- nothing
     # about adding subscribe() should regress it.
     assert engine.matches.qsize() == 1
+
+
+@pytest.mark.asyncio
+async def test_run_forever_survives_on_new_request_raising(monkeypatch):
+    # Confirmed this was real, not theoretical, before the fix: without a
+    # try/except around on_new_request() inside the loop, an exception
+    # (e.g. a transient DB error from store.save()) propagated out of
+    # run_forever() and ended the background task for good -- every
+    # request submitted after the failing one just sat in `incoming`
+    # forever, never matched, with nothing telling a caller the pipeline
+    # had died. This proves the opposite: one request's on_new_request()
+    # raising doesn't stop the next, unrelated request from matching
+    # normally on the same still-running worker.
+    engine = MatchingEngine()
+    by_rider = {r.rider_id: r for r in _sample_copy()}
+
+    original_on_new_request = engine.on_new_request
+    calls = {"n": 0}
+
+    def flaky_on_new_request(request):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("simulated transient failure")
+        return original_on_new_request(request)
+
+    monkeypatch.setattr(engine, "on_new_request", flaky_on_new_request)
+
+    worker = asyncio.create_task(engine.run_forever())
+    await engine.submit(by_rider["rider-6"])  # calls[1] -- raises, dropped
+    await engine.submit(by_rider["rider-1"])  # calls[2] -- real matching resumes
+    await engine.submit(by_rider["rider-7"])  # calls[3] -- matches rider-1
+    await engine.incoming.join()
+
+    assert not worker.done(), "run_forever() must not die from one bad request"
+    worker.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await worker
+
+    assert engine.matches.qsize() == 1
+    match = engine.matches.get_nowait()
+    assert set(match.request_ids) == {by_rider["rider-1"].id, by_rider["rider-7"].id}
+
+
+def test_on_new_request_does_not_revert_a_cancel_of_its_own_best_candidate(monkeypatch):
+    # A different race than test_run_forever_does_not_match_a_request_
+    # cancelled_while_still_queued above: that one covers a request still
+    # sitting in `incoming`. This one covers a request already sitting in
+    # self._unmatched (pooled, scoreable) that gets cancelled *while*
+    # on_new_request() is in the middle of scoring it as the best
+    # candidate for a brand-new incoming request -- POST
+    # /requests/{id}/cancel's cancel_request() (app/router.py) is a sync
+    # FastAPI route, which Starlette dispatches to a threadpool worker, not
+    # the event loop this engine's on_new_request() runs on, so the two
+    # really can overlap. Forces that exact interleaving deterministically
+    # by pausing on_new_request() mid-scoring (via a monkeypatched
+    # compatibility_score, called while best_candidate is still being
+    # decided), running the real cancel sequence against the pool's only
+    # candidate from another thread, then letting on_new_request() resume
+    # into its post-scoring recheck.
+    session_factory = make_session_factory()
+    store = RequestStore(session_factory)
+    engine = MatchingEngine(store=store)
+
+    candidate = _store_backed_request("rider-pool-race-candidate", 38.8462, -77.3064)
+    incoming = _store_backed_request("rider-pool-race-incoming", 38.8500, -77.3100)
+    store.add(candidate)
+    store.add(incoming)
+    engine._unmatched.append(candidate)
+
+    reached = threading.Event()
+    release = threading.Event()
+    real_score = engine_module.compatibility_score
+
+    def pausing_score(*args, **kwargs):
+        if not reached.is_set():
+            reached.set()
+            release.wait(timeout=5)
+        return real_score(*args, **kwargs)
+
+    monkeypatch.setattr(engine_module, "compatibility_score", pausing_score)
+
+    result: dict = {}
+
+    def run_on_new_request():
+        try:
+            result["matches"] = engine.on_new_request(incoming)
+        except Exception as exc:  # pragma: no cover -- only hit pre-fix
+            result["exception"] = exc
+
+    worker = threading.Thread(target=run_on_new_request)
+    worker.start()
+    assert reached.wait(timeout=5), "on_new_request never reached scoring"
+
+    # Mirrors router.py's cancel_request() exactly, run concurrently from
+    # what's really a separate thread in production: a fresh copy flips to
+    # CANCELLED and saves, then drops out of the pool.
+    fresh_candidate = store.get(candidate.id)
+    fresh_candidate.status = RequestStatus.CANCELLED
+    fresh_candidate.status_changed_at = datetime.utcnow()
+    store.save(fresh_candidate)
+    engine.remove_from_pool(candidate.id)
+
+    release.set()
+    worker.join(timeout=5)
+
+    assert "exception" not in result, f"on_new_request raised: {result.get('exception')!r}"
+    assert result["matches"] == []
+    assert store.get(candidate.id).status == RequestStatus.CANCELLED
+    assert store.get(candidate.id).matched_with is None
+    assert store.get(incoming.id).status == RequestStatus.OPEN
+    assert incoming in engine._unmatched
+    assert candidate not in engine._unmatched
+
+
+def test_on_new_request_does_not_revert_a_cancel_of_the_incoming_request_itself(monkeypatch):
+    # The third leg of the same triangle: test_run_forever_does_not_match_
+    # a_request_cancelled_while_still_queued covers a request still sitting
+    # in `incoming`, and test_on_new_request_does_not_revert_a_cancel_of_
+    # its_own_best_candidate (just above) covers an already-pooled
+    # candidate getting cancelled mid-scoring. This covers the remaining
+    # gap: the *incoming* request itself -- not yet pooled, so
+    # remove_from_pool() can't reach it either -- getting cancelled by its
+    # own poster during that same scoring window, before on_new_request()
+    # commits a match. Same interleaving trick as the test above, just
+    # cancelling `incoming` instead of `candidate` once scoring is paused.
+    session_factory = make_session_factory()
+    store = RequestStore(session_factory)
+    engine = MatchingEngine(store=store)
+
+    candidate = _store_backed_request("rider-incoming-race-candidate", 38.8462, -77.3064)
+    incoming = _store_backed_request("rider-incoming-race-incoming", 38.8500, -77.3100)
+    store.add(candidate)
+    store.add(incoming)
+    engine._unmatched.append(candidate)
+
+    reached = threading.Event()
+    release = threading.Event()
+    real_score = engine_module.compatibility_score
+
+    def pausing_score(*args, **kwargs):
+        if not reached.is_set():
+            reached.set()
+            release.wait(timeout=5)
+        return real_score(*args, **kwargs)
+
+    monkeypatch.setattr(engine_module, "compatibility_score", pausing_score)
+
+    result: dict = {}
+
+    def run_on_new_request():
+        try:
+            result["matches"] = engine.on_new_request(incoming)
+        except Exception as exc:  # pragma: no cover -- only hit pre-fix
+            result["exception"] = exc
+
+    worker = threading.Thread(target=run_on_new_request)
+    worker.start()
+    assert reached.wait(timeout=5), "on_new_request never reached scoring"
+
+    # Mirrors router.py's cancel_request() exactly, but against the
+    # incoming request itself -- it isn't pooled yet, so
+    # remove_from_pool() is a no-op here, same as the real race.
+    fresh_incoming = store.get(incoming.id)
+    fresh_incoming.status = RequestStatus.CANCELLED
+    fresh_incoming.status_changed_at = datetime.utcnow()
+    store.save(fresh_incoming)
+    engine.remove_from_pool(incoming.id)
+
+    release.set()
+    worker.join(timeout=5)
+
+    assert "exception" not in result, f"on_new_request raised: {result.get('exception')!r}"
+    assert result["matches"] == []
+    assert store.get(incoming.id).status == RequestStatus.CANCELLED
+    assert store.get(incoming.id).matched_with is None
+    assert store.get(candidate.id).status == RequestStatus.OPEN
+    assert store.get(candidate.id).matched_with is None
+    assert candidate in engine._unmatched
+    assert incoming not in engine._unmatched
+
+
+@pytest.mark.asyncio
+async def test_run_forever_does_not_match_a_request_cancelled_while_still_queued():
+    # TASKS.md #15's acceptance criterion is "a cancelled request can't
+    # win a later match" -- test_a_cancelled_pooled_request_cannot_win_a_
+    # later_match_slot above covers that for a request already sitting in
+    # self._unmatched, which is all remove_from_pool() (called by
+    # router.py's cancel_request()) can reach. This covers the gap right
+    # next to it: a request can also be cancelled while it's still
+    # sitting in `incoming`, queued by submit() but not yet drained by
+    # this loop -- remove_from_pool() is a no-op for it (it was never
+    # pooled), and the object sitting in `incoming` is a different Python
+    # instance than the fresh one store.get()/cancel_request() mutated, so
+    # its in-memory .status is still OPEN. Confirmed this was real, not
+    # theoretical, before the fix in run_forever() that re-checks the
+    # store: without it, this test's rider-a came back MATCHED, with its
+    # CANCELLED status silently overwritten.
+    session_factory = make_session_factory()
+    store = RequestStore(session_factory)
+    engine = MatchingEngine(store=store)
+
+    rider_a = _store_backed_request("rider-cancel-race-a", 38.8462, -77.3064)
+    rider_b = _store_backed_request("rider-cancel-race-b", 38.8500, -77.3100)
+    store.add(rider_a)
+    store.add(rider_b)
+
+    worker = asyncio.create_task(engine.run_forever())
+    try:
+        await engine.submit(rider_a)
+
+        # Mirrors router.py's cancel_request(): a fresh copy, not the
+        # object just submitted, gets flipped to CANCELLED and saved,
+        # then dropped from the pool (a no-op -- it isn't pooled yet).
+        fresh_a = store.get(rider_a.id)
+        fresh_a.status = RequestStatus.CANCELLED
+        fresh_a.status_changed_at = datetime.utcnow()
+        store.save(fresh_a)
+        engine.remove_from_pool(rider_a.id)
+
+        await engine.submit(rider_b)
+        await engine.incoming.join()
+    finally:
+        worker.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await worker
+
+    assert store.get(rider_a.id).status == RequestStatus.CANCELLED
+    assert store.get(rider_a.id).matched_with is None
+    assert store.get(rider_b.id).status == RequestStatus.OPEN
