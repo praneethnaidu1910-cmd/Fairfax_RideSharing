@@ -1,9 +1,17 @@
+import threading
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
+from app import router as router_module
+from app.db import make_session_factory
 from app.main import app
+from app.matching.engine import MatchingEngine
+from app.router import cancel_request
+from app.schemas import Location, OneOffSchedule, RequestStatus, RideRequest
+from app.store import RequestStore
 
 # Real Fairfax/Aldie coordinates, mirroring app/sample_data.py's rider-1 and
 # rider-7 (close origin, same destination, overlapping window) -- the
@@ -57,6 +65,37 @@ def test_create_request_rejects_impossible_coordinates():
     payload = _one_off_payload(
         "rider-bad-coords", (999.0, -500.0), ALDIE, 120, 30, contact="555-0000"
     )
+
+    with TestClient(app) as client:
+        response = client.post("/requests", json=payload)
+
+    assert response.status_code == 422
+
+
+def test_create_request_rejects_a_recurring_schedule_with_duplicate_weekdays():
+    # app/schemas.py's RecurringSchedule now rejects a repeated weekday --
+    # before this, a client could post an arbitrarily long list of
+    # duplicates (e.g. weekdays=[0]*20000) and it validated cleanly, since
+    # every individual value was still 0-6. That's not just a wasted
+    # payload: app/matching/scoring.py's expand_schedule() materializes one
+    # OneOffSchedule per entry, duplicates included, and the engine scores
+    # every one of those windows against every candidate window it's ever
+    # bucketed near -- for as long as the process runs, since a
+    # RecurringSchedule never expires. This reproduces the exact POST that
+    # used to 201 and silently pool a request whose per-match scoring cost
+    # scaled with how many duplicates it was posted with.
+    payload = {
+        "rider_id": "rider-duplicate-weekdays",
+        "origin": {"lat": FAIRFAX[0], "lng": FAIRFAX[1]},
+        "destination": {"lat": ALDIE[0], "lng": ALDIE[1]},
+        "schedule": {
+            "weekdays": [0, 0, 0],
+            "earliest_departure_time": "09:00:00",
+            "latest_departure_time": "09:30:00",
+        },
+        "seats_needed": 1,
+        "contact": "555-0000",
+    }
 
     with TestClient(app) as client:
         response = client.post("/requests", json=payload)
@@ -170,6 +209,28 @@ def test_create_request_rejects_whitespace_only_rider_id_or_contact():
     assert response.status_code == 422
 
 
+def test_create_request_rejects_a_rider_id_or_contact_made_only_of_invisible_characters():
+    # str.strip() only recognizes actual whitespace -- a Unicode "format"
+    # character like a zero-width space (U+200B) or the BOM (U+FEFF)
+    # isn't whitespace as far as Python's str is concerned, so neither the
+    # empty-string nor the whitespace-only fix above ever caught this.
+    # Every one of these characters is specifically designed to render as
+    # nothing, though, so a rider_id/contact made up of only them looks
+    # exactly as blank to the matched counterpart's reveal as "   " does.
+    # Confirmed this was real, not theoretical, with a live TestClient
+    # call before this fix: this exact payload returned a real 201, not a
+    # 422 -- value.strip() left both fields untouched, so neither looked
+    # blank to the check that was supposed to catch this.
+    payload = _one_off_payload(
+        "​​​", FAIRFAX, ALDIE, 120, 30, contact="﻿‌"
+    )
+
+    with TestClient(app) as client:
+        response = client.post("/requests", json=payload)
+
+    assert response.status_code == 422
+
+
 def test_create_request_rejects_a_nul_character_in_rider_id_or_contact():
     # A NUL byte ("\u0000") is a perfectly ordinary JSON string character
     # -- neither empty nor whitespace, so neither fix above catches it --
@@ -184,6 +245,26 @@ def test_create_request_rejects_a_nul_character_in_rider_id_or_contact():
     payload = _one_off_payload("rider-\x00null", FAIRFAX, ALDIE, 120, 30, contact="555-0000")
 
     with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post("/requests", json=payload)
+
+    assert response.status_code == 422
+
+
+def test_create_request_rejects_a_rider_id_or_contact_past_the_length_ceiling():
+    # Field(min_length=1) put a floor on rider_id/contact but never a
+    # ceiling, and app/models.py's backing columns are a plain SQLAlchemy
+    # String (no length) -- nothing anywhere stopped either field from
+    # growing arbitrarily large. Confirmed this was real, not theoretical,
+    # with a live TestClient call before this fix: this exact payload
+    # (a 50,000-character rider_id and contact) returned a real 201, and
+    # the following GET /requests -- the open list every anonymous caller
+    # polls, no auth required (SCOPE.md: open-join, no SMS/OTP) -- came
+    # back as a 5MB+ response, just from that one row.
+    payload = _one_off_payload(
+        "A" * 50_000, FAIRFAX, ALDIE, 120, 30, contact="B" * 50_000
+    )
+
+    with TestClient(app) as client:
         response = client.post("/requests", json=payload)
 
     assert response.status_code == 422
@@ -206,6 +287,38 @@ def test_create_request_rejects_seats_needed_beyond_postgres_integer_range():
         response = client.post("/requests", json=payload)
 
     assert response.status_code == 422
+
+
+def test_create_request_near_the_edge_of_the_datetime_range_does_not_500_on_its_own_response():
+    # Nothing in OneOffSchedule's own validator bounds how far in the past
+    # or future earliest_departure/latest_departure can be -- only that
+    # they're naive and correctly ordered -- so a schedule within
+    # FUZZ_PADDING of either end of the datetime range Python can
+    # represent used to crash app/privacy.py's fuzz_schedule() with a bare
+    # OverflowError. Confirmed this was real, not theoretical, with a live
+    # TestClient call before this fix: this exact payload 500'd inside
+    # create_request() itself (app/router.py already calls to_public() ->
+    # fuzz_schedule() for its own response), not on some later GET -- the
+    # request was never even successfully created.
+    payload = {
+        "rider_id": "rider-year-one",
+        "origin": {"lat": FAIRFAX[0], "lng": FAIRFAX[1]},
+        "destination": {"lat": ALDIE[0], "lng": ALDIE[1]},
+        "schedule": {
+            "earliest_departure": "0001-01-01T00:05:00",
+            "latest_departure": "0001-01-01T00:10:00",
+        },
+        "seats_needed": 1,
+        "contact": "555-0604",
+    }
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post("/requests", json=payload)
+        assert response.status_code == 201
+
+        list_response = client.get("/requests")
+
+    assert list_response.status_code == 200
 
 
 def test_list_requests_never_includes_precise_location_or_contact():
@@ -510,3 +623,158 @@ def test_cancel_an_expired_request_returns_409():
     assert response.json()["detail"] == "cannot cancel a request with status 'expired'"
     # Still just "expired", not silently flipped to "cancelled".
     assert detail.json()["status"] == "expired"
+
+
+def _store_backed_request(rider_id: str, lat: float, lng: float) -> RideRequest:
+    now = datetime.utcnow()
+    return RideRequest(
+        rider_id=rider_id,
+        origin=Location(lat=lat, lng=lng),
+        destination=Location(lat=38.9757, lng=-77.6122),
+        schedule=OneOffSchedule(
+            earliest_departure=now + timedelta(hours=2),
+            latest_departure=now + timedelta(hours=2, minutes=30),
+        ),
+        seats_needed=1,
+        contact="555-0506",
+    )
+
+
+def test_cancel_does_not_revert_a_match_that_landed_between_its_read_and_its_write(monkeypatch):
+    # cancel_request() (app/router.py) is a sync route, which Starlette
+    # dispatches to a threadpool worker, not the asyncio event loop
+    # run_forever()/on_new_request() run on -- so a real match for this
+    # exact request can land in the gap between cancel_request()'s first
+    # read of it and the write that flips it to CANCELLED. Forces that
+    # exact interleaving deterministically: pauses cancel_request() right
+    # after its first read (via a monkeypatched to_public, called with the
+    # OPEN request it just read), runs the real on_new_request() against
+    # that same request from the "concurrent" side while paused, then lets
+    # cancel_request() resume into its own second read/recheck.
+    session_factory = make_session_factory()
+    store = RequestStore(session_factory)
+    engine = MatchingEngine(store=store)
+    fake_request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(store=store, engine=engine)))
+
+    target = _store_backed_request("rider-cancel-race-target", 38.8462, -77.3064)
+    incoming = _store_backed_request("rider-cancel-race-incoming", 38.8500, -77.3100)
+    store.add(target)
+    store.add(incoming)
+    engine._unmatched.append(target)
+
+    reached = threading.Event()
+    release = threading.Event()
+    real_to_public = router_module.to_public
+    call_count = {"n": 0}
+
+    def pausing_to_public(request_obj):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            reached.set()
+            release.wait(timeout=5)
+        return real_to_public(request_obj)
+
+    monkeypatch.setattr(router_module, "to_public", pausing_to_public)
+
+    result: dict = {}
+
+    def run_cancel():
+        try:
+            result["response"] = cancel_request(target.id, fake_request)
+        except Exception as exc:
+            result["exception"] = exc
+
+    worker = threading.Thread(target=run_cancel)
+    worker.start()
+    assert reached.wait(timeout=5), "cancel_request never reached its first read"
+
+    matches = engine.on_new_request(incoming)
+    assert len(matches) == 1
+
+    release.set()
+    worker.join(timeout=5)
+
+    assert "response" not in result, f"cancel_request did not 409: {result}"
+    exc = result["exception"]
+    assert getattr(exc, "status_code", None) == 409
+
+    stored_target = store.get(target.id)
+    assert stored_target.status == RequestStatus.MATCHED
+    assert stored_target.matched_with == incoming.id
+    stored_incoming = store.get(incoming.id)
+    assert stored_incoming.status == RequestStatus.MATCHED
+    assert stored_incoming.matched_with == target.id
+
+
+def test_cancel_does_not_revert_a_match_that_lands_right_before_its_own_write(monkeypatch):
+    # The test above (task 49) closed the gap between cancel_request()'s
+    # *first* read and its write by adding a second recheck right before
+    # writing -- but "recheck right before writing" still isn't the same
+    # thing as "write atomically": there's still a real, if much smaller,
+    # gap between that second recheck's own read returning and the write
+    # actually landing, and a match can still land in it. Reproduces that
+    # exact narrower race: pauses cancel_request() at the last possible
+    # moment before its write (datetime.utcnow(), called for
+    # status_changed_at immediately before store.save_if_open()), runs a
+    # real on_new_request() match against the same request from a
+    # concurrent thread right there, then lets the stale cancel resume
+    # into its own write. Before this task's fix (store.save_if_open()'s
+    # single conditional UPDATE, replacing the old read-then-write save()),
+    # this interleaving still overwrote the real match with CANCELLED --
+    # confirmed live against the pre-fix code, not just inferred.
+    session_factory = make_session_factory()
+    store = RequestStore(session_factory)
+    engine = MatchingEngine(store=store)
+    fake_request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(store=store, engine=engine)))
+
+    target = _store_backed_request("rider-cancel-race-target-2", 38.8462, -77.3064)
+    incoming = _store_backed_request("rider-cancel-race-incoming-2", 38.8500, -77.3100)
+    store.add(target)
+    store.add(incoming)
+    engine._unmatched.append(target)
+
+    reached = threading.Event()
+    release = threading.Event()
+    real_utcnow = router_module.datetime.utcnow
+
+    class _PausingDatetime:
+        _fired = False
+
+        @staticmethod
+        def utcnow():
+            if not _PausingDatetime._fired:
+                _PausingDatetime._fired = True
+                reached.set()
+                release.wait(timeout=5)
+            return real_utcnow()
+
+    monkeypatch.setattr(router_module, "datetime", _PausingDatetime)
+
+    result: dict = {}
+
+    def run_cancel():
+        try:
+            result["response"] = cancel_request(target.id, fake_request)
+        except Exception as exc:
+            result["exception"] = exc
+
+    worker = threading.Thread(target=run_cancel)
+    worker.start()
+    assert reached.wait(timeout=5), "cancel_request never reached its own write"
+
+    matches = engine.on_new_request(incoming)
+    assert len(matches) == 1
+
+    release.set()
+    worker.join(timeout=5)
+
+    assert "response" not in result, f"cancel_request did not 409: {result}"
+    exc = result["exception"]
+    assert getattr(exc, "status_code", None) == 409
+
+    stored_target = store.get(target.id)
+    assert stored_target.status == RequestStatus.MATCHED
+    assert stored_target.matched_with == incoming.id
+    stored_incoming = store.get(incoming.id)
+    assert stored_incoming.status == RequestStatus.MATCHED
+    assert stored_incoming.matched_with == target.id

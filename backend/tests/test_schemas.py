@@ -5,6 +5,7 @@ from pydantic import ValidationError
 
 from app.sample_data import SAMPLE_REQUESTS
 from app.schemas import (
+    MAX_TEXT_FIELD_LENGTH,
     Location,
     OneOffSchedule,
     RecurringSchedule,
@@ -113,6 +114,27 @@ def test_recurring_schedule_rejects_empty_weekdays():
     with pytest.raises(ValidationError):
         RecurringSchedule(
             weekdays=[],
+            earliest_departure_time=time(9, 0),
+            latest_departure_time=time(9, 30),
+        )
+
+
+def test_recurring_schedule_rejects_duplicate_weekdays():
+    # `weekdays` means "which days of the week" -- a set of at most 7
+    # distinct values (0-6) -- but nothing stopped a value from repeating
+    # before this fix, even though every individual value was still in
+    # range. app/matching/scoring.py's expand_schedule() materializes one
+    # OneOffSchedule per entry in this list, duplicates included, and both
+    # match_batch() and on_new_request() score every one of those windows
+    # against every candidate window -- so a long enough run of duplicates
+    # (confirmed live: weekdays=[0]*20000 took on_new_request() from
+    # sub-millisecond to ~180ms scoring a single ordinary request next to
+    # it) is a real, single-POST resource-exhaustion vector, not just a
+    # wasted payload, since a RecurringSchedule like this never expires and
+    # stays in the live matching pool for as long as the process runs.
+    with pytest.raises(ValidationError):
+        RecurringSchedule(
+            weekdays=[0, 0],
             earliest_departure_time=time(9, 0),
             latest_departure_time=time(9, 30),
         )
@@ -265,12 +287,48 @@ def test_ride_request_create_rejects_whitespace_only_rider_id_or_contact(field, 
         RideRequestCreate(**_create_payload(**{field: blank}))
 
 
+@pytest.mark.parametrize("field", ["rider_id", "contact"])
+@pytest.mark.parametrize(
+    "invisible",
+    [
+        "​​​",  # zero-width space, x3
+        "﻿",  # BOM / zero-width no-break space
+        "‌‍",  # zero-width non-joiner + joiner
+        " ​ ",  # a real space on each side, invisible in between
+    ],
+)
+def test_ride_request_create_rejects_a_rider_id_or_contact_made_only_of_invisible_characters(
+    field, invisible
+):
+    # str.strip() only recognizes whitespace -- a Unicode "format"
+    # character like a zero-width space or the BOM isn't whitespace as
+    # far as Python is concerned, so none of these were caught by the
+    # whitespace-only fix just above. Every one of them is specifically
+    # designed to render as nothing, though, so a rider_id/contact made up
+    # of only these is exactly as blank to the matched counterpart's
+    # reveal as "   " already is -- just invisible instead of using
+    # spaces. Confirmed this was real, not theoretical: this exact payload
+    # validated cleanly and a live POST /requests with it returned a real
+    # 201 before this fix.
+    with pytest.raises(ValidationError):
+        RideRequestCreate(**_create_payload(**{field: invisible}))
+
+
 def test_ride_request_create_keeps_incidental_surrounding_whitespace_on_a_real_value():
     # The fix rejects blank-after-stripping input, but doesn't itself
     # strip a value that has real content -- "John" typed with a stray
     # leading/trailing space is still "John", not an error.
     req = RideRequestCreate(**_create_payload(rider_id=" John "))
     assert req.rider_id == " John "
+
+
+def test_ride_request_create_keeps_a_real_value_with_an_incidental_invisible_character():
+    # Same reasoning as the whitespace test above, one level stricter:
+    # a real name that happens to carry a stray zero-width character isn't
+    # "made up of only invisible characters" -- it still has real, visible
+    # content, so it's left alone rather than rejected or normalized.
+    req = RideRequestCreate(**_create_payload(rider_id="J​ohn"))
+    assert req.rider_id == "J​ohn"
 
 
 @pytest.mark.parametrize("field", ["rider_id", "contact"])
@@ -286,6 +344,28 @@ def test_ride_request_create_rejects_a_nul_character_in_rider_id_or_contact(fiel
     # not a 422 from intake.
     with pytest.raises(ValidationError):
         RideRequestCreate(**_create_payload(**{field: "a\x00b"}))
+
+
+@pytest.mark.parametrize("field", ["rider_id", "contact"])
+def test_ride_request_create_rejects_a_rider_id_or_contact_past_the_length_ceiling(field):
+    # Field(min_length=1) put a floor on rider_id/contact but never a
+    # ceiling -- app/models.py's backing columns are a plain SQLAlchemy
+    # String (no length), so Postgres stores whatever comes in without
+    # complaint. Confirmed this was real, not theoretical, with a live
+    # TestClient call before this fix: POST /requests with a
+    # 50,000-character rider_id and contact validated cleanly and came
+    # back a real 201, and the following GET /requests response -- the
+    # open list every anonymous caller polls -- was itself 5MB+.
+    with pytest.raises(ValidationError):
+        RideRequestCreate(**_create_payload(**{field: "a" * (MAX_TEXT_FIELD_LENGTH + 1)}))
+
+
+@pytest.mark.parametrize("field", ["rider_id", "contact"])
+def test_ride_request_create_keeps_a_rider_id_or_contact_exactly_at_the_length_ceiling(field):
+    # The fix above must not reject a real value that merely reaches the
+    # ceiling -- only one that runs past it.
+    req = RideRequestCreate(**_create_payload(**{field: "a" * MAX_TEXT_FIELD_LENGTH}))
+    assert len(getattr(req, field)) == MAX_TEXT_FIELD_LENGTH
 
 
 def test_ride_request_create_rejects_seats_needed_beyond_postgres_integer_range():

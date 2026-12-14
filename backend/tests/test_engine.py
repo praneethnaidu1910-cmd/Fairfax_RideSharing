@@ -1,16 +1,62 @@
 import asyncio
 import contextlib
 import threading
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 
 import pytest
 
 from app.db import make_session_factory
 from app.matching import engine as engine_module
+from app.matching import scoring as scoring_module
 from app.matching.engine import DEFAULT_VEHICLE_CAPACITY, MatchingEngine
 from app.sample_data import SAMPLE_REQUESTS
 from app.schemas import Location, OneOffSchedule, RecurringSchedule, RequestStatus, RideRequest
 from app.store import RequestStore
+
+
+class _FixedDate(date):
+    """A real Thursday, pinned so
+    test_on_new_request_matches_a_recurring_rider_against_next_weeks_one_off_occurrence
+    doesn't depend on which real day the suite happens to run on."""
+
+    @classmethod
+    def today(cls) -> date:
+        return cls(2026, 11, 19)
+
+
+class _FixedDateTime(datetime):
+    """datetime.utcnow()'s counterpart to _FixedDate.today() just above --
+    pinned to the same Thursday, at a fixed hour well before the Monday
+    window the test below builds from it, so is_expired()'s own `now`
+    (read from the real wall clock via scoring.datetime.utcnow(), not from
+    scoring.date) can't silently drift past that window and read the
+    request as already expired out from under the test.
+
+    Pinning only scoring.date (not scoring.datetime) looked like enough at
+    first -- right up until the real wall clock actually caught up with
+    the Monday this test computes from _FixedDate's own hardcoded
+    Thursday. 2026-11-19 is a Thursday, so "next Monday" from it is always
+    2026-11-23, a fixed calendar date this test never moves. For as long
+    as the real date stayed before that, is_expired()'s real
+    datetime.utcnow() read was always earlier than the window regardless
+    of what scoring.date was patched to, so the gap was invisible.
+    Confirmed this was real, not theoretical, not by constructing a
+    scenario but by just running the existing suite for real on
+    2026-11-23 -- on_new_request() came back with zero matches instead of
+    one, because is_expired() saw a real `now` of 2026-11-23 against a
+    one_off_rider window ending 2026-11-23T09:20, and whether that read as
+    "already expired" depended on nothing but what time of day the suite
+    happened to run, not on anything this test was actually supposed to be
+    testing. Freezing scoring.datetime.utcnow() to the same Thursday
+    morning this test's own narrative already describes closes that gap
+    the same way _FixedDate closes it for scoring.date.today() -- the test
+    no longer depends on either what day or what time of day it actually
+    runs.
+    """
+
+    @classmethod
+    def utcnow(cls) -> datetime:
+        return cls(2026, 11, 19, 8, 0, 0)
 
 
 def _sample_copy() -> list[RideRequest]:
@@ -483,6 +529,60 @@ def test_on_new_request_matches_across_two_sequential_arrivals():
     assert engine._unmatched == []
 
 
+def test_on_new_request_matches_a_recurring_rider_against_next_weeks_one_off_occurrence(
+    monkeypatch,
+):
+    # app/matching/scoring.py's expand_schedule() used to anchor every
+    # weekday to the Monday-Sunday week *containing* "today," not that
+    # weekday's next real occurrence -- silently landing on a date in the
+    # past for any weekday earlier in the week than today. Confirmed real,
+    # not theoretical, with a live script before that fix: from a real
+    # Thursday, a recurring rider posting "every Monday, 9:00-9:30" and a
+    # one-off rider posting the very next Monday, 9:05-9:20 -- same
+    # origin/destination, a textbook match on every other dimension --
+    # never matched, because the recurring side expanded to the Monday 3
+    # days *before* reference_date while the one-off side had the real
+    # upcoming Monday, so temporal_score() saw two different calendar dates
+    # and scored 0.0 overlap. Pin "today" to that same Thursday here so
+    # this doesn't depend on which real day the suite happens to run on.
+    monkeypatch.setattr(scoring_module, "date", _FixedDate)
+    monkeypatch.setattr(scoring_module, "datetime", _FixedDateTime)
+
+    origin = Location(lat=38.8462, lng=-77.3064)
+    destination = Location(lat=38.9757, lng=-77.6122)
+    recurring_rider = RideRequest(
+        rider_id="recurring-commuter",
+        origin=origin,
+        destination=destination,
+        schedule=RecurringSchedule(
+            weekdays=[0], earliest_departure_time=time(9, 0), latest_departure_time=time(9, 30)
+        ),
+        contact="555-0301",
+    )
+    upcoming_monday = _FixedDate.today() + timedelta(
+        days=(0 - _FixedDate.today().weekday()) % 7
+    )
+    one_off_rider = RideRequest(
+        rider_id="one-off-rider",
+        origin=origin,
+        destination=destination,
+        schedule=OneOffSchedule(
+            earliest_departure=datetime.combine(upcoming_monday, time(9, 5)),
+            latest_departure=datetime.combine(upcoming_monday, time(9, 20)),
+        ),
+        contact="555-0302",
+    )
+
+    engine = MatchingEngine()
+    assert engine.on_new_request(recurring_rider) == []
+    matches = engine.on_new_request(one_off_rider)
+
+    assert len(matches) == 1
+    assert set(matches[0].request_ids) == {recurring_rider.id, one_off_rider.id}
+    assert recurring_rider.status == RequestStatus.MATCHED
+    assert one_off_rider.status == RequestStatus.MATCHED
+
+
 @pytest.mark.asyncio
 async def test_run_forever_publishes_match_for_two_submitted_requests():
     # The asyncio.Queue-backed pipeline: submit() feeds `incoming`,
@@ -712,6 +812,86 @@ def test_on_new_request_does_not_revert_a_cancel_of_the_incoming_request_itself(
     assert store.get(candidate.id).matched_with is None
     assert candidate in engine._unmatched
     assert incoming not in engine._unmatched
+
+
+def test_on_new_request_does_not_revert_a_cancel_that_lands_right_before_its_own_write(
+    monkeypatch,
+):
+    # The sliver the two race tests just above don't reach: both of them
+    # cancel *during scoring*, which the post-scoring rechecks (the ones
+    # those two tests exist to prove) catch cleanly. This one cancels
+    # *after* the second recheck has already passed -- both sides still
+    # OPEN -- but before the matched_at write that follows it actually
+    # lands. "Recheck right before writing" is still a separate read
+    # followed by a separate write, so there's always some nonzero gap
+    # between them, exactly the same shape save_if_open() closed for
+    # cancel_request() (task 51) -- just on the engine's own match-commit
+    # side this time, which used two separate save() calls with the same
+    # gap neither recheck above can close. Pauses right after
+    # on_new_request()'s own matched_at := datetime.utcnow() call (its
+    # first action once both rechecks have passed) via a monkeypatched
+    # datetime, runs the real cancel_request() sequence against the pooled
+    # candidate from another thread in that exact gap, then lets
+    # on_new_request() resume into its write.
+    session_factory = make_session_factory()
+    store = RequestStore(session_factory)
+    engine = MatchingEngine(store=store)
+
+    candidate = _store_backed_request("rider-write-race-candidate", 38.8462, -77.3064)
+    incoming = _store_backed_request("rider-write-race-incoming", 38.8500, -77.3100)
+    store.add(candidate)
+    store.add(incoming)
+    engine._unmatched.append(candidate)
+
+    reached = threading.Event()
+    release = threading.Event()
+    real_datetime = engine_module.datetime
+
+    class PausingDatetime(real_datetime):
+        _fired = False
+
+        @classmethod
+        def utcnow(cls):
+            if not cls._fired:
+                cls._fired = True
+                reached.set()
+                release.wait(timeout=5)
+            return real_datetime.utcnow()
+
+    monkeypatch.setattr(engine_module, "datetime", PausingDatetime)
+
+    result: dict = {}
+
+    def run_on_new_request():
+        try:
+            result["matches"] = engine.on_new_request(incoming)
+        except Exception as exc:  # pragma: no cover -- only hit pre-fix
+            result["exception"] = exc
+
+    worker = threading.Thread(target=run_on_new_request)
+    worker.start()
+    assert reached.wait(timeout=5), "on_new_request never reached its own write"
+
+    # Mirrors router.py's cancel_request() exactly, run concurrently from
+    # what's really a separate thread in production, landing in the gap
+    # between on_new_request()'s matched_at timestamp and its actual write.
+    fresh_candidate = store.get(candidate.id)
+    fresh_candidate.status = RequestStatus.CANCELLED
+    fresh_candidate.status_changed_at = datetime.utcnow()
+    assert store.save_if_open(fresh_candidate) is True
+    engine.remove_from_pool(candidate.id)
+
+    release.set()
+    worker.join(timeout=5)
+
+    assert "exception" not in result, f"on_new_request raised: {result.get('exception')!r}"
+    assert result["matches"] == []
+    assert store.get(candidate.id).status == RequestStatus.CANCELLED
+    assert store.get(candidate.id).matched_with is None
+    assert store.get(incoming.id).status == RequestStatus.OPEN
+    assert store.get(incoming.id).matched_with is None
+    assert candidate not in engine._unmatched
+    assert incoming in engine._unmatched
 
 
 @pytest.mark.asyncio

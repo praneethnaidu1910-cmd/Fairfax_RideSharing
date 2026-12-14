@@ -1,3 +1,4 @@
+import unicodedata
 from datetime import datetime, time
 from enum import Enum
 from typing import Annotated, Optional, Union
@@ -18,9 +19,26 @@ def _reject_blank(value: str) -> str:
     the Field(min_length=1) fix, defeating the same purpose that fix
     closed. Doesn't strip the value -- a legitimately non-blank string
     with incidental leading/trailing whitespace (" John ") is left as the
-    rider typed it, not normalized."""
-    if not value.strip():
-        raise ValueError("must not be empty or whitespace-only")
+    rider typed it, not normalized.
+
+    `str.strip()` only recognizes whitespace -- it leaves a Unicode
+    "format" character (category Cf: zero-width space U+200B, zero-width
+    joiner/non-joiner, the BOM/zero-width-no-break-space U+FEFF, the
+    left-to-right/right-to-left marks, ...) completely alone, since none
+    of those are whitespace as far as Python's str is concerned. Every one
+    of them is specifically designed to render as nothing, though, so a
+    rider_id/contact/report-reason made up of nothing but them is exactly
+    as blank to anyone who ever looks at it -- the matched counterpart's
+    reveal, the abuse-report log -- as the empty or whitespace-only string
+    this function already rejects, just invisible instead of using actual
+    spaces. Confirmed this was real, not theoretical, with a live
+    TestClient call before this fix: POST /requests with
+    rider_id="\\u200b\\u200b\\u200b" (three zero-width spaces) and
+    contact="\\ufeff\\u200c" validated cleanly and returned a real 201 --
+    `value.strip()` doesn't remove either character, so neither looked
+    blank to this check, even though both display as nothing."""
+    if all(character.isspace() or unicodedata.category(character) == "Cf" for character in value):
+        raise ValueError("must not be empty, whitespace-only, or made up of invisible characters")
     return value
 
 
@@ -47,12 +65,43 @@ def _reject_nul(value: str) -> str:
     return value
 
 
-# A string that must have real, non-whitespace content, and must not carry
-# a NUL byte Postgres can't store -- not just a non-empty one. See
-# _reject_blank's and _reject_nul's own docstrings for why
-# Field(min_length=1) alone isn't enough here.
+# No ceiling on how long rider_id/contact/an abuse report's reason can be
+# -- Field(min_length=1) above puts a floor on these fields but never a
+# top, and nothing else in the stack catches it either: app/models.py's
+# backing columns are a plain SQLAlchemy String (no length), which
+# Postgres happily stores as an unbounded VARCHAR. Confirmed this was
+# real, not theoretical, with a live TestClient call before this fix: POST
+# /requests with a 50,000-character rider_id and contact validated cleanly
+# and came back a real 201, and the GET /requests response right after
+# -- the open list every anonymous caller polls, no auth required
+# (SCOPE.md: open-join, no SMS/OTP) -- was itself 5MB+, just from that one
+# row. A single, ordinary-looking POST permanently bloats every future
+# caller's response to the public list for as long as that request stays
+# open (indefinitely for a recurring one -- docs/MATCHING_ALGORITHM.md's
+# "Request lifecycle" section), the same "one reachable POST degrades
+# everyone else" shape as the duplicate-weekday and datetime-range fixes
+# already in TASKS.md's own log, just on string length instead of list
+# length or a datetime bound.
+#
+# SCOPE.md never states a number for this, the same situation
+# app/retention.py's RETENTION_DAYS is already in -- so this is my own
+# reasonable default (room for a real name, a phone number or WhatsApp
+# handle, or a genuinely detailed abuse-report paragraph, several times
+# over), not a hard system limit the way MAX_SEATS_NEEDED above is. Worth
+# revisiting if a real policy is ever set.
+MAX_TEXT_FIELD_LENGTH = 500
+
+# A string that must have real, non-whitespace content, must not carry a
+# NUL byte Postgres can't store, and must not run past
+# MAX_TEXT_FIELD_LENGTH -- not just a non-empty one. See _reject_blank's
+# and _reject_nul's own docstrings for why Field(min_length=1) alone isn't
+# enough here, and MAX_TEXT_FIELD_LENGTH's own comment just above for why
+# a ceiling is needed too.
 NonBlankStr = Annotated[
-    str, Field(min_length=1), AfterValidator(_reject_blank), AfterValidator(_reject_nul)
+    str,
+    Field(min_length=1, max_length=MAX_TEXT_FIELD_LENGTH),
+    AfterValidator(_reject_blank),
+    AfterValidator(_reject_nul),
 ]
 
 # app/models.py's seats_needed column is a plain Postgres INTEGER (4
@@ -162,6 +211,36 @@ class RecurringSchedule(BaseModel):
             raise ValueError("recurring schedule needs at least one weekday")
         if any(day < 0 or day > 6 for day in self.weekdays):
             raise ValueError("weekdays must be 0 (Monday) through 6 (Sunday)")
+        # `weekdays` means "which days of the week," a set of at most 7
+        # distinct values (0-6) -- nothing above rejected a *repeated* one,
+        # so a payload could carry an arbitrarily long list of duplicates
+        # (e.g. weekdays=[0]*20000) and validate cleanly, since every
+        # individual value is still in range. That's not just a wasted
+        # payload: app/matching/scoring.py's expand_schedule() materializes
+        # one OneOffSchedule instance per entry in this list (duplicates
+        # included), and both match_batch() and on_new_request() then score
+        # every one of those windows against every window on the other side
+        # of a candidate pair -- so the cost of scoring this request against
+        # anything else scales linearly with how many duplicates it was
+        # posted with, not with how many distinct days it actually
+        # represents. And because a RecurringSchedule never expires
+        # (scoring.is_expired() always returns False for one) and
+        # can_ever_be_matched() only looks at seat count, a small-enough
+        # seats_needed keeps a request like this sitting in the live
+        # matching pool -- repeatedly re-scored against every future
+        # candidate that happens to bucket near it -- for as long as the
+        # process runs. Confirmed this was real, not theoretical, with a
+        # live script before this fix: pooling one such request
+        # (weekdays=[0]*20000) and then submitting one ordinary, otherwise-
+        # compatible request next to it made that single on_new_request()
+        # call take ~180ms, versus a sub-millisecond ordinary match --
+        # reachable through a single, ordinary-looking POST /requests call,
+        # no auth required (SCOPE.md: open-join, no SMS/OTP). Rejecting a
+        # repeated weekday here closes it at the source: a valid `weekdays`
+        # can now never exceed 7 entries, since there are only 7 distinct
+        # values 0-6 to begin with.
+        if len(self.weekdays) != len(set(self.weekdays)):
+            raise ValueError("weekdays must not contain duplicates")
         # Same gap as OneOffSchedule._check_window above, just on a bare
         # `time` instead of a `datetime` -- "09:00:00-05:00" parses to a
         # tz-aware time, and comparing it against a naive one below is the
