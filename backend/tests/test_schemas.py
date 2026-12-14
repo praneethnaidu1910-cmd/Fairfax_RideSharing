@@ -60,6 +60,46 @@ def test_one_off_schedule_rejects_inverted_window():
         )
 
 
+def test_one_off_schedule_rejects_timezone_aware_datetimes():
+    # Pydantic parses an ISO 8601 string with an offset ("-05:00") or a "Z"
+    # suffix into a tz-aware datetime, but every other datetime in this
+    # codebase (datetime.utcnow() in scoring.is_expired(), the
+    # DateTime(timezone=False) columns app/models.py persists to) is
+    # naive. Confirmed real, not theoretical, before this fix: POST
+    # /requests with a tz-aware earliest_departure 500'd with a bare
+    # TypeError ("can't compare offset-naive and offset-aware datetimes")
+    # the moment _check_window compared it against the also-tz-aware
+    # latest_departure, and an already-posted one with only one field
+    # tz-aware 500'd the same way the first time is_expired() ran. This
+    # should 422 here instead, at the one place client input enters this
+    # shape, the same way Location already rejects an out-of-range
+    # lat/lng rather than letting bad input reach the matching engine.
+    with pytest.raises(ValidationError):
+        OneOffSchedule(
+            earliest_departure="2026-01-01T14:00:00-05:00",
+            latest_departure="2026-01-01T14:30:00-05:00",
+        )
+    with pytest.raises(ValidationError):
+        OneOffSchedule(
+            earliest_departure="2026-01-01T14:00:00Z",
+            latest_departure="2026-01-01T14:30:00",
+        )
+
+
+def test_recurring_schedule_rejects_timezone_aware_times():
+    # Same gap as OneOffSchedule above, on a bare `time` instead of a
+    # `datetime` -- "09:00:00-05:00" parses to a tz-aware time, and
+    # comparing it against the naive latest_departure_time below used to
+    # 500 with the same kind of uncaught TypeError rather than a clean
+    # validation error.
+    with pytest.raises(ValidationError):
+        RecurringSchedule(
+            weekdays=[0, 1],
+            earliest_departure_time="09:00:00-05:00",
+            latest_departure_time=time(9, 30),
+        )
+
+
 def test_recurring_schedule_rejects_invalid_weekday():
     with pytest.raises(ValidationError):
         RecurringSchedule(
@@ -75,6 +115,48 @@ def test_recurring_schedule_rejects_empty_weekdays():
             weekdays=[],
             earliest_departure_time=time(9, 0),
             latest_departure_time=time(9, 30),
+        )
+
+
+def test_ride_request_create_rejects_a_schedule_mixing_one_off_and_recurring_fields():
+    # `schedule` is `Union[OneOffSchedule, RecurringSchedule]` with no
+    # discriminator -- before extra="forbid", a dict carrying fields from
+    # both shapes at once silently matched RecurringSchedule (the second
+    # Union member) and dropped earliest_departure/latest_departure
+    # entirely, no error, even though the input never said "this is a
+    # recurring request" on its own terms.
+    with pytest.raises(ValidationError):
+        RideRequestCreate(
+            rider_id="rider-1",
+            origin=Location(lat=38.8462, lng=-77.3064),
+            destination=Location(lat=38.9757, lng=-77.6122),
+            schedule={
+                "earliest_departure": "2026-12-01T09:00:00",
+                "latest_departure": "2026-12-01T09:30:00",
+                "weekdays": [0, 1, 2],
+                "earliest_departure_time": "09:00:00",
+                "latest_departure_time": "09:30:00",
+            },
+            contact="555-0000",
+        )
+
+
+def test_one_off_schedule_rejects_stray_recurring_fields():
+    with pytest.raises(ValidationError):
+        OneOffSchedule(
+            earliest_departure=datetime.utcnow(),
+            latest_departure=datetime.utcnow() + timedelta(minutes=30),
+            weekdays=[0, 1],
+        )
+
+
+def test_recurring_schedule_rejects_stray_one_off_fields():
+    with pytest.raises(ValidationError):
+        RecurringSchedule(
+            weekdays=[0, 1],
+            earliest_departure_time=time(9, 0),
+            latest_departure_time=time(9, 30),
+            earliest_departure=datetime.utcnow(),
         )
 
 
@@ -189,6 +271,53 @@ def test_ride_request_create_keeps_incidental_surrounding_whitespace_on_a_real_v
     # leading/trailing space is still "John", not an error.
     req = RideRequestCreate(**_create_payload(rider_id=" John "))
     assert req.rider_id == " John "
+
+
+@pytest.mark.parametrize("field", ["rider_id", "contact"])
+def test_ride_request_create_rejects_a_nul_character_in_rider_id_or_contact(field):
+    # A NUL byte is neither empty nor whitespace, so Field(min_length=1)
+    # and _reject_blank both let it through -- but rider_id/contact end up
+    # in a Postgres text column (app/store.py's _to_orm()), and libpq
+    # refuses to send a string containing one. Confirmed this was real,
+    # not theoretical, with a live TestClient call before this fix: POST
+    # /requests with rider_id="rider-\u0000null" validated cleanly here
+    # and then 500'd inside RequestStore.add()'s session.commit() with
+    # `ValueError: A string literal cannot contain NUL (0x00) characters`,
+    # not a 422 from intake.
+    with pytest.raises(ValidationError):
+        RideRequestCreate(**_create_payload(**{field: "a\x00b"}))
+
+
+def test_ride_request_create_rejects_seats_needed_beyond_postgres_integer_range():
+    # Field(ge=1) put a floor on seats_needed but never a ceiling --
+    # app/models.py's seats_needed column is a plain Postgres INTEGER (4
+    # bytes), so a value past its signed range can't be stored at all.
+    # Confirmed this was real, not theoretical, with a live TestClient
+    # call before this fix: POST /requests with
+    # seats_needed=99999999999999 validated cleanly here and then raised
+    # a bare `psycopg2.errors.NumericValueOutOfRange: integer out of
+    # range` inside RequestStore.add()'s session.commit(), a real 500,
+    # not a 422 from intake.
+    with pytest.raises(ValidationError):
+        RideRequestCreate(**_create_payload(seats_needed=99_999_999_999_999))
+
+
+def test_ride_request_itself_also_rejects_seats_needed_beyond_postgres_integer_range():
+    # Same bound on the internal/stored shape, not just the intake
+    # boundary -- unlike rider_id/contact (NonBlankStr), there's no
+    # legitimate already-stored row this would ever need to still load:
+    # nothing in this codebase ever raises a request's own seats_needed
+    # after intake, so a stored row can never legitimately carry a value
+    # this fix wouldn't already have rejected on the way in.
+    with pytest.raises(ValidationError):
+        RideRequest(
+            rider_id="rider-x",
+            origin=Location(lat=38.8462, lng=-77.3064),
+            destination=Location(lat=38.9586, lng=-77.3570),
+            schedule=_one_off_schedule(),
+            seats_needed=99_999_999_999_999,
+            contact="555-0199",
+        )
 
 
 def test_ride_request_itself_still_accepts_an_anonymized_blank_contact():

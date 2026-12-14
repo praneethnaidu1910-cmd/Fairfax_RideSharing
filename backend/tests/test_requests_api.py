@@ -64,6 +64,73 @@ def test_create_request_rejects_impossible_coordinates():
     assert response.status_code == 422
 
 
+def test_create_request_rejects_timezone_aware_departure_times():
+    # app/schemas.py's OneOffSchedule now rejects a tz-aware
+    # earliest_departure/latest_departure -- before this, a perfectly
+    # normal thing for a non-browser API client to send (an ISO 8601
+    # string with a "-05:00" offset or a "Z" suffix, unlike the naive
+    # strings every other test here posts) 500'd instead of 422ing: the
+    # comparison in OneOffSchedule's own "latest must not be before
+    # earliest" check raised a bare TypeError ("can't compare
+    # offset-naive and offset-aware datetimes"), since every other
+    # datetime in this codebase (scoring.is_expired()'s
+    # datetime.utcnow(), the DateTime(timezone=False) columns requests
+    # get persisted to) is naive.
+    earliest = datetime.utcnow() + timedelta(hours=2)
+    latest = earliest + timedelta(minutes=30)
+    payload = {
+        "rider_id": "rider-tz-aware",
+        "origin": {"lat": FAIRFAX[0], "lng": FAIRFAX[1]},
+        "destination": {"lat": ALDIE[0], "lng": ALDIE[1]},
+        "schedule": {
+            "earliest_departure": earliest.isoformat() + "-05:00",
+            "latest_departure": latest.isoformat() + "-05:00",
+        },
+        "seats_needed": 1,
+        "contact": "555-0601",
+    }
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post("/requests", json=payload)
+
+    assert response.status_code == 422
+
+
+def test_create_request_rejects_a_schedule_mixing_one_off_and_recurring_fields():
+    # app/schemas.py's OneOffSchedule/RecurringSchedule now both set
+    # extra="forbid". Before this, `schedule` carrying fields from *both*
+    # shapes at once -- plausible from a non-browser client with leftover
+    # fields from editing one schedule type into another -- didn't 422 at
+    # all: Pydantic's smart-union matching on `Union[OneOffSchedule,
+    # RecurringSchedule]` silently picked RecurringSchedule (the second
+    # member) and just dropped earliest_departure/latest_departure, so this
+    # returned 201 as a weekly Mon/Tue/Wed recurring request instead of the
+    # one-off trip the earliest_departure/latest_departure fields actually
+    # named -- no error, no sign the stored request didn't mean what was
+    # posted.
+    earliest = datetime.utcnow() + timedelta(hours=2)
+    latest = earliest + timedelta(minutes=30)
+    payload = {
+        "rider_id": "rider-mixed-schedule",
+        "origin": {"lat": FAIRFAX[0], "lng": FAIRFAX[1]},
+        "destination": {"lat": ALDIE[0], "lng": ALDIE[1]},
+        "schedule": {
+            "earliest_departure": earliest.isoformat(),
+            "latest_departure": latest.isoformat(),
+            "weekdays": [0, 1, 2],
+            "earliest_departure_time": "09:00:00",
+            "latest_departure_time": "09:30:00",
+        },
+        "seats_needed": 1,
+        "contact": "555-0602",
+    }
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post("/requests", json=payload)
+
+    assert response.status_code == 422
+
+
 def test_create_request_rejects_empty_contact():
     # app/schemas.py's RideRequestCreate now requires a non-empty contact
     # -- before this, an empty string was accepted (201), stored, and
@@ -103,6 +170,44 @@ def test_create_request_rejects_whitespace_only_rider_id_or_contact():
     assert response.status_code == 422
 
 
+def test_create_request_rejects_a_nul_character_in_rider_id_or_contact():
+    # A NUL byte ("\u0000") is a perfectly ordinary JSON string character
+    # -- neither empty nor whitespace, so neither fix above catches it --
+    # but rider_id/contact end up in a Postgres text column
+    # (app/store.py's RequestStore.add()), and libpq refuses outright to
+    # send a string containing one. Confirmed this was real, not
+    # theoretical, with a live TestClient call before this fix: this exact
+    # payload 500'd inside RequestStore.add()'s session.commit() with
+    # `ValueError: A string literal cannot contain NUL (0x00) characters`,
+    # not a 422 from intake -- the request never got validated away, it
+    # crashed the store instead.
+    payload = _one_off_payload("rider-\x00null", FAIRFAX, ALDIE, 120, 30, contact="555-0000")
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post("/requests", json=payload)
+
+    assert response.status_code == 422
+
+
+def test_create_request_rejects_seats_needed_beyond_postgres_integer_range():
+    # app/models.py's seats_needed column is a plain Postgres INTEGER (4
+    # bytes) -- Field(ge=1) on RideRequestCreate/RideRequest put a floor
+    # on this field but never a ceiling, so a value past the column's
+    # signed range used to validate cleanly through intake and crash deep
+    # inside the DB driver instead. Confirmed this was real, not
+    # theoretical, with a live TestClient call before this fix: this
+    # exact payload 500'd inside RequestStore.add()'s session.commit()
+    # with `psycopg2.errors.NumericValueOutOfRange: integer out of
+    # range`, not a 422 from intake.
+    payload = _one_off_payload("rider-huge-party", FAIRFAX, ALDIE, 120, 30, contact="555-0603")
+    payload["seats_needed"] = 99_999_999_999_999
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post("/requests", json=payload)
+
+    assert response.status_code == 422
+
+
 def test_list_requests_never_includes_precise_location_or_contact():
     payload = _one_off_payload(
         "rider-privacy-test-2", FAIRFAX, ALDIE, 120, 30, contact="555-8888-secret"
@@ -117,13 +222,86 @@ def test_list_requests_never_includes_precise_location_or_contact():
     assert str(FAIRFAX[0]) not in response.text
     assert str(FAIRFAX[1]) not in response.text
 
-    listed = {entry["id"]: entry for entry in response.json()}
-    assert created["id"] in listed
-    entry = listed[created["id"]]
+    listed = {entry["rider_id"]: entry for entry in response.json()}
+    assert created["rider_id"] in listed
+    entry = listed[created["rider_id"]]
     assert "contact" not in entry
     assert "origin" not in entry
     assert "destination" not in entry
     assert entry["origin_area"] == created["origin_area"]
+
+
+def test_list_requests_never_includes_the_request_id_either():
+    # Not just contact/precise-location: `id` itself has to stay out of
+    # this list too. GET /requests/{id}?viewer_request_id= (TASKS.md #7)
+    # treats knowing a request's own id as the *only* proof needed to see
+    # its precise origin/destination/contact once matched -- that id is
+    # supposed to be a secret only the request's own poster has (handed
+    # back once, by POST /requests' own response) and that a matched
+    # counterpart only ever learns from the /matches WebSocket event
+    # naming them. An uninvolved caller with no relationship to a request
+    # at all could previously read its id straight off this open list
+    # before any match happened, then use that -- plus a second scraped id
+    # that vanished from this same list around the same time -- as a
+    # completely unguessed "viewer_request_id" once they matched each
+    # other. Confirmed real before this fix with a live script: two
+    # compatible riders' ids, read straight off a real GET /requests call
+    # made before they matched, were enough on their own (no other
+    # knowledge, no websocket) to pull a full reveal through GET
+    # /requests/{a}?viewer_request_id={b} once both vanished from this
+    # list. Regression coverage for the actual end-to-end scrape-then-
+    # reveal scenario lives in test_scraping_the_open_list_can_no_longer_
+    # reveal_a_matched_pair below; this test is the narrower "the field
+    # simply isn't there" check.
+    payload = _one_off_payload(
+        "rider-id-not-in-listing", FAIRFAX, ALDIE, 150, 30, contact="555-8887"
+    )
+
+    with TestClient(app) as client:
+        client.post("/requests", json=payload)
+        response = client.get("/requests")
+
+    assert response.status_code == 200
+    for entry in response.json():
+        assert "id" not in entry
+
+
+def test_scraping_the_open_list_before_a_match_can_no_longer_reveal_it_after():
+    # The real end-to-end attack GET /requests used to allow: an otherwise
+    # completely uninvolved caller scrapes every id off the public open
+    # list *before* any match happens (nothing here requires auth or
+    # guessing -- SCOPE.md is open-join, no SMS/OTP), notices two
+    # previously-listed ids vanish from the list together (a match), and
+    # uses that publicly-scraped pair as viewer_request_id against each
+    # other to pull a full reveal -- no websocket, no secret the attacker
+    # wasn't already handed for free. This has to fail now that `id` is
+    # gone from the open list's own response -- an attacker scraping this
+    # list has nothing at all to pair up, before or after a match happens.
+    payload_a = _one_off_payload(
+        "rider-scrape-a", FAIRFAX, ALDIE, 120, 30, contact="555-0601-secret"
+    )
+
+    with TestClient(app) as client:
+        a = client.post("/requests", json=payload_a).json()
+
+        # The attacker's own view of the world, scraped *before* any match
+        # -- the real window this bug was exploitable in. Real a["id"]
+        # above came from a's own POST response (a's own legitimate
+        # hand-off), not from anything an uninvolved scraper could read.
+        scraped_while_open = client.get("/requests").json()
+        scraped_ids = {entry.get("id") for entry in scraped_while_open}
+
+        payload_b = _one_off_payload(
+            "rider-scrape-b", NEAR_FAIRFAX, ALDIE, 125, 30, contact="555-0602-secret"
+        )
+        with client.websocket_connect("/matches") as websocket:
+            websocket.send_json({"request_id": a["id"]})
+            b = client.post("/requests", json=payload_b).json()
+            websocket.receive_json()  # block until the two are actually matched
+
+    assert scraped_ids == {None}
+    assert a["id"] not in scraped_ids
+    assert b["id"] not in scraped_ids
 
 
 def test_list_requests_fuzzes_the_departure_window_wider_than_posted():
@@ -159,9 +337,15 @@ def test_websocket_streams_a_match_between_two_compatible_requests():
     with TestClient(app) as client:
         with client.websocket_connect("/matches") as websocket:
             first = client.post("/requests", json=first_payload)
-            second = client.post("/requests", json=second_payload)
-
             assert first.status_code == 201
+            # Register this connection against the first request's own id
+            # right away -- before posting the second request, which is
+            # what can actually produce the match (app/router.py's
+            # stream_matches() subscribes before waiting for this message,
+            # so nothing in between is lost either way).
+            websocket.send_json({"request_id": first.json()["id"]})
+
+            second = client.post("/requests", json=second_payload)
             assert second.status_code == 201
 
             match_event = websocket.receive_json()
@@ -178,6 +362,7 @@ def test_matched_counterpart_gets_full_view_everyone_else_gets_redacted():
     with TestClient(app) as client:
         with client.websocket_connect("/matches") as websocket:
             a = client.post("/requests", json=payload_a).json()
+            websocket.send_json({"request_id": a["id"]})
             b = client.post("/requests", json=payload_b).json()
             websocket.receive_json()  # block until the two are actually matched
 
@@ -239,7 +424,7 @@ def test_cancel_open_request_sets_cancelled_status_and_drops_it_from_the_open_li
     assert cancel_body["status"] == "cancelled"
     assert "contact" not in cancel_body
     assert detail.json()["status"] == "cancelled"
-    assert created["id"] not in {r["id"] for r in listing.json()}
+    assert created["rider_id"] not in {r["rider_id"] for r in listing.json()}
 
 
 def test_cancel_unknown_request_id_returns_404():
@@ -272,6 +457,7 @@ def test_cancel_a_matched_request_returns_409():
     with TestClient(app) as client:
         with client.websocket_connect("/matches") as websocket:
             a = client.post("/requests", json=payload_a).json()
+            websocket.send_json({"request_id": a["id"]})
             client.post("/requests", json=payload_b)
             websocket.receive_json()  # block until the two are actually matched
 
@@ -295,5 +481,32 @@ def test_open_request_past_its_window_reports_expired_status():
 
     assert created["status"] == "expired"
     assert detail.json()["status"] == "expired"
-    entry = {r["id"]: r for r in listing.json()}[created["id"]]
+    entry = {r["rider_id"]: r for r in listing.json()}[created["rider_id"]]
     assert entry["status"] == "expired"
+
+
+def test_cancel_an_expired_request_returns_409():
+    # cancel_request()'s own docstring (TASKS.md #15) always said EXPIRED
+    # should 409 like MATCHED/CANCELLED do -- but it compared against the
+    # raw *stored* status, and TASKS.md #14's whole point is that an
+    # expired one-off request's stored status stays "open" forever (only
+    # to_public() computes "expired" at read time). So this 409 never
+    # actually fired, and a caller got a 200 "cancelling" a request that
+    # was already unmatchable -- which also reset status_changed_at to
+    # now, pushing out app/retention.py's 30-day anonymization clock
+    # instead of leaving it counting from the window's own
+    # latest_departure.
+    payload = _one_off_payload(
+        "rider-cancel-expired", FAIRFAX, ALDIE, -120, 30, contact="555-0505"
+    )
+
+    with TestClient(app) as client:
+        created = client.post("/requests", json=payload).json()
+        assert created["status"] == "expired"
+        response = client.post(f"/requests/{created['id']}/cancel")
+        detail = client.get(f"/requests/{created['id']}")
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "cannot cancel a request with status 'expired'"
+    # Still just "expired", not silently flipped to "cancelled".
+    assert detail.json()["status"] == "expired"

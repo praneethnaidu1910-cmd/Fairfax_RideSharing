@@ -3,7 +3,7 @@ from enum import Enum
 from typing import Annotated, Optional, Union
 from uuid import UUID, uuid4
 
-from pydantic import AfterValidator, BaseModel, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 from app.geo import h3_cell
 
@@ -24,10 +24,55 @@ def _reject_blank(value: str) -> str:
     return value
 
 
-# A string that must have real, non-whitespace content -- not just a
-# non-empty one. See _reject_blank's own docstring for why Field(min_length=1)
-# alone isn't enough here.
-NonBlankStr = Annotated[str, Field(min_length=1), AfterValidator(_reject_blank)]
+def _reject_nul(value: str) -> str:
+    """A NUL byte ("\\u0000") is a perfectly ordinary character as far as a
+    JSON string and Pydantic's str type are concerned -- nothing about
+    Field(min_length=1)/_reject_blank above rejects it, since it's neither
+    empty nor whitespace. But every field this guards (rider_id, contact,
+    an abuse report's reason) ends up as a Postgres text column
+    (app/store.py's _to_orm(), app/reports.py's _to_orm()), and libpq
+    refuses outright to send a string containing one: not a clean
+    ValueError Pydantic could have turned into a 422, but a bare
+    `ValueError: A string literal cannot contain NUL (0x00) characters`
+    raised deep inside psycopg2/SQLAlchemy at commit time, well past any
+    validation. Confirmed this was real, not theoretical, with a live
+    TestClient call before writing this fix: POST /requests with
+    rider_id="rider-\\u0000null" (valid JSON, Pydantic validated it
+    cleanly) 500'd inside RequestStore.add()'s session.commit(), not a
+    422 from intake. Rejecting it here, at the same intake boundary
+    _reject_blank already guards, turns that into a clean 422 instead of
+    an unhandled crash reaching all the way into the DB driver."""
+    if "\x00" in value:
+        raise ValueError("must not contain a NUL character")
+    return value
+
+
+# A string that must have real, non-whitespace content, and must not carry
+# a NUL byte Postgres can't store -- not just a non-empty one. See
+# _reject_blank's and _reject_nul's own docstrings for why
+# Field(min_length=1) alone isn't enough here.
+NonBlankStr = Annotated[
+    str, Field(min_length=1), AfterValidator(_reject_blank), AfterValidator(_reject_nul)
+]
+
+# app/models.py's seats_needed column is a plain Postgres INTEGER (4
+# bytes) -- a signed value past this range can't be stored at all, the
+# same "the DB column has a real limit the schema never enforced" shape
+# as the NUL-byte fix above, just on seats_needed instead of
+# rider_id/contact. Field(ge=1) alone put a floor on this field but never
+# a ceiling, so a value past this range used to validate cleanly through
+# RideRequestCreate/RideRequest and then crash deep inside the DB driver
+# at session.commit() instead of 422ing at intake. Confirmed this was
+# real, not theoretical, with a live TestClient call before this fix:
+# POST /requests with seats_needed=99999999999999 validated cleanly here
+# and then raised a bare `psycopg2.errors.NumericValueOutOfRange: integer
+# out of range` inside RequestStore.add()'s session.commit(), a real 500,
+# not a 422 from intake. This is the actual INTEGER column's own limit,
+# not a stance on how many people a real ride pool should fit -- that's
+# already a separate, hard capacity constraint the matching engine checks
+# on its own (app/matching/scoring.py's capacity_fits()), not something
+# this bound needs to guess at.
+MAX_SEATS_NEEDED = 2_147_483_647
 
 
 class Location(BaseModel):
@@ -48,17 +93,64 @@ class Location(BaseModel):
 
 
 class OneOffSchedule(BaseModel):
+    # `schedule` is `Union[OneOffSchedule, RecurringSchedule]` with no
+    # discriminator field, so Pydantic's own "smart union" matching is what
+    # decides which member a given dict becomes -- and by default an unknown
+    # field is just dropped, not rejected. A payload carrying fields from
+    # *both* shapes at once (e.g. a non-browser client with leftover
+    # recurring fields still in a dict meant to be one-off, after editing
+    # one schedule type into another) doesn't get caught by either model's
+    # own field validation -- it silently matches whichever shape happens to
+    # come first and the other shape's fields just vanish, no 422, no
+    # indication the request didn't mean what was actually stored. Confirmed
+    # real, not theoretical: POST /requests with both
+    # earliest_departure/latest_departure AND weekdays/earliest_departure_time/
+    # latest_departure_time in the same `schedule` dict returned 201 and
+    # silently became a *recurring* Monday/Tuesday/Wednesday request --
+    # dropping the one-off date entirely with no error, even though nothing
+    # about that input said "recurring" on its own terms. extra="forbid"
+    # makes a field that doesn't belong to either shape a clean 422 instead
+    # of either model quietly accepting a subset of the payload.
+    model_config = ConfigDict(extra="forbid")
+
     earliest_departure: datetime
     latest_departure: datetime
 
     @model_validator(mode="after")
     def _check_window(self) -> "OneOffSchedule":
+        # Pydantic happily parses a timezone-aware ISO 8601 string (e.g. a
+        # "Z" suffix, or "-05:00") into an aware datetime here -- but every
+        # other datetime in this codebase (datetime.utcnow() in
+        # scoring.is_expired()/RideRequest.posted_at/status_changed_at, the
+        # DateTime(timezone=False) columns in app/models.py) is naive.
+        # Comparing a naive and an aware datetime doesn't raise a clean
+        # ValueError Pydantic can turn into a 422 -- it's a bare TypeError,
+        # so it crashes straight through model validation (here, comparing
+        # the two fields against each other) and, for a request that
+        # passes this check, straight through is_expired() the first time
+        # anything reads the request back. Confirmed real, not
+        # theoretical: POST /requests with
+        # earliest_departure="2026-01-01T14:00:00-05:00" -- a perfectly
+        # normal thing for a non-browser API client to send -- 500s
+        # instead of posting or 422ing. Rejecting it here, before the
+        # comparison that would otherwise crash, turns that into a clean
+        # 422 at the one place client input enters this shape.
+        if self.earliest_departure.tzinfo is not None or self.latest_departure.tzinfo is not None:
+            raise ValueError(
+                "earliest_departure/latest_departure must not include timezone info"
+            )
         if self.latest_departure < self.earliest_departure:
             raise ValueError("latest_departure must not be before earliest_departure")
         return self
 
 
 class RecurringSchedule(BaseModel):
+    # Same reasoning as OneOffSchedule.model_config just above -- without
+    # this, a mixed one-off+recurring payload could just as easily match
+    # *this* shape first instead, silently dropping earliest_departure/
+    # latest_departure instead of weekdays/the time fields.
+    model_config = ConfigDict(extra="forbid")
+
     # Monday=0 .. Sunday=6, matching datetime.date.weekday()
     weekdays: list[int]
     earliest_departure_time: time
@@ -70,6 +162,19 @@ class RecurringSchedule(BaseModel):
             raise ValueError("recurring schedule needs at least one weekday")
         if any(day < 0 or day > 6 for day in self.weekdays):
             raise ValueError("weekdays must be 0 (Monday) through 6 (Sunday)")
+        # Same gap as OneOffSchedule._check_window above, just on a bare
+        # `time` instead of a `datetime` -- "09:00:00-05:00" parses to a
+        # tz-aware time, and comparing it against a naive one below is the
+        # same uncaught TypeError (confirmed live: a recurring schedule
+        # with one tz-aware and one naive departure time 500s here, not a
+        # 422), not a clean validation error.
+        if (
+            self.earliest_departure_time.tzinfo is not None
+            or self.latest_departure_time.tzinfo is not None
+        ):
+            raise ValueError(
+                "earliest_departure_time/latest_departure_time must not include timezone info"
+            )
         if self.latest_departure_time < self.earliest_departure_time:
             raise ValueError(
                 "latest_departure_time must not be before earliest_departure_time"
@@ -101,7 +206,7 @@ class RideRequest(BaseModel):
     destination: Location
     # One-off window or a recurring weekday pattern -- never both.
     schedule: Union[OneOffSchedule, RecurringSchedule]
-    seats_needed: int = Field(default=1, ge=1)
+    seats_needed: int = Field(default=1, ge=1, le=MAX_SEATS_NEEDED)
     # Collected at request time so a match can reach the other party; must
     # not appear in any pre-match serialized response (TASKS.md #6).
     contact: str
@@ -150,7 +255,7 @@ class RideRequestCreate(BaseModel):
     origin: Location
     destination: Location
     schedule: Union[OneOffSchedule, RecurringSchedule]
-    seats_needed: int = Field(default=1, ge=1)
+    seats_needed: int = Field(default=1, ge=1, le=MAX_SEATS_NEEDED)
     contact: NonBlankStr
 
 
@@ -183,12 +288,68 @@ class AbuseReport(BaseModel):
 
 
 class RideRequestPublic(BaseModel):
-    """GET /requests shape -- coarse location + fuzzed time only, never the
-    precise Location or `contact` (SCOPE.md: "no exact address, ever,
-    pre-match"). Built by app/privacy.py's to_public(), not a method here,
-    so this module doesn't need app.geo's fuzzing helpers."""
+    """Coarse location + fuzzed time only, never the precise Location or
+    `contact` (SCOPE.md: "no exact address, ever, pre-match"). Built by
+    app/privacy.py's to_public(), not a method here, so this module
+    doesn't need app.geo's fuzzing helpers.
+
+    Includes `id` -- safe only because every caller that gets this shape
+    already supplied that id themselves: `POST /requests`'s own response
+    (handing a brand-new id to its rightful owner for the first time),
+    `POST /requests/{id}/cancel`'s response, and `GET /requests/{id}`
+    (the id was already in the URL). See RideRequestListItem just below
+    for the shape that's actually safe to hand to someone who *doesn't*
+    already know the id.
+    """
 
     id: UUID
+    rider_id: str
+    origin_area: str
+    destination_area: str
+    schedule: Union[OneOffSchedule, RecurringSchedule]
+    seats_needed: int
+    status: RequestStatus
+    posted_at: datetime
+
+
+class RideRequestListItem(BaseModel):
+    """GET /requests and GET /browse's shape -- the open-requests list an
+    anonymous browser scrolls, same trust level as the WhatsApp group
+    today. Identical coarse/fuzzed fields to RideRequestPublic, with one
+    deliberate omission: no `id`.
+
+    `GET /requests/{id}?viewer_request_id=` (TASKS.md #7) treats knowing a
+    request's own id as the *only* proof needed to see that request's
+    precise origin/destination/contact once it's matched -- its own
+    docstring calls the id "unguessable... and never displayed to anyone
+    else." That was never actually true while `RideRequestPublic` (id
+    included) was also what the open list returned: every id was sitting
+    in plain sight in `GET /requests`' response body before a match even
+    happened, to literally anyone, no auth required (SCOPE.md: open-join,
+    no SMS/OTP). An uninvolved caller could scrape that list, wait for two
+    previously-listed ids to drop off it (a cheap, public signal that
+    those two just matched each other), and then call `GET
+    /requests/{a}?viewer_request_id={b}` using nothing but those two
+    publicly-scraped ids -- getting back a's full precise pickup/dropoff
+    and real contact info, exactly the thing SCOPE.md says gets
+    "exchanged only between two people after they mutually match -- never
+    broadcast," with no guessing needed at all. Confirmed real, not
+    theoretical, with a live script before writing this fix: posted two
+    compatible riders, recorded both ids straight off a real `GET
+    /requests` call made *before* they matched, confirmed both ids
+    vanished from that same list once they did, and then used that
+    scraped pair to pull a full reveal through `GET /requests/{id}
+    ?viewer_request_id=` as an otherwise completely uninvolved caller --
+    no websocket, no guessing, nothing but two already-public GET calls.
+    No caller of the open list legitimately needs the id back: the
+    poster already gets their own id for real from `POST /requests`'s own
+    response (never from this list), and the matched counterpart learns
+    the other id from the `/matches` WebSocket event itself (already
+    filtered to the two involved parties, not this list either) -- so
+    dropping `id` here closes the hole without taking anything away from
+    a real caller.
+    """
+
     rider_id: str
     origin_area: str
     destination_area: str

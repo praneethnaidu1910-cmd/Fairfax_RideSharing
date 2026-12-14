@@ -1,7 +1,7 @@
 import asyncio
 import contextlib
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 
 import pytest
 
@@ -9,7 +9,7 @@ from app.db import make_session_factory
 from app.matching import engine as engine_module
 from app.matching.engine import DEFAULT_VEHICLE_CAPACITY, MatchingEngine
 from app.sample_data import SAMPLE_REQUESTS
-from app.schemas import Location, OneOffSchedule, RequestStatus, RideRequest
+from app.schemas import Location, OneOffSchedule, RecurringSchedule, RequestStatus, RideRequest
 from app.store import RequestStore
 
 
@@ -119,6 +119,50 @@ def test_match_batch_excludes_opposite_direction_pair():
     assert matches == []
     assert request_a.status == RequestStatus.OPEN
     assert request_b.status == RequestStatus.OPEN
+
+
+def test_on_new_request_matches_a_precise_departure_time_inside_the_others_window():
+    # scoring.temporal_score()'s own fix: a rider who posts a precise
+    # departure "window" (latest == earliest -- OneOffSchedule's validator
+    # allows this, e.g. typing the same value into both fields instead of
+    # giving themselves flexibility) used to be unmatchable with *anyone*,
+    # even an identical-route rider whose real window fully contains that
+    # exact instant, because the old overlap math scored that pair's
+    # temporal fit as 0.0 -- indistinguishable from two riders hours apart
+    # -- and MIN_TEMPORAL_SCORE's hard cutoff then rejected it outright.
+    # Confirmed this was real against the live engine before the fix: two
+    # arrivals, same origin/destination, came back unmatched, both sitting
+    # in the pool forever.
+    point = Location(lat=38.8462, lng=-77.3064)
+    destination = Location(lat=38.9757, lng=-77.6122)
+    now = datetime.utcnow() + timedelta(hours=2)
+
+    precise_rider = RideRequest(
+        rider_id="precise",
+        origin=point,
+        destination=destination,
+        schedule=OneOffSchedule(earliest_departure=now, latest_departure=now),
+        contact="555-0320",
+    )
+    flexible_rider = RideRequest(
+        rider_id="flexible",
+        origin=point,
+        destination=destination,
+        schedule=OneOffSchedule(
+            earliest_departure=now - timedelta(minutes=15),
+            latest_departure=now + timedelta(minutes=15),
+        ),
+        contact="555-0321",
+    )
+
+    engine = MatchingEngine()
+    assert engine.on_new_request(precise_rider) == []
+    matches = engine.on_new_request(flexible_rider)
+
+    assert len(matches) == 1
+    assert set(matches[0].request_ids) == {precise_rider.id, flexible_rider.id}
+    assert precise_rider.status == RequestStatus.MATCHED
+    assert flexible_rider.status == RequestStatus.MATCHED
 
 
 def test_match_batch_excludes_pair_with_no_window_overlap():
@@ -241,6 +285,103 @@ def test_on_new_request_skips_a_candidate_that_expired_while_pooled():
     assert matches == []
     assert by_rider["rider-7"] in engine._unmatched
     assert rider_1.status == RequestStatus.OPEN
+
+
+def test_on_new_request_purges_an_expired_pool_member_instead_of_leaving_it_forever():
+    # test_on_new_request_skips_a_candidate_that_expired_while_pooled just
+    # above proves an expired pool member never wins a match -- this proves
+    # the other half, which that test never checked: it doesn't just lose
+    # every future scoring round, it actually leaves the pool, instead of
+    # sitting in self._unmatched for the rest of the process's life. Before
+    # this fix, nothing anywhere ever pruned self._unmatched -- every
+    # one-off request a real user posts and never matches (routine, not
+    # rare, for SCOPE.md's actual ~1,000-person deployment) stayed there,
+    # unbounded, for as long as the process ran, making both the pool
+    # itself and the bucketing index rebuilt from it on every single call
+    # grow forever. Confirmed real, not theoretical, with a live script
+    # before writing this fix: pooled a request whose window was a second
+    # from passing, let real wall-clock time carry it past that window,
+    # then ran an unrelated request through on_new_request() -- the expired
+    # request was still sitting in self._unmatched afterward.
+    engine = MatchingEngine()
+    by_rider = {r.rider_id: r for r in _sample_copy()}
+    rider_1 = by_rider["rider-1"]
+    now = datetime.utcnow()
+    rider_1.schedule = OneOffSchedule(
+        earliest_departure=now - timedelta(hours=2), latest_departure=now - timedelta(hours=1)
+    )
+    engine._unmatched.append(rider_1)
+
+    # rider-9 (Falls Church -> Centerville) shares no corridor with rider-1
+    # (Fairfax -> Aldie) -- any unrelated arrival is enough to trigger the
+    # sweep, it doesn't need to be a real candidate for rider-1 at all.
+    engine.on_new_request(by_rider["rider-9"])
+
+    assert rider_1 not in engine._unmatched
+
+
+def _full_car_recurring_request(rider_id: str, seats_needed: int) -> RideRequest:
+    # SCOPE.md's "a friend posting on behalf of a couple of others," taken
+    # to the vehicle's own limit -- a real, valid trip, not a malformed
+    # fixture. Recurring, not one-off, is the point: a RecurringSchedule
+    # never expires (scoring.is_expired() always returns False for one), so
+    # nothing's window-based ever removes it from the pool the way task 44's
+    # expiry prune does for a one-off.
+    return RideRequest(
+        rider_id=rider_id,
+        origin=Location(lat=38.8462, lng=-77.3064),
+        destination=Location(lat=38.9586, lng=-77.3570),
+        schedule=RecurringSchedule(
+            weekdays=[0, 1, 2, 3, 4],
+            earliest_departure_time=time(9, 0),
+            latest_departure_time=time(9, 30),
+        ),
+        seats_needed=seats_needed,
+        contact="555-0400",
+    )
+
+
+def test_on_new_request_does_not_pool_a_request_no_partner_could_ever_fit():
+    # capacity_fits() needs a.seats_needed + b.seats_needed <=
+    # vehicle_capacity, and the smallest possible b.seats_needed is 1
+    # (Field(ge=1)) -- so a request whose own seats_needed already equals
+    # DEFAULT_VEHICLE_CAPACITY can never satisfy that for *any* partner, no
+    # matter how compatible one would otherwise be. Confirmed real, not
+    # theoretical, with a live script before this fix: on_new_request()
+    # pooled exactly this request on arrival (no check at all for "could
+    # this ever match anyone"), then ran 50 unrelated, mutually-compatible
+    # requests through the same engine one at a time -- every one of those
+    # 50 paired off and left the pool normally, but this one was still
+    # sitting in self._unmatched afterward, with nothing anywhere having
+    # ever touched it, and nothing ever would: a RecurringSchedule never
+    # expires, so task 44's own expiry prune doesn't reach it either.
+    engine = MatchingEngine()
+    full_car = _full_car_recurring_request("rider-full-car", DEFAULT_VEHICLE_CAPACITY)
+
+    matches = engine.on_new_request(full_car)
+
+    assert matches == []
+    assert full_car not in engine._unmatched
+    assert full_car.status == RequestStatus.OPEN  # still a real, open, visible request
+
+
+def test_on_new_request_purges_a_capacity_impossible_pool_member_instead_of_leaving_it_forever():
+    # The other half of the fix above, same shape as
+    # test_on_new_request_purges_an_expired_pool_member_instead_of_leaving_it_forever:
+    # a member that's already sitting in the pool (e.g. one pooled before
+    # this fix existed) gets swept out by the same prune that now runs at
+    # the top of every incremental call, not just kept out of the pool on
+    # its own way in.
+    engine = MatchingEngine()
+    full_car = _full_car_recurring_request("rider-full-car-already-pooled", DEFAULT_VEHICLE_CAPACITY)
+    engine._unmatched.append(full_car)
+
+    by_rider = {r.rider_id: r for r in _sample_copy()}
+    # Any unrelated arrival is enough to trigger the sweep -- it doesn't
+    # need to be a real candidate for full_car at all.
+    engine.on_new_request(by_rider["rider-9"])
+
+    assert full_car not in engine._unmatched
 
 
 def test_remove_from_pool_drops_a_pooled_request_by_id():

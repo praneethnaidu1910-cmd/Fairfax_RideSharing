@@ -6,6 +6,7 @@ client:` block in tests gets a fresh engine/store instead of leaking
 matched state between tests.
 """
 
+import asyncio
 from datetime import datetime
 from typing import Optional
 from uuid import UUID
@@ -13,7 +14,7 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 
 from app.geocoding import PlaceNotFoundError, geocode_place
-from app.privacy import to_public
+from app.privacy import to_list_item, to_public
 from app.schemas import (
     AbuseReport,
     AbuseReportCreate,
@@ -21,10 +22,20 @@ from app.schemas import (
     RequestStatus,
     RideRequest,
     RideRequestCreate,
+    RideRequestListItem,
     RideRequestPublic,
 )
 
 router = APIRouter()
+
+# How long stream_matches() below waits for a freshly-opened connection to
+# send its registration message before giving up on it. app/static/live.js
+# sends its id immediately once the socket opens, so a real browser client
+# clears this in milliseconds -- this is only ever hit by a connection that
+# never registers at all (a dropped client, a stalled script, or anyone
+# just opening the endpoint and going quiet, which SCOPE.md's open-join/no-
+# auth model lets anyone do with nothing more than a raw WebSocket client).
+REGISTRATION_TIMEOUT_SECONDS = 10.0
 
 
 @router.get("/geocode", response_model=Location)
@@ -50,9 +61,17 @@ async def create_request(payload: RideRequestCreate, request: Request) -> RideRe
     return to_public(ride_request)
 
 
-@router.get("/requests", response_model=list[RideRequestPublic])
-def list_requests(request: Request) -> list[RideRequestPublic]:
-    return [to_public(r) for r in request.app.state.store.list_open()]
+@router.get("/requests", response_model=list[RideRequestListItem])
+def list_requests(request: Request) -> list[RideRequestListItem]:
+    """The open-requests list an anonymous browser scrolls -- deliberately
+    never includes `id` (see RideRequestListItem's own docstring: this
+    used to be a real, exploitable privacy hole, not a defense-in-depth
+    nicety -- an uninvolved caller could scrape every open request's id
+    straight off this endpoint, no auth required, then use two of them
+    to pull a full post-match reveal through GET /requests/{id}
+    ?viewer_request_id= once they vanished from this same list together).
+    """
+    return [to_list_item(r) for r in request.app.state.store.list_open()]
 
 
 @router.get("/requests/{request_id}")
@@ -91,14 +110,30 @@ def cancel_request(request_id: UUID, request: Request) -> RideRequestPublic:
     already-CANCELLED one has nothing left to do. All three 409 rather
     than silently no-op, so a caller can tell a real cancel happened from
     one that didn't.
+
+    Checks the same *computed* status to_public() reports (via
+    to_public(target).status), not the raw stored value -- an EXPIRED
+    one-off request's stored status never actually becomes "expired"
+    (TASKS.md #14: that's a read-time computation, nothing ever writes it
+    back), so comparing against the raw stored status let a caller cancel
+    an already-expired request and get a 200 instead of the 409 this
+    docstring has always described. That wasn't just a status-code mismatch:
+    it flipped status_changed_at to "now," which is also what
+    app/retention.py's terminal_at() reads to decide when a request became
+    retention-eligible -- so "cancelling" an already-expired request reset
+    its 30-day anonymization clock to start over from the cancel instead of
+    from the window's own latest_departure, needlessly extending how long
+    its precise location/contact sat around unredacted.
     """
     store = request.app.state.store
     target = store.get(request_id)
     if target is None:
         raise HTTPException(status_code=404, detail="request not found")
-    if target.status != RequestStatus.OPEN:
+    effective_status = to_public(target).status
+    if effective_status != RequestStatus.OPEN:
         raise HTTPException(
-            status_code=409, detail=f"cannot cancel a request with status '{target.status.value}'"
+            status_code=409,
+            detail=f"cannot cancel a request with status '{effective_status.value}'",
         )
 
     target.status = RequestStatus.CANCELLED
@@ -138,21 +173,91 @@ def report_request(request_id: UUID, payload: AbuseReportCreate, request: Reques
 
 @router.websocket("/matches")
 async def stream_matches(websocket: WebSocket) -> None:
-    """Streams each MatchGroup as the engine finds it.
+    """Streams each MatchGroup involving *this connection's own* request --
+    never every match that happens, no matter who's watching.
 
     Each connection gets its own queue from engine.subscribe() (TASKS.md
     #12) instead of reading engine.matches directly, so N simultaneous
     connections each receive a copy of every match rather than splitting
     them competing-consumer style -- the two-browser-tabs case #12's
-    acceptance criterion needs actually works now.
+    acceptance criterion needs.
+
+    Used to forward every one of those copies straight to the client with
+    no filtering at all -- which meant a completely uninvolved connection,
+    one that never posted a request of its own, received both parties'
+    request ids for *every* match anyone made, just by opening this
+    endpoint (no auth gates it, SCOPE.md: no SMS/OTP for the MVP). That's
+    not a theoretical leak: app/router.py's own get_request() treats
+    knowing a request's id as the *only* proof needed to view that
+    request's precise origin/destination/contact once it's matched (its
+    own docstring: the id is "unguessable... and never displayed to
+    anyone else -- doubling as proof"). Confirmed real with a live
+    TestClient script before writing this fix: a third connection that
+    posted nothing received a real match's two ids straight off this
+    endpoint, then called GET /requests/{id}?viewer_request_id=<the other
+    id from that event> and got back a stranger's full precise pickup/
+    dropoff and contact -- exactly the thing SCOPE.md says gets
+    "exchanged only between two people after they mutually match -- never
+    broadcast," broadcast to a party that was never one of the two.
+    Nothing about that exploit needed guessing either id; this endpoint
+    handed both of them over for free.
+
+    Fix: the first message a connection sends after opening is the id of
+    the one request it's actually watching (app/static/live.js sends it
+    right after the socket opens -- by the time that page exists, the
+    rider's own id is already known, it was handed back by POST
+    /requests). Only a MatchGroup that actually names that id gets
+    forwarded; everything else is drained from this connection's own
+    queue and dropped. Subscribing to the engine happens *before* waiting
+    for that id, not after -- a match involving this connection's own
+    request can be produced essentially immediately (scored against
+    whatever's already pooled, inside the same event-loop hop that
+    processes a brand-new POST), so subscribing first means nothing
+    racing in that gap is lost; it just sits in this connection's own
+    queue, still in order, until the id arrives and the loop below starts
+    checking against it.
+
+    The wait for that registration message is itself bounded by
+    REGISTRATION_TIMEOUT_SECONDS. Before this fix it wasn't: a connection
+    that opened and then sent nothing at all -- not malformed, just silent,
+    which SCOPE.md's no-auth/open-join model lets anyone do with a bare
+    WebSocket client, no browser required -- sat in
+    `await websocket.receive_json()` forever. engine.subscribe() above had
+    already handed it a real queue, and every match found from then on got
+    `put()` onto that queue by run_forever() same as any other subscriber's
+    -- but with the receive loop permanently stuck waiting on a message
+    that was never coming, nothing ever called queue.get() to drain it, so
+    every one of those matches just sat there, undelivered and
+    undeliverable, for as long as the connection (and the process) stayed
+    up. Confirmed real, not theoretical, with a live TestClient script
+    before writing this fix: a connection opened and left registered with
+    nothing, while three unrelated matches were made elsewhere -- all three
+    piled up in that connection's own queue (`qsize() == 3`), and the
+    connection itself was still sitting in `engine._subscribers`, neither
+    of which a correctly-behaving connection should ever accumulate.
     """
     await websocket.accept()
     engine = websocket.app.state.engine
     queue = engine.subscribe()
     try:
+        try:
+            registration = await asyncio.wait_for(
+                websocket.receive_json(), timeout=REGISTRATION_TIMEOUT_SECONDS
+            )
+            my_request_id = UUID(str(registration["request_id"]))
+        except WebSocketDisconnect:
+            return
+        except Exception:
+            # Malformed/missing registration, or the timeout above firing
+            # because none ever arrived -- close rather than leave this
+            # connection (and its queue) sitting around forever.
+            await websocket.close(code=1008)
+            return
+
         while True:
             match = await queue.get()
-            await websocket.send_json(match.model_dump(mode="json"))
+            if my_request_id in match.request_ids:
+                await websocket.send_json(match.model_dump(mode="json"))
     except WebSocketDisconnect:
         pass
     finally:
