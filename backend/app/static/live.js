@@ -71,20 +71,48 @@
     return null;
   }
 
-  socket.addEventListener("message", async (event) => {
-    const match = JSON.parse(event.data);
-    if (!match.request_ids.includes(myId)) {
-      return; // belt-and-suspenders -- the server already filters this
-    }
+  // Whether this page has already settled into a final, rendered state
+  // (matched, cancelled, expired) -- checked by the status poll below so
+  // it stops once there's nothing left to detect, and so it never
+  // overwrites a real match render with a generic "reload" fallback if it
+  // happens to fire in the same window as a genuine MatchGroup event.
+  let settled = false;
 
-    const counterpartId = match.request_ids.find((id) => id !== myId);
+  async function renderMatch(counterpartId) {
     const counterpart = await fetchReveal(counterpartId);
     if (!counterpart) {
+      // Don't overwrite a message pollOwnStatus() already settled on
+      // (e.g. its own "reload to see your ride partner's details"
+      // fallback for this exact match, set while this fetch was still
+      // retrying) with this strictly-less-useful "couldn't load" message.
+      if (settled) {
+        return;
+      }
       waitingMessage.textContent =
         "You've been matched, but we couldn't load your ride partner's details -- reload this page to see them.";
+      settled = true;
       return;
     }
 
+    // A real, successfully-fetched reveal always wins, even if
+    // pollOwnStatus() already settled this page on its own generic
+    // "reload to see details" fallback in the meantime -- that fallback
+    // only exists because *this* fetch hadn't resolved yet when the poll
+    // last checked (STATUS_POLL_INTERVAL_MS can fire while fetchReveal()
+    // is still mid-retry), and there's nothing else this data could be
+    // wrongly clobbering: a genuine match is terminal (cancel_request()
+    // only ever cancels an OPEN request), so the poll can never settle
+    // this page on a *conflicting* status after a real match already
+    // happened. Confirmed real, not theoretical, with a live script
+    // before this fix: a reveal fetch that needed a few retries (a
+    // transient failure, same shape task 65 already handles) sometimes
+    // didn't resolve until just after the 5-second status poll had
+    // already fired and settled this page on the generic fallback
+    // message -- the real, by-then-successfully-fetched reveal was
+    // silently discarded by the `if (settled) return` that used to sit
+    // here, leaving the rider stuck being told to reload even though the
+    // real data had already arrived and this page could have shown it
+    // directly, the exact thing task 65's retry logic exists to avoid.
     waitingMessage.textContent = "Matched! Your ride partner, " + counterpart.rider_id + ":";
     revealBox.hidden = false;
     // Built with textContent, not innerHTML -- counterpart.contact/rider_id
@@ -103,5 +131,101 @@
     addRevealItem("Pickup", counterpart.origin.lat + ", " + counterpart.origin.lng);
     addRevealItem("Dropoff", counterpart.destination.lat + ", " + counterpart.destination.lng);
     revealBox.replaceChildren(list);
+    settled = true;
+  }
+
+  socket.addEventListener("message", async (event) => {
+    const match = JSON.parse(event.data);
+    if (!match.request_ids.includes(myId)) {
+      return; // belt-and-suspenders -- the server already filters this
+    }
+    const counterpartId = match.request_ids.find((id) => id !== myId);
+    await renderMatch(counterpartId);
   });
+
+  // The socket above only ever carries a MatchGroup -- it has no way to
+  // tell this page about a *cancellation* or an *expiry*, since neither
+  // one is a match. Before this fix, cancelling this exact request (TASKS.md
+  // #15) from anywhere other than this open tab -- another tab, another
+  // device, a plain curl call, all perfectly ordinary given SCOPE.md's
+  // open-join/no-login model -- left this page reading "Waiting for a
+  // match... this page updates itself, no need to reload" forever, even
+  // though the request had just become permanently unmatchable and a
+  // plain reload of this exact URL would immediately show the real
+  // "You cancelled this request" message (app/web.py's my_request_status()
+  // already renders that correctly from a fresh load -- this page's own
+  // *live* half just never learned about it). An expired one-off window
+  // (TASKS.md #14) has the identical gap for the identical reason: it's
+  // also a status change with no MatchGroup to carry it. Confirmed this
+  // was real, not theoretical, with a live headless-Chromium script
+  // against a running server: opened /mine/<id> with the request still
+  // open, cancelled that same id from a separate connection, and the open
+  // tab's own waiting-message element still read the original "no need to
+  // reload" text three seconds later -- reloading the same URL correctly
+  // showed the cancelled message immediately.
+  //
+  // Fix: poll this page's own status (GET /requests/{id}, the same
+  // already-public, coarse endpoint GET /browse uses -- no new backend
+  // route) every STATUS_POLL_INTERVAL_MS while still waiting, and update
+  // the message the moment it's no longer "open". A "matched" status seen
+  // here (rather than via the socket) has no counterpart id to fetch a
+  // reveal with -- GET /requests/{id} deliberately never exposes
+  // matched_with to anyone but the matched counterpart themselves
+  // (app/router.py's get_request()) -- so that case falls back to asking
+  // for a reload, the same honest fallback fetchReveal() already uses when
+  // every retry of the real reveal fetch fails.
+  const STATUS_POLL_INTERVAL_MS = 5000;
+
+  async function pollOwnStatus() {
+    while (!settled) {
+      await new Promise((resolve) => setTimeout(resolve, STATUS_POLL_INTERVAL_MS));
+      if (settled) {
+        return;
+      }
+      let status;
+      try {
+        const response = await fetch("/requests/" + myId);
+        if (!response.ok) {
+          continue;
+        }
+        status = (await response.json()).status;
+      } catch (err) {
+        continue;
+      }
+      // renderMatch() (the websocket-driven path) can finish and settle
+      // this page -- with a real, already-rendered reveal -- while this
+      // exact fetch (started back when settled was still false) was still
+      // in flight. Nothing between that `await fetch(...)` above and here
+      // re-checked `settled` before this fix, so a "matched" status read
+      // off a response that only landed *after* the real reveal already
+      // rendered overwrote that correct "Matched! Your ride partner, X:"
+      // message with this strictly-worse generic fallback regardless --
+      // leaving the real reveal still visible in #reveal-box underneath
+      // text that tells the rider to go reload for it. Confirmed real,
+      // not theoretical, with a live headless-Chromium script against a
+      // running server: delayed this exact fetch by 3s via route
+      // interception so it was still in flight when a real, unstubbed
+      // match rendered correctly first -- the delayed response landing
+      // afterward still overwrote the correct message with the generic
+      // one, with the real reveal left visibly contradicting it.
+      // Bailing out here, after the fetch but before writing anything,
+      // closes it the same way renderMatch()'s own unconditional write
+      // already protects the opposite ordering (task 74).
+      if (settled) {
+        return;
+      }
+      if (status === "cancelled") {
+        waitingMessage.textContent = "You cancelled this request -- it won't be matched.";
+        settled = true;
+      } else if (status === "expired") {
+        waitingMessage.textContent = "This request's window has passed -- it won't be matched.";
+        settled = true;
+      } else if (status === "matched") {
+        waitingMessage.textContent =
+          "You've been matched -- reload this page to see your ride partner's details.";
+        settled = true;
+      }
+    }
+  }
+  pollOwnStatus();
 })();

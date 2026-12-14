@@ -1129,7 +1129,270 @@ def test_on_new_request_does_not_revert_a_cancel_that_lands_right_before_its_own
     assert store.get(incoming.id).status == RequestStatus.OPEN
     assert store.get(incoming.id).matched_with is None
     assert candidate not in engine._unmatched
-    assert incoming in engine._unmatched
+    # Not `assert incoming in engine._unmatched`: pydantic models compare
+    # by field value, and the fix just below this test's own sibling
+    # (test_on_new_request_re_pools_a_fresh_copy_not_the_stale_mutated_object)
+    # deliberately re-pools a *fresh* object re-read from the store, not
+    # this exact mutated-in-place `incoming` variable (which this
+    # function's own losing match attempt already set `.status =
+    # MATCHED`/`.matched_with = candidate.id` on, a few lines before the
+    # race above even ran) -- so `incoming` itself no longer equals
+    # what's actually sitting in the pool, by design. Checking by id is
+    # what this test actually means to assert: "the real still-open
+    # request ends up back in the pool."
+    assert any(r.id == incoming.id for r in engine._unmatched)
+
+
+def test_on_new_request_re_pools_a_fresh_copy_not_the_stale_mutated_object(monkeypatch):
+    # The test just above already covers the race itself (a concurrent
+    # cancel of best_candidate landing right before the pair write, so
+    # `incoming` loses the race and rejoins the pool) -- but it only
+    # asserts the *stored* row and `incoming in engine._unmatched`
+    # (equality, which the exact same object trivially satisfies). It
+    # never checked what's actually sitting in the pool afterward: by the
+    # time on_new_request() re-pools `incoming`, this same function has
+    # already mutated it in place a few lines up (`request.status =
+    # RequestStatus.MATCHED`, `request.matched_with = best_candidate.id`,
+    # for the match attempt that then lost the race) -- re-adding that
+    # exact, already-mutated object left a request the store correctly
+    # has as OPEN sitting in self._unmatched with status=MATCHED and
+    # matched_with pointing at the now-cancelled candidate, even though
+    # nothing about the real cancel should have touched `incoming` at
+    # all. Confirmed this was real, not theoretical, with a live script
+    # before this fix: the exact race below, then reading `.status`/
+    # `.matched_with` straight off the object sitting in
+    # `engine._unmatched` -- MATCHED and a real (but now-cancelled)
+    # candidate id, not OPEN and None, even though `store.get(incoming.id)`
+    # correctly read back OPEN/None the whole time.
+    session_factory = make_session_factory()
+    store = RequestStore(session_factory)
+    engine = MatchingEngine(store=store)
+
+    candidate = _store_backed_request("rider-repool-race-candidate", 38.8462, -77.3064)
+    incoming = _store_backed_request("rider-repool-race-incoming", 38.8500, -77.3100)
+    store.add(candidate)
+    store.add(incoming)
+    engine._unmatched.append(candidate)
+
+    reached = threading.Event()
+    release = threading.Event()
+    real_datetime = engine_module.datetime
+
+    class PausingDatetime(real_datetime):
+        _fired = False
+
+        @classmethod
+        def utcnow(cls):
+            if not cls._fired:
+                cls._fired = True
+                reached.set()
+                release.wait(timeout=5)
+            return real_datetime.utcnow()
+
+    monkeypatch.setattr(engine_module, "datetime", PausingDatetime)
+
+    result: dict = {}
+
+    def run_on_new_request():
+        try:
+            result["matches"] = engine.on_new_request(incoming)
+        except Exception as exc:  # pragma: no cover -- only hit pre-fix
+            result["exception"] = exc
+
+    worker = threading.Thread(target=run_on_new_request)
+    worker.start()
+    assert reached.wait(timeout=5), "on_new_request never reached its own write"
+
+    # Same race as the test just above: candidate gets cancelled for real,
+    # concurrently, right before on_new_request()'s pair write lands.
+    fresh_candidate = store.get(candidate.id)
+    fresh_candidate.status = RequestStatus.CANCELLED
+    fresh_candidate.status_changed_at = datetime.utcnow()
+    assert store.save_if_open(fresh_candidate) is True
+    engine.remove_from_pool(candidate.id)
+
+    release.set()
+    worker.join(timeout=5)
+
+    assert "exception" not in result, f"on_new_request raised: {result.get('exception')!r}"
+    assert result["matches"] == []
+    assert store.get(incoming.id).status == RequestStatus.OPEN
+    assert store.get(incoming.id).matched_with is None
+
+    pooled = [r for r in engine._unmatched if r.id == incoming.id]
+    assert len(pooled) == 1
+    # The actual regression: the pooled object's own in-memory fields,
+    # not just the stored row, must read as the real, still-open request
+    # it is -- not as the matched-and-then-reverted object on_new_request()
+    # briefly mutated it into during the losing match attempt.
+    assert pooled[0].status == RequestStatus.OPEN
+    assert pooled[0].matched_with is None
+
+
+def test_on_new_request_does_not_pool_an_incoming_request_cancelled_during_its_own_candidate_recheck(
+    monkeypatch,
+):
+    # test_on_new_request_does_not_revert_a_cancel_of_its_own_best_candidate
+    # (above) already covers best_candidate getting cancelled mid-scoring,
+    # and confirms `incoming` correctly rejoins the pool once that
+    # recheck's own `self._unmatched.append(request)` fires. But that test
+    # only cancels the *candidate* -- it never cancels `request` (the
+    # incoming side) in that same window, so it never exercises what that
+    # exact append does when `request` is *also* genuinely cancelled, by
+    # its own poster, concurrently. The separate recheck a few lines below
+    # that's supposed to catch that (`current_request = self._store.get
+    # (request.id)`) is never reached here, because the candidate-
+    # cancelled branch above it already returned first -- so without its
+    # own copy of that same check, a `request` the store correctly has as
+    # CANCELLED got re-pooled anyway, with its in-memory `.status` left at
+    # whatever it was before this call ever touched it (still OPEN -- this
+    # branch returns before the match-commit mutation further down ever
+    # runs), silently contradicting the store. Same "stale object outlives
+    # the store write that superseded it" shape as this file's other
+    # re-pooling fixes (the test above, and
+    # test_on_new_request_re_pools_a_fresh_copy_not_the_stale_mutated_object),
+    # just reached through the one re-pooling site those didn't touch.
+    session_factory = make_session_factory()
+    store = RequestStore(session_factory)
+    engine = MatchingEngine(store=store)
+
+    candidate = _store_backed_request("rider-double-cancel-candidate", 38.8462, -77.3064)
+    incoming = _store_backed_request("rider-double-cancel-incoming", 38.8500, -77.3100)
+    store.add(candidate)
+    store.add(incoming)
+    engine._unmatched.append(candidate)
+
+    reached = threading.Event()
+    release = threading.Event()
+    real_score = engine_module.compatibility_score
+
+    def pausing_score(*args, **kwargs):
+        if not reached.is_set():
+            reached.set()
+            release.wait(timeout=5)
+        return real_score(*args, **kwargs)
+
+    monkeypatch.setattr(engine_module, "compatibility_score", pausing_score)
+
+    result: dict = {}
+
+    def run_on_new_request():
+        try:
+            result["matches"] = engine.on_new_request(incoming)
+        except Exception as exc:  # pragma: no cover -- only hit pre-fix
+            result["exception"] = exc
+
+    worker = threading.Thread(target=run_on_new_request)
+    worker.start()
+    assert reached.wait(timeout=5), "on_new_request never reached scoring"
+
+    # Mirrors router.py's cancel_request() exactly, for *both* sides this
+    # time, run concurrently from what's really two separate threads in
+    # production -- the candidate's own poster and the incoming request's
+    # own poster, each cancelling independently while this unrelated
+    # on_new_request() call happens to be scoring the two against each
+    # other.
+    fresh_candidate = store.get(candidate.id)
+    fresh_candidate.status = RequestStatus.CANCELLED
+    fresh_candidate.status_changed_at = datetime.utcnow()
+    store.save(fresh_candidate)
+    engine.remove_from_pool(candidate.id)
+
+    fresh_incoming = store.get(incoming.id)
+    fresh_incoming.status = RequestStatus.CANCELLED
+    fresh_incoming.status_changed_at = datetime.utcnow()
+    store.save(fresh_incoming)
+    engine.remove_from_pool(incoming.id)
+
+    release.set()
+    worker.join(timeout=5)
+
+    assert "exception" not in result, f"on_new_request raised: {result.get('exception')!r}"
+    assert result["matches"] == []
+    assert store.get(candidate.id).status == RequestStatus.CANCELLED
+    assert store.get(incoming.id).status == RequestStatus.CANCELLED
+    assert candidate not in engine._unmatched
+    # The actual regression: a request the store correctly has as
+    # CANCELLED must not be sitting in the live pool at all -- not "if
+    # it's pooled, its status should read CANCELLED" (it never would:
+    # this object is never mutated before this branch returns, so it'd
+    # still read OPEN in-memory either way).
+    assert not any(r.id == incoming.id for r in engine._unmatched)
+
+
+def test_on_new_request_does_not_pool_an_incoming_request_cancelled_while_no_candidate_was_found(
+    monkeypatch,
+):
+    # Every other re-pooling site in on_new_request() (both tests above,
+    # plus the comments right above the two rechecks further down this
+    # function) rechecks the store before trusting an in-memory `request`
+    # object, because POST /requests/{id}/cancel runs on its own
+    # threadpool worker and can land mid-scoring. The "no compatible
+    # candidate found" branch (`if best_candidate is None:`) was the one
+    # site in this whole function that never did -- it pooled `request`
+    # straight from the in-memory object with only a capacity check
+    # (can_ever_be_matched()), no store read at all. That's not a rare
+    # path either: it's the ordinary case any time scoring just doesn't
+    # find a match (first request of the evening, or nothing nearby yet).
+    # Without a recheck there, a poster who cancels their own request in
+    # that exact window gets it silently re-pooled anyway -- the store
+    # correctly reads CANCELLED, but self._unmatched still gains the
+    # stale, in-memory-OPEN object, resurrecting a cancelled request back
+    # into live contention for a future match.
+    session_factory = make_session_factory()
+    store = RequestStore(session_factory)
+    engine = MatchingEngine(store=store)
+
+    incoming = _store_backed_request("rider-no-candidate-cancel-race", 38.8462, -77.3064)
+    store.add(incoming)
+    # Pool starts empty on purpose: this reproduces the ordinary
+    # "nothing to match against yet" case, not best_candidate's own
+    # cancel race (already covered above).
+    assert engine._unmatched == []
+
+    reached = threading.Event()
+    release = threading.Event()
+    real_candidates_for = engine_module.candidates_for
+
+    def pausing_candidates_for(*args, **kwargs):
+        result = real_candidates_for(*args, **kwargs)
+        if not reached.is_set():
+            reached.set()
+            release.wait(timeout=5)
+        return result
+
+    monkeypatch.setattr(engine_module, "candidates_for", pausing_candidates_for)
+
+    result: dict = {}
+
+    def run_on_new_request():
+        try:
+            result["matches"] = engine.on_new_request(incoming)
+        except Exception as exc:  # pragma: no cover -- only hit pre-fix
+            result["exception"] = exc
+
+    worker = threading.Thread(target=run_on_new_request)
+    worker.start()
+    assert reached.wait(timeout=5), "on_new_request never reached candidate lookup"
+
+    # Mirrors router.py's cancel_request() exactly -- the poster cancelling
+    # their own still-unpooled request from a real second thread, in the
+    # window between "no candidate found" and this call's own decision to
+    # pool it.
+    fresh_incoming = store.get(incoming.id)
+    fresh_incoming.status = RequestStatus.CANCELLED
+    fresh_incoming.status_changed_at = datetime.utcnow()
+    store.save(fresh_incoming)
+
+    release.set()
+    worker.join(timeout=5)
+
+    assert "exception" not in result, f"on_new_request raised: {result.get('exception')!r}"
+    assert result["matches"] == []
+    assert store.get(incoming.id).status == RequestStatus.CANCELLED
+    # The actual regression: a request the store correctly has as
+    # CANCELLED must not be sitting in the live pool at all.
+    assert not any(r.id == incoming.id for r in engine._unmatched)
 
 
 @pytest.mark.asyncio
@@ -1180,3 +1443,90 @@ async def test_run_forever_does_not_match_a_request_cancelled_while_still_queued
     assert store.get(rider_a.id).status == RequestStatus.CANCELLED
     assert store.get(rider_a.id).matched_with is None
     assert store.get(rider_b.id).status == RequestStatus.OPEN
+
+
+@pytest.mark.asyncio
+async def test_run_forever_does_not_block_the_event_loop_on_a_slow_store_call():
+    # run_forever() is a single async task on the process's one event
+    # loop, and it used to call self._store.get() (its own pre-check) and
+    # self.on_new_request() (which makes several more self._store.get()/
+    # save_pair_if_both_open() calls internally) directly, inline -- real,
+    # genuinely blocking Postgres round trips, with nothing handing them
+    # off to a thread the way app/router.py's create_request() already
+    # does for its own store.add() call (TASKS.md's "Stop POST /requests
+    # blocking every other request on a slow DB write" fix). Confirmed
+    # this was real, not theoretical, before this fix: monkeypatching
+    # RequestStore.get() to block for a fixed, realistic delay and
+    # submitting one ordinary request through a real run_forever() task
+    # froze a concurrent, unrelated coroutine on the same loop for that
+    # entire delay -- not the sub-tick latency it should have seen.
+    #
+    # Local import: this module's own top-level `time` name is
+    # datetime.time (used throughout this file for recurring-schedule
+    # fields), not the time module -- aliasing here instead of shadowing
+    # that at module scope.
+    from time import monotonic as real_monotonic
+    from time import sleep as real_sleep
+
+    STORE_DELAY_SECONDS = 0.3
+
+    session_factory = make_session_factory()
+    store = RequestStore(session_factory)
+
+    def slow_get(request_id):
+        real_sleep(STORE_DELAY_SECONDS)
+        return RequestStore.get(store, request_id)
+
+    engine = MatchingEngine(store=store)
+    store.get = slow_get  # instance-level override, real store.get() underneath
+
+    max_tick_gap = {"value": 0.0}
+
+    async def ticker() -> None:
+        # A trivial, unrelated coroutine on the *same* event loop --
+        # standing in for every other WebSocket's own message-forwarding
+        # loop and every other request this one process ever has to
+        # serve concurrently with the matching pipeline.
+        while True:
+            tick_start = real_monotonic()
+            await asyncio.sleep(0.01)
+            gap = real_monotonic() - tick_start
+            if gap > max_tick_gap["value"]:
+                max_tick_gap["value"] = gap
+
+    worker = asyncio.create_task(engine.run_forever())
+    ticker_task = asyncio.create_task(ticker())
+    try:
+        # Give both tasks a real chance to actually start running (and the
+        # ticker a chance to get into its own `await asyncio.sleep(0.01)`)
+        # before submitting -- engine.submit() on an empty, unbounded
+        # asyncio.Queue never actually suspends, so without this, nothing
+        # here hands control back to the scheduler early enough for either
+        # task to run even once before this test's own await on
+        # incoming.join() resolves.
+        await asyncio.sleep(0.02)
+        await engine.submit(_store_backed_request("rider-slow-store", 38.8462, -77.3064))
+        await engine.incoming.join()
+        # join() resolving only means run_forever() called task_done() --
+        # if the blocking call already pushed the ticker's own pending
+        # asyncio.sleep(0.01) well past its deadline, that overdue wakeup
+        # still has to actually run (and record its own gap) before this
+        # test tears anything down, or it's lost to the cancel() below
+        # without ever being observed.
+        await asyncio.sleep(0.05)
+    finally:
+        worker.cancel()
+        ticker_task.cancel()
+        for task in (worker, ticker_task):
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    # A tick that actually took anywhere near STORE_DELAY_SECONDS means
+    # the loop was frozen solid for that stretch -- store.get() ran
+    # in-line on this task instead of a worker thread. An un-frozen loop
+    # only ever sees ordinary scheduling jitter, nowhere close to it.
+    assert max_tick_gap["value"] < STORE_DELAY_SECONDS / 2, (
+        f"an unrelated coroutine on the same event loop stalled for "
+        f"{max_tick_gap['value']:.3f}s while run_forever() called the "
+        f"store -- the event loop was blocked, not just busy"
+    )

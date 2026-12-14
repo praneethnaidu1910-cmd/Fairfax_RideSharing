@@ -433,9 +433,38 @@ class MatchingEngine:
             # exactly the reason that prune step exists to fix, just
             # starting from the very first call that ever sees it instead
             # of a later one.
-            if can_ever_be_matched(request, self.vehicle_capacity):
+            #
+            # Same concurrent-cancel race as the two rechecks further down
+            # this function (best_candidate's and request's, around line
+            # 460 and line 500) -- POST /requests/{id}/cancel runs on its
+            # own threadpool worker while this scoring loop above was
+            # running on the event loop, so `request`'s own poster can
+            # cancel it for real before this branch ever runs. Scoring
+            # found no candidate here, which is the ordinary case (first
+            # request of the evening, or nothing nearby yet), not an edge
+            # case -- so this is the common path, not a rare one. Without
+            # this recheck, a cancel that already got a 200 back got
+            # silently reverted: `request`'s in-memory `.status` is still
+            # whatever it was when scoring started (never mutated by this
+            # branch), so it got pooled as OPEN anyway, resurrecting a
+            # cancelled request back into live contention for a future
+            # match. Confirmed real, not theoretical, the same way the
+            # other two rechecks in this function were: pausing
+            # can_ever_be_matched() mid-call, cancelling `request` for real
+            # (the actual cancel_request() sequence) from another thread in
+            # that exact window, then letting this branch resume -- the
+            # store correctly read CANCELLED afterward, but
+            # self._unmatched still gained the stale, in-memory-OPEN
+            # object. Fix: recheck the store and pool the fresh copy, same
+            # pattern as every other re-pooling site in this function.
+            current_request = request
+            if self._store is not None:
+                current_request = self._store.get(request.id)
+                if current_request is None or current_request.status != RequestStatus.OPEN:
+                    return []
+            if can_ever_be_matched(current_request, self.vehicle_capacity):
                 with self._unmatched_lock:
-                    self._unmatched.append(request)
+                    self._unmatched.append(current_request)
             return []
 
         # best_candidate came from the self._unmatched pool read above, but
@@ -462,7 +491,27 @@ class MatchingEngine:
             if current_candidate is not None and current_candidate.status != RequestStatus.OPEN:
                 with self._unmatched_lock:
                     self._unmatched = [r for r in self._unmatched if r.id != best_candidate.id]
-                    self._unmatched.append(request)
+                # `request` can just as easily have been cancelled by its
+                # own poster during this same scoring window -- the recheck
+                # a few lines below exists for exactly that, but this
+                # branch returns before ever reaching it, so it has to be
+                # repeated here. Without this, a `request` that's actually
+                # CANCELLED in the store got re-pooled anyway, with its
+                # in-memory `.status` left at whatever it was before this
+                # call touched it (still OPEN -- this branch returns before
+                # the match-commit mutation below ever runs), silently
+                # contradicting the store. Use current_request (the fresh
+                # copy this exact check just fetched and confirmed OPEN),
+                # not the stale `request`, same as every other re-pooling
+                # site in this function already does.
+                current_request = self._store.get(request.id)
+                if (
+                    current_request is not None
+                    and current_request.status == RequestStatus.OPEN
+                    and can_ever_be_matched(current_request, self.vehicle_capacity)
+                ):
+                    with self._unmatched_lock:
+                        self._unmatched.append(current_request)
                 return []
 
         # Same race, the other side of the pair: `request` itself (not yet
@@ -524,8 +573,32 @@ class MatchingEngine:
                     and current_request.status == RequestStatus.OPEN
                     and can_ever_be_matched(current_request, self.vehicle_capacity)
                 ):
+                    # current_request, not request: `request` is the exact
+                    # same object this function already mutated to MATCHED
+                    # a few lines up (its own `request.status =
+                    # RequestStatus.MATCHED` / `request.matched_with =
+                    # best_candidate.id` above) -- re-pooling it as-is
+                    # leaves a request that's genuinely still OPEN (the
+                    # condition just checked) sitting in self._unmatched
+                    # with status=MATCHED and matched_with pointing at the
+                    # now-cancelled best_candidate, even though the stored
+                    # row is correctly OPEN. Every write path that later
+                    # reads this exact pool entry re-derives status/
+                    # matched_with from scratch before persisting (this
+                    # same function's own match-commit block a few lines
+                    # down), so nothing currently reads the stale fields
+                    # incorrectly -- but that's incidental, not something
+                    # this code should rely on, and it breaks the
+                    # invariant this file's own comments elsewhere assume
+                    # ("best_candidate is untouched in self._unmatched",
+                    # just above). current_request is the fresh copy this
+                    # exact check already fetched and confirmed OPEN --
+                    # using it instead keeps every pool member's in-memory
+                    # fields consistent with what's actually stored, same
+                    # as current_candidate's own fresh-object handling
+                    # just above.
                     with self._unmatched_lock:
-                        self._unmatched.append(request)
+                        self._unmatched.append(current_request)
                 return []
         with self._unmatched_lock:
             self._unmatched.remove(best_candidate)
@@ -609,15 +682,57 @@ class MatchingEngine:
         reach it, and the cancelled row came back MATCHED. Treating
         anything that's no longer OPEN in the store as "already handled
         elsewhere" and skipping it closes that gap.
+
+        Both the status re-check above and on_new_request() itself (several
+        store.get()/save_pair_if_both_open() calls inside it, e.g. its own
+        "store-backed race" rechecks) are genuinely blocking Postgres round
+        trips -- but this whole method is a single `async def` task running
+        on the process's one event loop (started once by app/main.py's
+        lifespan(), nothing else shares this task). app/router.py's
+        create_request() already learned this exact lesson for its own
+        store.add() call (TASKS.md's "Stop POST /requests blocking every
+        other request on a slow DB write" fix) and wraps it in
+        asyncio.to_thread() -- but that fix never reached this loop, even
+        though every incoming request (not just a rare slow one) passes
+        through here on the same shared event loop every open /matches
+        WebSocket's own message-forwarding loop and every other coroutine
+        in the process also depends on. Confirmed real, not theoretical,
+        with a live script before this fix: monkeypatched store.get() to
+        block for 1.5s (standing in for an ordinary, if slow, real
+        Postgres round trip -- the same technique create_request()'s own
+        fix used), submitted one request through a real run_forever() task,
+        and measured an unrelated `await asyncio.sleep(0.05)` coroutine
+        running concurrently on the same loop -- it actually took 3.02s to
+        resume, not ~0.05s, because the loop itself was frozen for the
+        full duration of two sequential blocking store.get() calls this
+        one request triggered (this method's own pre-check, then
+        on_new_request()'s "no candidate found yet" recheck). Every other
+        WebSocket connection and every other request in the process stalls
+        for that same stretch, on every incoming request -- directly
+        contradicting docs/MATCHING_ALGORITHM.md's own stated point about
+        this exact pipeline ("this is the detail that proves 'real-time,'
+        not polling").
+        Fix: hand both the pre-check and on_new_request() itself to a
+        worker thread via asyncio.to_thread(), the same fix already applied
+        to create_request()'s store.add(), rather than running either
+        directly on this task's own event-loop step. on_new_request() stays
+        a plain, synchronous method -- its own self._unmatched_lock already
+        exists specifically to guard it being called from a real OS thread
+        concurrently with the sync cancel_request() route (see that lock's
+        own docstring), so running it via to_thread() here is the same
+        shape of interleaving that lock was already built for, not a new
+        one -- and every direct, synchronous test call to
+        engine.on_new_request() elsewhere in this test suite is untouched.
         """
         while True:
             request = await self.incoming.get()
             try:
                 if self._store is not None:
-                    current = self._store.get(request.id)
+                    current = await asyncio.to_thread(self._store.get, request.id)
                     if current is not None and current.status != RequestStatus.OPEN:
                         continue
-                for match in self.on_new_request(request):
+                matches = await asyncio.to_thread(self.on_new_request, request)
+                for match in matches:
                     for subscriber in self._subscribers:
                         await subscriber.put(match)
             except Exception:

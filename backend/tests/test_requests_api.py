@@ -1,9 +1,14 @@
+import asyncio
 import threading
+import time
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
+import httpx
+import pytest
 from fastapi.testclient import TestClient
+from httpx import ASGITransport
 
 from app import router as router_module
 from app.db import make_session_factory
@@ -794,3 +799,118 @@ def test_cancel_does_not_revert_a_match_that_lands_right_before_its_own_write(mo
     stored_incoming = store.get(incoming.id)
     assert stored_incoming.status == RequestStatus.MATCHED
     assert stored_incoming.matched_with == target.id
+
+
+@pytest.mark.asyncio
+async def test_create_request_does_not_block_the_event_loop_while_store_add_is_slow(monkeypatch):
+    # create_request() (app/router.py) is `async def` (it has to be, to
+    # `await engine.submit()`), but it used to call store.add() -- a
+    # synchronous, blocking Postgres write via psycopg2/SQLAlchemy, neither
+    # of which is async -- directly, with nothing handing it off to a
+    # thread. Every *other* route touching the store (list_requests,
+    # get_request, cancel_request, report_request) is a plain `def`, which
+    # Starlette already dispatches to its own threadpool for exactly this
+    # reason; this route, being `async def`, ran that same blocking call
+    # straight on the process's one asyncio event loop instead -- the same
+    # loop engine.run_forever() runs the real-time matching pipeline on
+    # and every open /matches WebSocket's own forwarding loop runs on.
+    #
+    # Confirmed real, not theoretical, before this fix: monkeypatching
+    # RequestStore.add() to sleep for 1.5s on one specific POST, then --
+    # partway into that sleep, from the very same event loop -- posting
+    # two other, perfectly ordinary and unrelated requests on a second
+    # connection; those two didn't even start being handled until the
+    # full 1.5s blocking call finished, even though nothing about them
+    # should have taken any real time at all. This test reproduces that
+    # exact shape directly against the real ASGI app (not just the
+    # function in isolation), since the bug is specifically about one
+    # route's blocking call starving every other coroutine sharing the
+    # same event loop, not about create_request() on its own.
+    real_add = RequestStore.add
+    slow_rider_id = "rider-slow-add-event-loop-test"
+
+    def slow_add(self, request):
+        if request.rider_id == slow_rider_id:
+            time.sleep(1.0)
+        return real_add(self, request)
+
+    monkeypatch.setattr(RequestStore, "add", slow_add)
+
+    async with app.router.lifespan_context(app):
+        transport = ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as slow_client:
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test"
+            ) as fast_client:
+                slow_task_started_at = time.monotonic()
+                slow_task = asyncio.create_task(
+                    slow_client.post(
+                        "/requests",
+                        json=_one_off_payload(
+                            slow_rider_id, FAIRFAX, ALDIE, 120, 30, "555-9100"
+                        ),
+                    )
+                )
+                # Give the slow POST a real chance to actually enter
+                # store.add() (and its sleep) before firing the fast ones.
+                # If store.add() blocks this shared event loop, this
+                # `await` itself can't be rescheduled until the blocking
+                # call finally releases the thread -- so it would return
+                # much closer to the slow post's own 1.0s sleep than to
+                # the 0.3s this coroutine actually asked to wait. That's
+                # the real signal (confirmed live, pre-fix: this line came
+                # back ~1.5s after slow_task_started_at, not ~0.3s) --
+                # measuring the two fast posts' own wall-clock time further
+                # below does *not* catch this on its own, since by the
+                # time the thread is freed up at all, the slow post has
+                # usually already finished too, letting the fast posts run
+                # quickly right after regardless of whether this fix is in
+                # place.
+                await asyncio.sleep(0.3)
+                sleep_returned_after = time.monotonic() - slow_task_started_at
+
+                fast_start = time.monotonic()
+                fast_response_a = await fast_client.post(
+                    "/requests",
+                    json=_one_off_payload(
+                        "rider-fast-event-loop-test-a", FAIRFAX, ALDIE, 130, 30, "555-9101"
+                    ),
+                )
+                fast_response_b = await fast_client.post(
+                    "/requests",
+                    json=_one_off_payload(
+                        "rider-fast-event-loop-test-b",
+                        NEAR_FAIRFAX,
+                        ALDIE,
+                        131,
+                        30,
+                        "555-9102",
+                    ),
+                )
+                fast_elapsed = time.monotonic() - fast_start
+
+                slow_response = await slow_task
+
+    assert fast_response_a.status_code == 201
+    assert fast_response_b.status_code == 201
+    assert slow_response.status_code == 201
+    # The real signal: this coroutine's own `await asyncio.sleep(0.3)`
+    # should come back close to 0.3s later, regardless of what the slow
+    # post's store.add() is doing concurrently -- an event loop that's
+    # still free to run other coroutines doesn't care how long one of them
+    # sleeps inside a thread. A bound well under the slow post's own 1.0s
+    # sleep (but comfortably above the requested 0.3s, to absorb ordinary
+    # scheduling jitter) clearly tells "the loop stayed responsive" apart
+    # from "this await didn't return until the blocking call let go of the
+    # thread," without being a flaky, hyper-tight timing assertion.
+    assert sleep_returned_after < 0.7, (
+        f"this coroutine's own unrelated asyncio.sleep(0.3) didn't return "
+        f"until {sleep_returned_after:.2f}s in -- the slow request's own "
+        "blocking store.add() call looks like it stalled the event loop"
+    )
+    # Once the loop is free, the two fast posts should themselves also be
+    # quick -- not the primary signal (see the comment above the slow
+    # task's own await), but worth confirming nothing else is slow here.
+    assert fast_elapsed < 0.5, (
+        f"fast requests took {fast_elapsed:.2f}s once the event loop was free"
+    )

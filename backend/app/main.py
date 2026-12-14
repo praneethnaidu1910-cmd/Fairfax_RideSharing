@@ -36,8 +36,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.store = RequestStore(session_factory)
     app.state.engine = MatchingEngine(store=app.state.store)
     # Abuse/harassment reports (TASKS.md #16) -- its own store, own table,
-    # no relation to the matching pipeline above.
-    app.state.report_store = ReportStore(make_session_factory())
+    # but the same database as the request store above, so it reuses that
+    # store's session_factory/Engine (and therefore its connection pool)
+    # rather than calling make_session_factory() a second time, which
+    # would open a second, needless pool of real Postgres connections
+    # against the same database for no functional reason.
+    app.state.report_store = ReportStore(session_factory)
     # run_forever() is the incremental-matching pipeline from TASKS.md #5 --
     # started here, per that module's own docstring, so POST /requests can
     # just submit() and let this task do the matching in the background.

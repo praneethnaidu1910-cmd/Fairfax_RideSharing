@@ -59,7 +59,761 @@ that works" to "something a real person can actually open and use."
   lawyer's input if it comes to that), not something a scheduled run
   should check off.
 
+### 82. Decide whether an expired one-off request should actually disappear from `/requests`/`/browse`, not just read as "expired" forever (decision needed, not a coding task yet)
+- Found this while auditing for more unbounded-growth bugs in the same
+  shape as #44/#47/#59/#68 (all fixed already), but this one isn't
+  actually a bug under today's design, so I'm not touching code for it.
+  TASKS.md #14 deliberately computes `expired` at read time and never
+  writes it back -- "no cron job, compute it live" was the whole point.
+  The side effect: a one-off request that expires without ever matching
+  or getting cancelled keeps `status=open` in Postgres forever, so
+  `GET /requests`/`GET /browse` keep listing it (correctly labeled
+  `expired`) for as long as the row exists -- which, with nothing else
+  removing it, is indefinitely. The row's precise location/contact still
+  gets scrubbed by `anonymize_stale()` after `RETENTION_DAYS`, so this
+  isn't a privacy gap -- it's a "does the browse list grow forever with
+  stale expired entries" question.
+- I don't have a basis in SCOPE.md or docs/MATCHING_ALGORITHM.md to pick
+  an actual behavior here on my own -- should an expired request just
+  stop showing up in `/browse` at all (and after how long: immediately,
+  or after the same 30-day retention window), or is "visible but clearly
+  labeled expired" actually fine and this is a non-issue until real
+  traffic shows otherwise? That's a product call, not something to infer.
+- **Acceptance**: this is mine to decide by hand -- once there's an
+  actual answer, turn it into a real task with its own acceptance
+  criteria instead of guessing one here.
+
 ## Done
+
+### 84. Stop expand_schedule()'s live "today" path from keeping a recurring rider's own already-elapsed window for today instead of rolling to next week
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19/82 on it
+  and none of them are automatable, so this morning run went looking for a
+  real bug again. Had a fork read fresh through the whole Done log plus the
+  backend before I touched anything, specifically to avoid re-finding
+  something tasks 1-83 already closed.
+- `expand_schedule()` (`app/matching/scoring.py`) is how a `RecurringSchedule`
+  gets turned into concrete one-off windows for scoring. Its `reference_date`
+  defaults to `date.today()` for the one caller that never passes one --
+  `_instances_for_pair()` (`app/matching/engine.py`) calling plain
+  `expand_schedule(schedule)` with no `reference_date`, which is exactly
+  the RecurringSchedule-vs-RecurringSchedule comparison path
+  `on_new_request()`/`match_batch()` run live. For a weekday matching
+  today's own weekday, `days_ahead` comes out `0` -- today's own calendar
+  date -- with no check anywhere that today's own `latest_departure_time`
+  had already passed. `is_expired()` exists in this exact file specifically
+  to stop a `OneOffSchedule` from being matched once its own window has
+  passed, but a `RecurringSchedule` always reads `is_expired() == False` by
+  design (it's a standing pattern, not a one-off), and nothing filled the
+  equivalent gap for *today's specific instance* of that pattern.
+- Confirmed real with a live script before writing any fix, same technique
+  this log always uses: two `RecurringSchedule` riders, both
+  `weekdays=[today's real weekday]`, window `00:00`-`00:01` (minutes after
+  midnight, so already hours past by any normal time of day) -- the real
+  engine still produced a `MatchGroup` for "today," score 0.996, even
+  though today's own instance of that window was long gone.
+- Honest limit on how far this actually reaches: because the shift (once
+  added) applies identically to both sides of the same weekday comparison,
+  it never changes *whether* two `RecurringSchedule` requests end up
+  matched or *which* candidate a greedy pass picks today -- I couldn't find
+  anywhere in the API, templates, or stored rows that exposes which
+  calendar date the engine picked for a recurring-vs-recurring match in the
+  first place. So this is a real, confirmed violation of the invariant
+  `is_expired()` exists to enforce (same shape as task 77's finding), not a
+  currently-reachable wrong HTTP response or wrong render the way tasks
+  76/81 were. Fixing it anyway because leaving a provably-wrong "which date
+  did we actually match on" computation sitting underneath the scoring
+  engine is exactly the kind of latent bug this log has already seen bite a
+  later caller that isn't symmetric (tasks 48/64 are both exactly that:
+  this same function's `reference_date` handling breaking the moment a
+  `RecurringSchedule` got compared against something that *isn't* another
+  `RecurringSchedule` expanding with the same default).
+- Fix: `expand_schedule()` takes an optional `now` (defaults to
+  `datetime.utcnow()`, same pattern `is_expired()` already uses). Only on
+  the live "today" path (`reference_date` left at its default) and only
+  for a weekday landing on `days_ahead == 0`, it now checks whether
+  `reference_date`'s own `latest_departure_time` has already passed `now`;
+  if so, `days_ahead` becomes `7` (next week's occurrence) instead of `0`.
+  The anchored path `_instances_for_pair()` uses for recurring-vs-one-off
+  (an explicit `reference_date` taken from the one-off rider's own real
+  date) is completely untouched -- that side's one-off counterpart already
+  can't be expired itself, since `is_expired()` is checked upstream before
+  either side ever reaches scoring.
+- Tests: `tests/test_scoring.py` adds
+  `test_expand_schedule_recurring_live_today_shifts_to_next_week_once_todays_window_has_passed`
+  and a boundary sibling,
+  `test_expand_schedule_recurring_live_today_keeps_today_before_todays_window_ends`,
+  both pinning `date.today()` to a fixed real Thursday (same technique
+  `test_engine.py`'s `_FixedDate` already uses) and passing an explicit
+  `now` on either side of today's window close. Ran both against the
+  pre-fix signature first (stashed just `app/matching/scoring.py`) to
+  confirm they fail there -- `TypeError: expand_schedule() got an
+  unexpected keyword argument 'now'`, since the parameter didn't exist yet
+  -- then confirmed both pass with the fix. Full suite, run three times in
+  a row: 261 tests, up from 259, all green every time.
+
+### 83. Stop run_forever()'s own pipeline from blocking every other request and every match on the one event loop while it calls the store
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19/82 on it
+  and none of them are automatable (13/19 are manual-only, 82 is a decision
+  I still need to make), so this evening run went looking for a real bug
+  again. I read through essentially the whole backend fresh before finding
+  this one -- it's the same shape as task 72 (`create_request()` blocking
+  the event loop on a slow `store.add()`), just sitting in a different,
+  arguably more important place that fix never reached.
+- `MatchingEngine.run_forever()` is a single `async def` task, started once
+  at app startup, running on the process's one asyncio event loop -- the
+  same loop every open `/matches` WebSocket's own message-forwarding loop
+  runs on, and the same loop `POST /requests`' own `await engine.submit()`
+  depends on being responsive. Its own loop body called
+  `self._store.get(request.id)` (its pre-check) and `self.on_new_request
+  (request)` directly, inline, with nothing handing either off to a
+  thread -- and `on_new_request()` itself makes several more plain,
+  synchronous `self._store.get()`/`self._store.save_pair_if_both_open()`
+  calls internally (its own "store-backed race" rechecks). All of those are
+  real, blocking Postgres round trips. Task 72's own fix comment even says
+  "every other route in this file that touches the store... is a plain
+  `def`, which Starlette already dispatches to a threadpool worker" --
+  but `run_forever()` isn't a route at all, it's the pipeline's own
+  background task, so that free threadpool dispatch never applied to it,
+  and nobody had wrapped it by hand the way task 72 wrapped `store.add()`.
+  Unlike task 72's bug (one slow POST), this one fires on *every single*
+  incoming request that reaches this loop, not just a rare slow case.
+- Confirmed this was real, not theoretical, with a live script before
+  writing any fix (same technique as task 72's own repro, applied to
+  `store.get()` instead of `store.add()`): monkeypatched `RequestStore.get()`
+  to block for a fixed delay, ran a real `run_forever()` task on a real
+  event loop, and had an unrelated `ticker()` coroutine on the same loop
+  doing nothing but `await asyncio.sleep(0.01)` in a loop. Submitting one
+  ordinary request froze that completely unrelated ticker for the full
+  delay -- not the sub-tick latency it should have seen -- direct proof the
+  loop itself was frozen, not just this one request's own processing.
+  First pass at the repro script looked clean (no stall observed) purely
+  because the ticker's own overdue wakeup never got a chance to actually
+  run and record itself before the test tore the tasks down right after
+  `incoming.join()` resolved -- had to let the loop settle one more beat
+  after that join before the stall showed up, the same "don't trust a
+  negative result until you've checked you gave the other coroutine a real
+  chance to run" lesson this log has hit before.
+- Fix: wrapped both the pre-check `store.get()` call and the
+  `on_new_request()` call itself in `asyncio.to_thread()`, the same
+  treatment task 72 already gave `store.add()`. `on_new_request()` stays a
+  plain, synchronous method -- its own `self._unmatched_lock` already
+  exists specifically to guard it being called from a real OS thread
+  concurrently with the sync `cancel_request()` route, so running it via
+  `to_thread()` here is the same shape of interleaving that lock was
+  already built for, not a new one, and every direct, synchronous test
+  call to `engine.on_new_request()` elsewhere in this suite is untouched.
+- Tests: `tests/test_engine.py` adds
+  `test_run_forever_does_not_block_the_event_loop_on_a_slow_store_call`,
+  the real reproduction above against a real `run_forever()` task. Ran it
+  against the pre-fix code first (stashing just `app/matching/engine.py`)
+  to confirm it actually fails there, then confirmed it passes with the
+  fix, then ran it (and the full suite) three times in a row to confirm
+  neither is flaky. Full suite: 259 tests, up from 258, all green.
+
+### 81. Fix /new's error re-render leaving neither schedule-type radio checked for a non-literal value
+
+- Not a numbered "Up next" item -- same story as the last several entries:
+  "Up next" only has tasks 13/19 on it and both are manual-only, so this
+  morning run went looking for a real bug again. I had a fork read through
+  the whole backend fresh, plus every prior Done entry so it wouldn't
+  re-find something tasks 26-80 already closed. It came back with one
+  real-but-narrow find in `new_request.html` this time, not a new
+  concurrency race -- I verified it myself with a live `TestClient` call
+  before touching anything, same as every other entry in this log.
+- `new_request.html`'s two `schedule_type` radio inputs decide which one
+  gets `checked` on a re-render with `{% if not form or form.schedule_type
+  == 'one_off' %}` (one-off) and `{% if form and form.schedule_type ==
+  'recurring' %}` (recurring). But `submit_new_request()` in `web.py`
+  itself treats this field more loosely than that -- its own rule, spelled
+  out in its docstring comment, is "anything that isn't literally
+  'recurring' is one-off," so an empty string (a client that omits the
+  field) or any other stray value still posts as one-off. The template
+  didn't agree: neither Jinja condition matches a `schedule_type` of `""`
+  or `"banana"`, so a 400 re-render triggered by some *other* field failing
+  (a bad geocode, say) left both radios visually unchecked, even though
+  the backend would in fact process that exact resubmission as a one-off
+  request.
+- Confirmed real before touching anything: posted `schedule_type="banana"`
+  alongside an unresolved `origin_lat`/`origin_lng` (to force the 400
+  re-render) with a live `TestClient` call -- the response had zero
+  `checked` attributes anywhere in it.
+- Fix: the one-off radio's condition is now `not form or
+  form.schedule_type != 'recurring'` -- the literal mirror of `web.py`'s
+  own fallthrough rule (`if schedule_type == "recurring": ... else:
+  one-off`), so the radio state the rider sees always agrees with what the
+  backend will actually do with that value on resubmission. The recurring
+  radio's condition didn't need to change -- it was already correct.
+- Tests: `tests/test_web_frontend.py` adds
+  `test_unrecognized_schedule_type_still_rechecks_the_one_off_radio_on_an_unrelated_error`,
+  the exact reproduction above. Ran it against the pre-fix template first
+  (stashed just that one file) to confirm it actually fails there, then
+  confirmed it passes with the fix. Full suite: 258 tests, up from 257, all
+  green.
+
+### 80. Stop on_new_request()'s no-candidate-found branch from re-pooling a request its own poster just cancelled
+
+- Not a numbered "Up next" item -- same story as task 79 right below:
+  "Up next" only has tasks 13/19 on it and both are manual-only, so this
+  evening run went looking for a real bug again. I had a fork read through
+  the backend fresh, specifically pointed at the areas this log's history
+  (tasks 30, 49, 51, 53, 57, 69, 72, 77, 79) keeps finding real
+  concurrency bugs in. It came back with one more in the same function
+  task 79 just touched, and I verified it myself before changing anything.
+- `on_new_request()`'s `if best_candidate is None:` branch -- the
+  ordinary "nothing to match against yet" path, not a rare one -- pooled
+  `request` straight from the in-memory object with only a capacity check
+  (`can_ever_be_matched()`). Every other re-pooling site in this same
+  function rechecks the store first, specifically to catch the poster
+  cancelling their own request while scoring was in flight (the exact
+  race tasks 49/51/53/77/79 all close at other sites). This one site
+  never did. So: rider posts a request, scoring finds no candidate
+  (routine -- first request of the evening, or nothing nearby yet),
+  rider cancels that same request from another device/tab in the window
+  between scoring finishing and this branch running -- the store
+  correctly flips to `CANCELLED`, but this branch pools the stale,
+  in-memory-`OPEN` object anyway, resurrecting a request the poster
+  already got a 200 for cancelling back into live contention for a
+  future match.
+- Confirmed this was real, not theoretical, before writing the fix: same
+  technique as every other race test in this file -- paused
+  `on_new_request()` right after the (empty) candidate lookup by
+  monkeypatching `candidates_for`, cancelled the request for real from
+  another thread in that window (the actual `cancel_request()` sequence),
+  then let it resume. Pre-fix, the store read `CANCELLED` afterward but
+  `engine._unmatched` still gained the request with its in-memory status
+  still reading `OPEN`.
+- Fix: the branch now fetches `current_request = self._store.get
+  (request.id)` before deciding anything, and only pools it when it's
+  still genuinely `OPEN` (same pattern as the other re-pooling sites in
+  this function) -- a `None`/non-`OPEN` read just returns `[]` with
+  nothing pooled. No change to scoring, the match-commit logic, or the
+  store schema.
+- Tests: `tests/test_engine.py` adds
+  `test_on_new_request_does_not_pool_an_incoming_request_cancelled_while_no_candidate_was_found`,
+  the real reproduction above. Ran it against the pre-fix code first
+  (stashing just `app/matching/engine.py`) to confirm it actually fails
+  there, then confirmed it's not flaky by rerunning it alone three times
+  in a row against the fix. Full suite: 257 tests, up from 256, all
+  green.
+
+### 79. Stop on_new_request()'s candidate-cancelled branch from re-pooling an incoming request that was also cancelled concurrently
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this morning run went looking for a real bug the
+  same way the last several runs did. Full suite passed clean first
+  (255/255). I had a fork read through the backend for a fresh pair of eyes
+  before trusting a candidate, specifically tracing the concurrency paths
+  this log's own history (tasks 30, 49, 51, 53, 57, 69, 72, 77) keeps
+  finding real bugs in -- it came back with one in
+  `app/matching/engine.py`'s `on_new_request()`, and I verified it myself
+  before touching anything.
+- This function already has two separate concurrent-cancel rechecks right
+  before it commits a match: one for `best_candidate` (the pooled side),
+  one for `request` (the incoming side) a few lines further down. But
+  they're not symmetric. The candidate-cancelled branch fires first and
+  returns immediately -- `self._unmatched.append(request)`, then `return
+  []` -- so if `best_candidate` comes back cancelled, the incoming-side
+  recheck a few lines below is never reached at all for this call. That
+  recheck is the only thing that was ever checking whether `request`
+  itself got cancelled by its own poster during the same scoring window
+  -- a real, ordinary race under SCOPE.md's open-join/multi-device model
+  (two independent `POST /requests/{id}/cancel` calls, one for each side,
+  landing on their own threadpool workers while this engine's own
+  event-loop thread happens to be scoring those exact two requests against
+  each other). So: candidate cancelled *and* incoming also cancelled, in
+  the same window → the candidate-cancelled branch fires, skips the check
+  that would have caught the incoming side too, and re-pools `request` as
+  though it were still open.
+- Confirmed this was real, not theoretical, with a live script before
+  writing any fix (the same "pause mid-call via a monkeypatched function,
+  cancel both sides for real from another thread in that exact window"
+  technique this log's other concurrency fixes already use): paused
+  `on_new_request()` mid-scoring, then -- from another thread, mirroring
+  `router.py`'s own `cancel_request()` sequence exactly -- cancelled both
+  the pooled candidate and the incoming request for real, then let scoring
+  resume. The store correctly read `CANCELLED` for both afterward, but
+  `engine._unmatched` still held the incoming request's id, with its
+  in-memory `.status` reading `OPEN` (never mutated, since this branch
+  returns before the match-commit code that would've flipped it even runs)
+  -- silently contradicting the store, the same "stale object outlives the
+  store write that superseded it" shape tasks 69/77 already closed at two
+  other sites in this same function, just reached through the one
+  re-pooling site those fixes didn't touch.
+- Not a data-corruption risk on its own: every later write path
+  (`save_pair_if_both_open()`, and this same candidate-cancelled branch
+  itself on a future call) re-derives status fresh from the store before
+  ever trusting a pool entry, so a wrongly-pooled cancelled request can
+  only ever get caught and dropped later, never silently matched for real
+  -- confirmed that by running a second compatible request through the
+  corrupted pool entry and checking it still got caught and dropped
+  correctly, not matched. But if nothing else is ever compatible with it
+  again, it's the same unbounded-pool-growth-for-something-that-should-be-
+  gone shape as tasks 44/47/68/69.
+- Fix: the candidate-cancelled branch now also fetches
+  `current_request = self._store.get(request.id)` -- the same recheck the
+  incoming-side branch a few lines below already does -- and only
+  re-pools it (using the fresh `current_request`, not the stale `request`)
+  when it's still genuinely `OPEN` and `can_ever_be_matched()`; otherwise
+  it just returns `[]` with nothing re-pooled, same as the incoming-side
+  branch's own existing fallthrough. No change to either existing recheck,
+  the match-commit logic below, or the store schema.
+- Tests: `tests/test_engine.py` adds
+  `test_on_new_request_does_not_pool_an_incoming_request_cancelled_during_its_own_candidate_recheck`,
+  the real reproduction above, using real `threading.Thread`s the same way
+  this file's other race tests already do. Ran it against the pre-fix code
+  first (temporarily stashing just `app/matching/engine.py`) to confirm it
+  actually fails there -- the cancelled incoming request really was still
+  in `engine._unmatched`, not just that it passes now. Full suite: 256
+  tests, up from 255, all green; reran `test_engine.py` alone three times
+  in a row to confirm the new test isn't flaky.
+
+### 78. Stop pollOwnStatus()'s own delayed fetch from clobbering a real match render that already landed first
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this morning run went looking for a real bug the
+  same way the last several runs did. Full suite passed clean first
+  (255/255), so I read through essentially the entire backend again
+  (retention, privacy, geo, geocoding, store, models, db, the anonymize
+  script, sample_data, simulate.py, reports, the dispatch side-module, all
+  three migrations, schemas.py's validators, and the templates) without
+  finding anything new in any of that -- so I went back to
+  `app/static/live.js`, the one file `pytest` can never exercise at all, and
+  looked specifically at the exact race task 74 already found and fixed
+  once, to check whether it was actually closed in both directions or just
+  the one direction that bug report happened to reach first.
+- Task 74 fixed the case where `pollOwnStatus()`'s generic "matched --
+  reload to see details" fallback landed *before* `renderMatch()`'s real,
+  successfully-fetched reveal -- by making the real reveal's success path
+  render unconditionally, so it always supersedes whatever the poll already
+  wrote. But that fix only touched `renderMatch()`'s side of the race; it
+  never added a matching check to `pollOwnStatus()` itself for the opposite
+  ordering -- a real match rendering correctly *first*, with the poll's own
+  `GET /requests/{id}` fetch already in flight (started before `settled`
+  went true) landing *after*. Nothing between that fetch's `await` and the
+  three `if (status === ...)` branches re-checked `settled`, so a `"matched"`
+  response that happened to resolve late still unconditionally overwrote the
+  correct "Matched! Your ride partner, X:" message with the strictly-worse
+  generic fallback -- leaving the real reveal still visible in `#reveal-box`
+  directly underneath text telling the rider to go reload for data that was
+  already on screen.
+- Confirmed this was real, not theoretical, with a live headless-Chromium
+  (Playwright) script against a running server, same tool/technique tasks
+  60-62/65/67/73/74 already use for this exact file: delayed this page's own
+  `GET /requests/{id}` poll fetch by 3 seconds via route interception so it
+  was still in flight, then posted a real, unstubbed compatible counterpart
+  so the genuine match rendered correctly well before the delayed fetch
+  resolved. The waiting-message element read the correct "Matched! Your ride
+  partner, poll-clobber-B:" right after the real render -- then flipped to
+  "You've been matched -- reload this page to see your ride partner's
+  details." the moment the delayed poll response landed a few seconds later,
+  with `#reveal-box` still unhidden and showing the real contact info
+  directly under that now-wrong instruction.
+- Fix: `pollOwnStatus()` now checks `if (settled) { return; }` immediately
+  after its own `fetch()` resolves, before any of the three status branches
+  get to write `waitingMessage.textContent` -- the same guard `renderMatch()`
+  already has for the mirror-image ordering, just added to the side task 74
+  didn't touch. No change to the fetch itself, the poll interval, or the
+  cancelled/expired branches' own behavior when they're the ones that
+  actually settle the page first.
+- Re-ran the exact reproduction above against the fixed code: the correct
+  "Matched! Your ride partner, ...:" message now survives the delayed poll
+  response landing afterward, unchanged. Separately re-ran task 74's own
+  original reproduction (reveal arriving after the poll settles first) and
+  the plain cancellation-detected-via-poll case to confirm neither regressed
+  -- both still behave exactly as those tasks already established.
+- No backend change -- this is a pure `app/static/live.js` fix, verified the
+  same way the root README's own task #12 section already establishes as
+  this repo's way of checking frontend-only behavior no backend test can
+  reach. Full backend suite (`pytest`, 255 tests) reruns clean, unchanged by
+  this fix, since nothing here touches `app/*.py`.
+
+### 77. Stop on_new_request() from re-pooling a request with corrupted in-memory status after a lost match race
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this evening run went looking for a real bug
+  the same way the last several runs did. Full suite passed clean first
+  (254/254), and I read through essentially every module again (geo,
+  bucketing, retention, reports, geocoding, store, privacy, models, main,
+  db, schemas, router, web, both templates, both static JS files, the
+  dispatch side-module, the migrations, sample_data, simulate.py,
+  scripts/anonymize_stale_requests.py) without finding anything new in any
+  of that -- so I went back to `app/matching/engine.py`'s own
+  `on_new_request()`, the file this log's concurrency fixes (tasks 49, 51,
+  53, 69) keep returning to, and looked specifically at what happens to
+  the exact Python *object* involved in a lost match race, not just what
+  ends up in the store.
+- When `save_pair_if_both_open()` loses a race (the candidate got
+  cancelled concurrently, right before the atomic pair write), and
+  `request` itself is confirmed still genuinely OPEN in the store,
+  `on_new_request()` re-pools it with `self._unmatched.append(request)`.
+  But `request` is the *exact same object* this same function already
+  mutated in place a few lines earlier, for the match attempt that then
+  lost the race: `request.status = RequestStatus.MATCHED`,
+  `request.matched_with = best_candidate.id`. Re-adding that object as-is
+  -- instead of the fresh `current_request` this exact check had just
+  read from the store to confirm it was still OPEN -- leaves a request
+  the store correctly has as OPEN sitting in `self._unmatched` with
+  `status=MATCHED` and `matched_with` pointing at the now-cancelled
+  candidate. Confirmed this was real, not theoretical, with a live script
+  before writing any fix: reproduced the exact race (a concurrent cancel
+  of the pooled candidate landing in the gap between on_new_request()'s
+  own rechecks and its write), then read `.status`/`.matched_with`
+  straight off the object actually sitting in `engine._unmatched`
+  afterward -- `MATCHED` and a real (but cancelled) candidate id, not
+  `OPEN` and `None`, even though `store.get()` correctly read back
+  `OPEN`/`None` the whole time.
+- Every current write path re-derives a pool member's status/matched_with
+  from scratch right before persisting (this same function's own
+  match-commit block), and nothing currently reads a pool member's
+  `.status` during scoring -- so this corruption doesn't currently produce
+  a wrong HTTP response or a wrong stored row on its own; I confirmed that
+  too, by running a second compatible request through the corrupted pool
+  entry and checking it still matched and persisted correctly. But it's a
+  real, observable violation of the invariant this exact file's own
+  surrounding comments already assume ("best_candidate is untouched in
+  self._unmatched... if it's the side that's still genuinely OPEN, it's
+  already right where it needs to be, no action needed" -- written for
+  the sibling case just above, which this one was supposed to mirror and
+  didn't), and it's the same class of "stale in-memory object outlives
+  the store write that was supposed to supersede it" bug every other
+  entry in this file's concurrency section exists to close -- it just
+  happened not to have an externally-visible consequence yet, given how
+  the rest of this function is currently written.
+- Fix: `self._unmatched.append(current_request)` instead of `append(request)`
+  -- using the fresh, already-fetched-and-confirmed-OPEN object instead of
+  the stale one this function mutated earlier, exactly the same fresh-copy
+  handling `current_candidate`'s own branch a few lines up already uses.
+- Tests: `tests/test_engine.py` adds
+  `test_on_new_request_re_pools_a_fresh_copy_not_the_stale_mutated_object`,
+  the real reproduction above -- the exact same race shape as the existing
+  `test_on_new_request_does_not_revert_a_cancel_that_lands_right_before_its_own_write`,
+  but asserting the re-pooled object's own in-memory `.status`/
+  `.matched_with` instead of just the stored row. Ran it against the
+  pre-fix code first (temporarily stashing just `app/matching/engine.py`)
+  to confirm it actually fails there -- `MATCHED`/a real candidate id, not
+  just that it passes now. That pre-fix run also turned up a latent gap in
+  the *existing* test right above it: `assert incoming in
+  engine._unmatched` only ever happened to pass because the pre-fix code
+  re-pooled the exact same object that variable already pointed to
+  (pydantic equality, not even needing identity) -- post-fix, the pool
+  correctly holds a different, fresh object with the same id, so that
+  assertion had to change to an id-based check instead; it was never
+  actually verifying the pooled object's own fields were correct, pre- or
+  post-fix, until this task's new test did. Full suite: 255 tests, up from
+  254, all green; reran `test_engine.py` alone five times in a row to
+  confirm the threading in both the new and the adjusted test isn't flaky.
+
+### 76. Stop a missing /new form field from re-rendering the literal word "None" into the form
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this morning run (already past its first commit,
+  task 75 below) went looking for a second real bug the same way the last
+  several runs did, in a part of the backend task 75's own search hadn't
+  covered as closely. Found this one in `app/web.py`'s `submit_new_request()`.
+- Eight of this endpoint's Form fields (`origin_lat`, `origin_lng`,
+  `destination_lat`, `destination_lng`, `earliest_departure`,
+  `latest_departure`, `earliest_departure_time`, `latest_departure_time`)
+  are typed `Optional[str] = Form(None)` -- on purpose, per the comments
+  just above them, so a client that leaves one out entirely reaches this
+  function's own error handling instead of a raw FastAPI 422 (the same fix
+  already applied to rider_id/contact/origin_place/destination_place/
+  schedule_type a few tasks back). But that means a genuinely missing field
+  comes through as a real Python `None`, and `form_values` carried that
+  `None` straight into the template on any re-render. `new_request.html`'s
+  `{{ form.x if form else '' }}` only guards `form` itself being `None`
+  (the first, empty page load) -- it was never written to guard one of
+  `form`'s own *values* being `None`, and Jinja has no special case for
+  that: it prints Python's own `str(None)`, so the literal text `None`
+  landed in that field's `value=` attribute. Confirmed real, not
+  theoretical, with a live TestClient call before this fix: `POST /new`
+  with `latest_departure` left out of the body (every other field valid)
+  came back `400` with `value="None"` sitting in that *visible*
+  datetime-local field -- a real rider would see the literal word "None"
+  in their own form.
+- Worse on the two hidden fields (`origin_lat`/`origin_lng`): the poisoned
+  `"None"` string written into `form_values` is itself truthy, so a rider
+  who did the obvious thing after any form error -- just resubmit -- sailed
+  past the existing `if not origin_lat` check and crashed on
+  `float("None")`, replacing the first, clear, actionable error ("Could
+  not resolve pickup place...") with a confusing Python-internals one
+  ("Couldn't post that request: could not convert string to float:
+  'None'") on the very next, otherwise-identical submission. Confirmed
+  this exact sequence live, before this fix: two consecutive `POST /new`
+  calls with `origin_lat`/`origin_lng` omitted both times -- the first came
+  back with the real "Could not resolve pickup place" message, the second
+  came back with the float-parsing one instead, from the exact same input.
+  Reachable by any non-browser client posting to `/new` (no auth,
+  SCOPE.md's open-join model) or a JS-disabled/degraded browser -- the same
+  real client category the missing-field fixes above already treat as
+  in-scope; those fixes closed the *validation* gap for an omitted field,
+  not this *re-render* gap in `form_values` itself.
+- Fix: `form_values` now coalesces each of the eight `Optional[str] =
+  Form(None)` fields with `or ""` before storing them, so a genuinely
+  missing field renders as an empty value, same as the already-correct
+  "first page load" case, instead of leaking `None` into the template.
+  Safe to do unconditionally -- none of these eight fields is ever
+  legitimately the literal string `"0"` or otherwise falsy-but-meaningful,
+  so collapsing `None`/`""` together loses nothing real. No change to the
+  actual validation logic (`if not origin_lat`, etc.), which already
+  correctly treats the *real* `origin_lat`/`origin_lng` parameters (not
+  the `form_values` copy) as "not provided" -- this only touches what gets
+  re-rendered on failure.
+- Tests: `tests/test_web_frontend.py` adds
+  `test_missing_latest_departure_field_entirely_does_not_render_the_literal_word_none`
+  (the visible-field reproduction above) and
+  `test_missing_origin_lat_field_entirely_does_not_poison_a_resubmission_with_the_literal_word_none`
+  (the two-submission hidden-field reproduction, asserting the second
+  submission still shows the real "Could not resolve pickup place"
+  message, not the float-parsing one). Ran both against the pre-fix code
+  first (temporarily stashing just `app/web.py`) to confirm they actually
+  fail there -- `value="None"` really was in the response, and the second
+  submission really did show the float-parsing error, not just that they
+  pass now. Full suite: 254 tests, up from 252, all green.
+
+### 75. Stop the report store from quietly opening its own second Postgres connection pool
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this morning run went looking for a real bug the
+  same way the last several runs did. Full suite passed clean first
+  (251/251). I had a fork read through the backend modules and more of this
+  file's own "Done" history than I'd re-read myself this run, specifically
+  to rule out anything already covered before I trusted a candidate -- it
+  came back with this one, in `app/main.py`'s `lifespan()`, and I verified
+  it myself before touching anything.
+- `app/db.py`'s `make_session_factory()` builds a brand-new SQLAlchemy
+  `Engine` on every call, on purpose -- its own docstring says so, because
+  some tests need to simulate a process restart with nothing shared between
+  two stores. But `lifespan()` was calling it *twice* in the one place that
+  isn't a test: once for `RequestStore` (line 34) and a second, separate
+  time for `ReportStore` (line 40), even though both are just two ORM
+  tables (`ride_requests`, `abuse_reports`) in the exact same database, with
+  nothing about either store that needs its own engine. Every SQLAlchemy
+  `Engine` owns its own connection pool (`pool_size=5` + `max_overflow=10`
+  by default), so this one process was quietly claiming up to 30
+  simultaneous real Postgres connections where 15 would've done the same
+  job -- and that multiplies again with more than one uvicorn worker.
+  Confirmed real, not just a reading of the docstring, with a live
+  `TestClient(app)` run (which runs the real `lifespan()`):
+  `app.state.session_factory.kw['bind'] is app.state.report_store._session_factory.kw['bind']`
+  came back `False`, with two distinct `Engine` objects at two different
+  ids, each already holding its own `pool_size=5`/`max_overflow=10` pool,
+  for the same `postgresql+psycopg2://.../fairfax_ridesharing_test` URL.
+  Directly relevant to task 13's actual deployment goal -- a real hosted
+  Postgres tier (including common free/hobby ones) caps total connections
+  fairly low, and this app was claiming double what it needs for no
+  functional reason.
+- Fix: `lifespan()` now passes the `session_factory` it already built for
+  `RequestStore` straight into `ReportStore(session_factory)` instead of
+  calling `make_session_factory()` a second time. `ReportStore.__init__`
+  just stores whatever `sessionmaker` it's handed and opens its own
+  `with self._session_factory() as session:` block per call, same as
+  `RequestStore` already does -- sharing one factory/engine between the two
+  has no behavioral effect beyond pool sizing, since neither store holds a
+  session open across calls or depends on the other's session state.
+- Tests: `tests/test_main.py` adds
+  `test_lifespan_gives_the_report_store_the_same_session_factory_as_the_request_store`,
+  asserting `app.state.report_store._session_factory is
+  app.state.session_factory` through a real `TestClient(app)` lifespan run.
+  Ran it against the pre-fix code first to confirm it actually fails there
+  (it did -- two distinct `sessionmaker`/`Engine` objects, not just that it
+  passes now). Full suite: 252 tests, up from 251, all green.
+
+### 74. Stop a slow-but-real reveal fetch from losing to my own status poll's generic "reload" fallback
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this evening run went looking for a real bug the
+  same way the last several runs did. Full suite passed clean first
+  (251/251), and I read through essentially the entire backend again
+  without finding anything new -- so I went back to `app/static/live.js`,
+  the one file `pytest` can never exercise at all, and looked hard at what
+  task 73 (this morning) had just added to it: a 5-second status poll
+  running *alongside* `renderMatch()`'s own WebSocket-driven reveal fetch,
+  not instead of it. Two independent paths racing to the same `settled`
+  flag and the same `waitingMessage` text is exactly the shape every other
+  concurrency bug in this log has had, so I asked whether they could ever
+  actually conflict.
+- They can. `fetchReveal()` (task 65) retries a failed reveal fetch up to 5
+  times, a second apart -- a deliberate, real amount of wall-clock time to
+  ride out a transient failure instead of giving up on the first blip. But
+  `pollOwnStatus()` (task 73) checks this same request's own status every
+  `STATUS_POLL_INTERVAL_MS` (5000ms) regardless of what the socket path is
+  doing, and the moment it sees `"matched"` it sets `settled = true` and
+  writes its own generic "You've been matched -- reload this page to see
+  your ride partner's details" message -- *before* `renderMatch()`'s own
+  `fetchReveal()` call (started earlier, by the real `MatchGroup` event)
+  has necessarily finished retrying. `renderMatch()` used to check `if
+  (settled) return;` the instant its own `await fetchReveal(...)` resolved
+  -- so if the poll won that race, the real, successfully-fetched reveal
+  data was just thrown away, even though it had already arrived and was
+  strictly better than the fallback message telling the rider to go reload
+  for it.
+- Confirmed this was real, not theoretical, with a live headless-Chromium
+  (Playwright) script against a running server, same tool/technique tasks
+  60-62/65/67/73 already use for this exact file: opened `/mine/<id>` for
+  rider A, stubbed the `GET /requests/<B>?viewer_request_id=` call this
+  page makes once matched to fail with a transient 503 for its first four
+  attempts (each answered after a short delay) and succeed on the fifth,
+  then posted a real compatible rider B shortly after page load so the
+  match (and the first failing reveal-fetch attempt) happened almost
+  immediately. The timing landed exactly as designed: the status poll's
+  first check (t=5090ms) saw `"matched"` and wrote the generic fallback
+  message while the 5th, successful reveal-fetch attempt was still in
+  flight (it landed at t=5598ms) -- and that successful fetch's own data
+  was silently dropped, leaving the page stuck on "reload to see your ride
+  partner's details" forever, with `#reveal-box` never un-hidden, even
+  though the real reveal had, by then, actually arrived.
+- Fix: `renderMatch()` no longer checks `settled` before rendering a
+  *successful* fetch -- a real reveal is always rendered the moment it
+  arrives, overriding the poll's own generic message if that happened to
+  land first, since there's nothing a genuine match could still be
+  conflicting with (a cancel can only ever happen to a still-`OPEN`
+  request, so a request that's genuinely matched can never later read
+  `"cancelled"`/`"expired"` out from under this page). The `settled` check
+  stays exactly where it was for the *failure* branch (every retry
+  genuinely exhausted) -- that generic "couldn't load" message still
+  shouldn't override a message the poll already settled on, same as
+  before.
+- Re-ran the exact reproduction above against the fixed code: the generic
+  fallback still appears first (t=5090ms, same as before -- the poll's own
+  behavior is untouched), but the real reveal now correctly supersedes it
+  the moment the 5th attempt lands (t=5847ms: `#reveal-box` un-hidden,
+  "Matched! Your ride partner, race-rider-B:"), and stays that way for the
+  rest of the run. Separately re-ran two more live scripts to confirm
+  nothing else moved: an ordinary first-attempt-succeeds match still
+  renders in well under a second with no reliance on the poll at all, and
+  a reveal fetch that genuinely never succeeds (every attempt fails) still
+  shows the honest "couldn't load your ride partner's details -- reload"
+  message, unchanged from task 65's own behavior.
+- No backend change -- this is a pure `app/static/live.js` fix, verified
+  the same way the root README's task #12 section already establishes as
+  this repo's way of checking frontend-only behavior no backend test can
+  reach. Full backend suite (`pytest`, 251 tests) reruns clean, unchanged
+  by this fix, since nothing here touches `app/*.py`.
+
+### 73. Stop /mine/{id} from sitting on "Waiting for a match..." forever after I cancel my own request (or it expires) from somewhere else
+- Not a numbered "Up next" item -- both items on that list are manual-only,
+  so this morning run went looking for a real bug the same way the last
+  several runs did. Full suite passed clean first (251/251), and I read
+  through essentially the entire backend (every module under `app/`, the
+  templates, both static JS files, the migrations, the dispatch
+  side-module, sample_data.py, simulate.py) without finding anything new
+  there -- so I went back to `app/static/live.js`, the one file `pytest`
+  can never exercise at all (no browser, no JS test runner in this
+  sandbox, same posture tasks 60-62/65/67 and the root README's #12
+  section already describe), and looked at what it *doesn't* react to,
+  not just what it does.
+- `live.js`'s whole job is keeping `/mine/<id>` honest without a reload --
+  it opens a WebSocket and updates the page the moment a `MatchGroup`
+  arrives. But a `MatchGroup` is the *only* thing it ever listens for, and
+  there are two other ways this exact request can stop being "waiting for
+  a match" that never produce one: I cancel it myself (TASKS.md #15) from
+  a different tab, a different device, or a plain curl call -- all
+  perfectly ordinary under SCOPE.md's open-join/no-login model -- or its
+  one-off window simply passes (TASKS.md #14). Either way, the request
+  just became permanently unmatchable, but the open tab has no way to
+  learn that: it just sits on "Waiting for a match... this page updates
+  itself, no need to reload" forever, which is now actively false, even
+  though reloading that exact URL (`my_request_status()`, `app/web.py`)
+  immediately shows the real cancelled/expired message. Confirmed this was
+  real, not theoretical, with a live headless-Chromium (Playwright,
+  Node's, same tool/technique tasks 60-62/65/67 already use for this
+  file) script against a running server: opened `/mine/<id>` while the
+  request was still open, cancelled that same id from a separate
+  connection, and the open tab's own waiting-message element still read
+  the original text three seconds later -- reloading the same URL
+  correctly showed "You cancelled this request" right away. Ran the same
+  shape of reproduction for expiry (a window that passes a couple seconds
+  after the page loads): identical gap, identical silent staleness.
+- Fix: `live.js` now also polls this page's own status --
+  `GET /requests/{id}`, the same already-public, coarse endpoint
+  `GET /browse` already calls, no new backend route -- every 5 seconds
+  while still waiting, and updates the message the moment it's no longer
+  `open`. A `matched` status caught this way (instead of via the socket,
+  which should almost always get there first -- same event-loop hop as
+  the `POST` that caused it) has no counterpart id to fetch a reveal with:
+  `GET /requests/{id}` deliberately never hands out `matched_with` to
+  anyone but the matched counterpart themselves (`app/router.py`'s
+  `get_request()`, the privacy fix several tasks back), so that case
+  falls back to asking for a reload -- the same honest fallback
+  `fetchReveal()` already uses when every retry of the real reveal fetch
+  fails (task 65). Factored the actual match-rendering code out into its
+  own `renderMatch()` so both the socket handler and the poll loop share
+  it, with a `settled` flag so the poll loop stops once anything (a real
+  match, a cancel, an expiry) has already resolved the page, and so it can
+  never clobber a real match render with the generic "reload" fallback if
+  it happens to fire in that same window.
+- Re-ran the exact cancellation and expiry reproductions above against the
+  fixed code: both now update the open tab's own message within one poll
+  interval, with no reload. Separately re-ran an ordinary two-rider match
+  through the same live script to confirm the common, already-working
+  path is unaffected -- the websocket still delivers the match and renders
+  the reveal immediately, not delayed by the new 5-second poll.
+- No backend change -- this is a pure `app/static/live.js` fix; nothing
+  about `GET /requests/{id}`'s existing shape needed to change for this.
+  Full backend suite (`pytest`, 251 tests) reruns clean, unchanged by this
+  fix, since nothing here touches `app/*.py`.
+
+### 72. Stop POST /requests from blocking every other request and every match on the one event loop while its own DB write is slow
+- Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and
+  both are manual-only, so this morning run went looking for a real bug the
+  same way the last several runs did. Full suite passed clean first
+  (250/250), and I read through essentially the entire backend again before
+  finding this one in `app/router.py`'s `create_request()` -- not a crash,
+  a race over shared mutable state, or a malicious-input edge case like
+  most of the recent entries in this log, but an ordinary-path performance
+  bug that directly undercuts this project's own stated reason for being
+  real-time at all.
+- `create_request()` is `async def` (it has to `await engine.submit()`),
+  but it called `store.add()` -- a synchronous, blocking Postgres write via
+  psycopg2/SQLAlchemy, neither of which is async -- directly, with nothing
+  handing that call off to a thread. Every *other* route in this same file
+  that touches the store (`list_requests`, `get_request`, `cancel_request`,
+  `report_request`) is a plain `def`, which Starlette already dispatches to
+  its own threadpool worker for exactly this reason -- this route was the
+  one place that pattern wasn't followed, and the one place it actually
+  mattered, since it's `async def` and therefore runs straight on this
+  process's one asyncio event loop. That's the same event loop
+  `engine.run_forever()` runs the real-time matching pipeline on (TASKS.md
+  #5) and every open `/matches` WebSocket's own message-forwarding loop
+  runs on (`stream_matches()`, same file) -- so a slow-but-entirely-
+  ordinary write (a loaded Postgres instance, real network latency,
+  nothing malicious or even unusual under SCOPE.md's actual
+  ~1,000-person-deployment traffic, the literal thing this run is supposed
+  to ship toward) blocked *every other coroutine in the process* for that
+  write's whole duration: no other request could be served, and no match
+  for anyone else could be found or delivered, until it finished.
+- Confirmed this was real, not theoretical, with a live script before
+  writing any fix: monkeypatched `RequestStore.add()` to sleep for 1.5s on
+  one specific POST, then -- 0.3s into that sleep, issued from the same
+  process's event loop via a second connection -- posted two other,
+  perfectly ordinary and mutually compatible requests. Those two didn't
+  even start being handled until the full 1.5s blocking call finished:
+  the calling coroutine's own `await asyncio.sleep(0.3)` (running
+  concurrently, on the same loop, doing nothing related to the slow
+  request at all) didn't come back until 1.5s had passed, not 0.3s --
+  direct proof the whole loop was frozen, not just the one slow request.
+  Directly contradicts docs/MATCHING_ALGORITHM.md's own stated point of
+  this pipeline ("this is the detail that proves 'real-time,' not
+  polling").
+- Fix: wrapped the `store.add()` call in `asyncio.to_thread()` instead of
+  calling it directly -- the same "hand blocking I/O to a thread instead of
+  the event loop" treatment Starlette already gives every sync `def` route
+  in this file for free, just applied explicitly here since this one route
+  has to stay `async def` for the `engine.submit()` call right after it.
+  No other change: the write itself, its ordering relative to
+  `engine.submit()`, and the response shape are all untouched.
+- Tests: `tests/test_requests_api.py` adds
+  `test_create_request_does_not_block_the_event_loop_while_store_add_is_slow`,
+  the real reproduction above, run directly against the real ASGI app (via
+  `httpx.AsyncClient`/`ASGITransport` and the app's own lifespan, not just
+  calling `create_request()` in isolation, since the bug is specifically
+  about one route's blocking call starving every other coroutine sharing
+  the same loop). Asserts the *timing signal* that actually distinguishes
+  "the loop stayed responsive" from "this call froze it" -- how long the
+  test's own unrelated `asyncio.sleep(0.3)` concurrently in flight on the
+  same loop actually took to return -- not just how long the two fast
+  requests took once the loop was free again, which (confirmed by first
+  getting this test wrong) stays fast either way, since by the time the
+  thread is freed at all, the slow write has usually already finished too.
+  Ran it against the pre-fix code first (temporarily stashing just
+  `app/router.py`) to confirm it actually fails there -- the sleep came
+  back ~1.5s in, not ~0.3s, not just that it passes now. Ran it five times
+  in a row post-fix to confirm it isn't flaky. Full suite: 251 tests, up
+  from 250, all green.
 
 ### 71. Reject a rider_id/contact/report-reason made only of control characters, not just Cf-category invisible ones
 - Not a numbered "Up next" item -- "Up next" only has tasks 13/19 on it and

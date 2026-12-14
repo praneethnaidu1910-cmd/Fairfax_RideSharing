@@ -177,7 +177,10 @@ def test_rate_limit_keeps_concurrent_callers_spaced_out_too():
 
     call_times.sort()
     gaps = [b - a for a, b in zip(call_times, call_times[1:])]
-    assert all(gap >= test_min for gap in gaps)
+    # time.monotonic() only ticks every ~15.6ms on Windows, so a full wait can
+    # measure up to one tick short. Without the lock the gaps are near zero.
+    tick = time.get_clock_info("monotonic").resolution
+    assert all(gap >= test_min - tick for gap in gaps), gaps
 
 
 @patch("app.router.geocode_place")
