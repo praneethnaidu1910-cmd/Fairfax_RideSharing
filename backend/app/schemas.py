@@ -51,6 +51,10 @@ class RequestStatus(str, Enum):
     OPEN = "open"
     MATCHED = "matched"
     EXPIRED = "expired"
+    # Poster-initiated withdrawal (TASKS.md #15) -- distinct from EXPIRED,
+    # which is time-based and computed, never stored. CANCELLED is written
+    # once, directly, by POST /requests/{id}/cancel.
+    CANCELLED = "cancelled"
 
 
 class RideRequest(BaseModel):
@@ -70,6 +74,17 @@ class RideRequest(BaseModel):
     # other request this one is allowed to reveal precise location/contact
     # to (TASKS.md #7) -- None until matched.
     matched_with: Optional[UUID] = None
+    # When `status` last moved away from OPEN (set by MatchingEngine on a
+    # match, by POST /requests/{id}/cancel on a cancel). None for a request
+    # that's still open -- app/retention.py's terminal_at() is what turns
+    # this (plus EXPIRED's own computed timestamp) into "when did this
+    # become retention-eligible" (TASKS.md #17).
+    status_changed_at: Optional[datetime] = None
+    # Set once app/store.py's RequestStore.anonymize_stale() has overwritten
+    # this request's precise location/contact (TASKS.md #17) -- None means
+    # "not anonymized yet," and a request already anonymized is skipped on
+    # every later run rather than re-processed.
+    anonymized_at: Optional[datetime] = None
 
 
 class MatchGroup(BaseModel):
@@ -90,6 +105,30 @@ class RideRequestCreate(BaseModel):
     schedule: Union[OneOffSchedule, RecurringSchedule]
     seats_needed: int = Field(default=1, ge=1)
     contact: str
+
+
+class AbuseReportCreate(BaseModel):
+    """POST /requests/{id}/report body (TASKS.md #16) -- a rider flagging a
+    problem with a specific request/counterpart. `reporter_request_id` is
+    optional: the same no-login "proof of involvement" as
+    `viewer_request_id` elsewhere, but someone just browsing the public
+    list without ever posting a request of their own can still report
+    something they saw."""
+
+    reason: str = Field(min_length=1)
+    reporter_request_id: Optional[UUID] = None
+
+
+class AbuseReport(BaseModel):
+    """Stored shape (app/reports.py) -- never serialized into any response;
+    this table backs no public read path at all (TASKS.md #16: "visible
+    nowhere publicly")."""
+
+    id: UUID = Field(default_factory=uuid4)
+    reported_request_id: UUID
+    reporter_request_id: Optional[UUID] = None
+    reason: str = Field(min_length=1)
+    created_at: datetime = Field(default_factory=datetime.utcnow)
 
 
 class RideRequestPublic(BaseModel):

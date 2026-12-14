@@ -13,6 +13,7 @@ plus incremental matching (#5) below.
 """
 
 import asyncio
+from datetime import datetime
 from typing import TYPE_CHECKING, Optional
 from uuid import UUID
 
@@ -22,8 +23,10 @@ from app.matching.scoring import (
     compatibility_score,
     directional_score,
     expand_schedule,
+    explain_match,
+    is_expired,
 )
-from app.schemas import MatchGroup, RequestStatus, RideRequest
+from app.schemas import MatchGroup, OneOffSchedule, RequestStatus, RideRequest
 
 if TYPE_CHECKING:
     from app.store import RequestStore
@@ -79,11 +82,17 @@ class MatchingEngine:
         for each request wins, and both requests drop out of consideration
         for the rest of this pass. Flips both requests' `status` to
         `matched` in place -- the only place a batch run does that."""
-        open_requests = [r for r in requests if r.status == RequestStatus.OPEN]
+        # A still-OPEN request whose one-off window has already passed
+        # (TASKS.md #14, scoring.is_expired) is unmatchable -- it displays
+        # as `expired` (app/privacy.py's to_public()) and shouldn't win a
+        # slot a still-live request could use.
+        open_requests = [
+            r for r in requests if r.status == RequestStatus.OPEN and not is_expired(r)
+        ]
         by_id = {r.id: r for r in open_requests}
         candidates = candidate_groups(open_requests)
 
-        scored_pairs: list[tuple[float, UUID, UUID]] = []
+        scored_pairs: list[tuple[float, UUID, UUID, OneOffSchedule, OneOffSchedule]] = []
         seen_pairs: set[frozenset[UUID]] = set()
         for request in open_requests:
             windows_a = expand_schedule(request.schedule)
@@ -99,26 +108,38 @@ class MatchingEngine:
                     continue
 
                 windows_b = expand_schedule(candidate.schedule)
-                best_score = max(
-                    compatibility_score(request, candidate, window_a, window_b)
-                    for window_a in windows_a
-                    for window_b in windows_b
+                # Track which window pair actually produced the best score,
+                # not just the score itself -- explain_match() below needs
+                # the real overlapping windows, not an arbitrary one.
+                best_score, best_window_a, best_window_b = None, None, None
+                for window_a in windows_a:
+                    for window_b in windows_b:
+                        score = compatibility_score(request, candidate, window_a, window_b)
+                        if best_score is None or score > best_score:
+                            best_score, best_window_a, best_window_b = score, window_a, window_b
+                scored_pairs.append(
+                    (best_score, request.id, candidate.id, best_window_a, best_window_b)
                 )
-                scored_pairs.append((best_score, request.id, candidate.id))
 
         scored_pairs.sort(key=lambda scored: scored[0], reverse=True)
 
         matched_ids: set[UUID] = set()
         matches: list[MatchGroup] = []
-        for score, a_id, b_id in scored_pairs:
+        for score, a_id, b_id, window_a, window_b in scored_pairs:
             if a_id in matched_ids or b_id in matched_ids:
                 continue
             matched_ids.add(a_id)
             matched_ids.add(b_id)
+            matched_at = datetime.utcnow()
             by_id[a_id].status = RequestStatus.MATCHED
             by_id[b_id].status = RequestStatus.MATCHED
             by_id[a_id].matched_with = b_id
             by_id[b_id].matched_with = a_id
+            # TASKS.md #17 needs to know *when* a request became
+            # unmatchable, not just that it did -- this is what
+            # app.retention.terminal_at() reads for a MATCHED request.
+            by_id[a_id].status_changed_at = matched_at
+            by_id[b_id].status_changed_at = matched_at
             if self._store is not None:
                 self._store.save(by_id[a_id])
                 self._store.save(by_id[b_id])
@@ -126,7 +147,7 @@ class MatchingEngine:
                 MatchGroup(
                     request_ids=[a_id, b_id],
                     score=score,
-                    reason="shared corridor, overlapping window, capacity fits",
+                    reason=explain_match(by_id[a_id], by_id[b_id], window_a, window_b),
                 )
             )
         return matches
@@ -146,7 +167,11 @@ class MatchingEngine:
         self._unmatched; otherwise `request` joins the pool for future
         calls to match against.
         """
-        if request.status != RequestStatus.OPEN:
+        # Same expiry gate as match_batch(): an already-expired request
+        # (TASKS.md #14) never joins the pool or wins a match, and an
+        # existing pool member that's since expired while waiting is
+        # skipped as a candidate rather than matched against.
+        if request.status != RequestStatus.OPEN or is_expired(request):
             return []
 
         origin_index, destination_index = build_indexes(self._unmatched)
@@ -155,28 +180,34 @@ class MatchingEngine:
 
         best_score: Optional[float] = None
         best_candidate: Optional[RideRequest] = None
+        best_window_new: Optional[OneOffSchedule] = None
+        best_window_existing: Optional[OneOffSchedule] = None
         for candidate in candidates:
+            if is_expired(candidate):
+                continue
             if not capacity_fits(request, candidate, self.vehicle_capacity):
                 continue
             if directional_score(request, candidate) < MIN_DIRECTIONAL_SCORE:
                 continue
             windows_existing = expand_schedule(candidate.schedule)
-            score = max(
-                compatibility_score(request, candidate, window_a, window_b)
-                for window_a in windows_new
-                for window_b in windows_existing
-            )
-            if best_score is None or score > best_score:
-                best_score, best_candidate = score, candidate
+            for window_a in windows_new:
+                for window_b in windows_existing:
+                    score = compatibility_score(request, candidate, window_a, window_b)
+                    if best_score is None or score > best_score:
+                        best_score, best_candidate = score, candidate
+                        best_window_new, best_window_existing = window_a, window_b
 
         if best_candidate is None:
             self._unmatched.append(request)
             return []
 
+        matched_at = datetime.utcnow()
         request.status = RequestStatus.MATCHED
         best_candidate.status = RequestStatus.MATCHED
         request.matched_with = best_candidate.id
         best_candidate.matched_with = request.id
+        request.status_changed_at = matched_at
+        best_candidate.status_changed_at = matched_at
         if self._store is not None:
             self._store.save(request)
             self._store.save(best_candidate)
@@ -185,7 +216,7 @@ class MatchingEngine:
             MatchGroup(
                 request_ids=[request.id, best_candidate.id],
                 score=best_score,
-                reason="shared corridor, overlapping window, capacity fits",
+                reason=explain_match(request, best_candidate, best_window_new, best_window_existing),
             )
         ]
 
@@ -193,6 +224,16 @@ class MatchingEngine:
         """Queue-side entry point for a request arriving in real time --
         puts it on `incoming` for run_forever() to pick up."""
         await self.incoming.put(request)
+
+    def remove_from_pool(self, request_id: UUID) -> None:
+        """Drops `request_id` from self._unmatched if it's sitting there
+        (TASKS.md #15's cancel path): store.get() hands the cancel endpoint
+        a fresh RideRequest instance built from the DB row, not the same
+        object this pool holds, so flipping that fresh copy's status alone
+        wouldn't stop a still-pooled request from winning a future match --
+        this is what actually does. A no-op if the request was never
+        pooled (already matched, or still sitting in `incoming`)."""
+        self._unmatched = [r for r in self._unmatched if r.id != request_id]
 
     def subscribe(self) -> "asyncio.Queue[MatchGroup]":
         """Registers a new queue that receives a copy of every future match

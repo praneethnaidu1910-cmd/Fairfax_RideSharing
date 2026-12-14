@@ -48,9 +48,256 @@ that works" to "something a real person can actually open and use."
 - **Acceptance**: the app is reachable at a real URL from a phone or
   laptop that isn't the machine running it.
 
+### 19. Legal research memo: ride-cost-splitting vs. carpooling in Virginia (manual/research only -- not for automated code-writing runs)
+- SCOPE.md names this open question explicitly and says it's "worth
+  actually researching before this goes live... not something to
+  resolve by assumption in this file." This is a legal-risk judgment
+  call, not a coding task -- flagging it the same way task 13 is
+  flagged, so an automated run doesn't try to resolve it by writing code
+  or asserting a legal conclusion on my behalf.
+- **Acceptance**: this is mine to look into by hand (with a real
+  lawyer's input if it comes to that), not something a scheduled run
+  should check off.
+
 ## Done
 
-### 12. Minimal frontend — live matches + reveal (`c04feed`)
+### 20. Make match explanations real, not a canned string (`ce600a1`)
+- SCOPE.md's MVP item 6 says "for any match, the engine can state why --
+  shared corridor, time overlap, capacity fit," but `MatchGroup.reason` was
+  literally the same hardcoded sentence ("shared corridor, overlapping
+  window, capacity fits") for every match `match_batch()`/
+  `on_new_request()` ever produced -- it couldn't actually state why *this*
+  pair matched versus any other, it just always said the same thing.
+  Wasn't a numbered "Up next" item -- found it while reading through the
+  matching engine this run, and it's a pure engineering fix against an
+  already-decided requirement, not a product/design call, so I just closed
+  it instead of only noting it for later.
+- `app/matching/scoring.py`'s new `explain_match(a, b, window_a, window_b)`
+  builds the explanation from the same numbers `compatibility_score()`
+  already weighs -- origin/destination distance in miles, bearing
+  difference in degrees, and the actual overlap in minutes between the two
+  specific windows that produced the winning score -- so two different
+  matches now read differently instead of printing the same sentence.
+- Both `match_batch()` and `on_new_request()` (`app/matching/engine.py`)
+  needed to start tracking *which* window pair actually produced the best
+  score, not just the score itself (previously thrown away inside a `max()`
+  generator expression) -- `explain_match()` needs the real overlapping
+  windows to report a real overlap, not an arbitrary one.
+- Tests (`tests/test_scoring.py`): `explain_match()` on the known-good
+  rider-1/rider-7 pair actually names real distance/bearing/overlap/
+  capacity language, and differs from the same call on a known-far pair
+  (rider-1/rider-6) -- proving it's not still a canned string with extra
+  words tacked on. `tests/test_engine.py`'s new test asserts the same thing
+  at the `MatchGroup.reason` level `match_batch()` actually returns.
+
+### 18. Deployment prep (the non-account parts of task 13) (`f8eb96d`)
+- Task 13 itself is still off-limits to automated runs (hosting account,
+  billing), but the app wasn't deploy-ready independent of that either --
+  closing the gap the rule at the top of this file names: no health-check
+  endpoint, no container image, and CORS/production config was whatever
+  FastAPI's defaults happened to be.
+- `GET /healthz` (`app/main.py`) actually runs `SELECT 1` against
+  `request.app.state.session_factory` -- 200 when Postgres answers, 503
+  when it doesn't -- instead of just confirming the process is up, which
+  is what a hosting platform's health/readiness probe actually needs to
+  know before routing traffic to a container. Reads `request.app`, not
+  the module-level `app` global, so it's correct regardless of which app
+  instance served the request (caught this the hard way via my own
+  `test_cors.py`'s `importlib.reload` -- the old closure-over-the-global
+  version silently started reading a *different* app's state once the
+  module got reloaded).
+- Replaced the old bare `GET /health` with this -- nothing else in the
+  codebase or tests referenced that route, so there was no reason to keep
+  both.
+- `CORSMiddleware` (`app/main.py`) is now wired explicitly, controlled by
+  a new `ALLOWED_ORIGINS` env var (`parse_allowed_origins()`,
+  comma-separated). Unset -- the default, same as running locally -- adds
+  no CORS middleware at all, same restrictive posture as before this
+  task, just now a deliberate, documented choice instead of an unexamined
+  default. FastAPI's own `debug` flag already defaults to `False` and
+  nothing turns it on, so "debug off" needed documenting, not code.
+- `backend/Dockerfile` builds the app and runs `alembic upgrade head`
+  (no-op if already current) before starting `uvicorn --host 0.0.0.0`
+  with no `--reload`, against whatever `DATABASE_URL`/`ALLOWED_ORIGINS`
+  the container's given at run time -- never baked into the image.
+  **Not yet verified by an actual `docker build`/`docker run`** -- this
+  sandbox's Docker daemon can't be started here (no permission to run one
+  inside this container, confirmed via `service docker start` and `docker
+  info`), the same kind of real-environment limitation TASKS.md #10's
+  geocoding and #12's browser checks already ran into. Worth a real build
+  by hand on a machine with a working Docker daemon before trusting the
+  image is actually correct, not just plausible-looking.
+- New root README "Deploying" section documents all of the above
+  (healthz, Dockerfile usage, `ALLOWED_ORIGINS`, debug) so task 13 really
+  is just "sign up for hosting and point it at this" once it happens.
+- Tests (`tests/test_health.py`, `tests/test_cors.py`): `/healthz` 200 on
+  a real reachable test database and 503 when `session_factory` is
+  swapped for one that raises; `parse_allowed_origins()` covered directly
+  (empty/unset, one origin, several with stray whitespace); CORS
+  middleware actually absent with `ALLOWED_ORIGINS` unset and actually
+  restricting to the configured origin (via `importlib.reload`, since the
+  middleware is wired once at import time from the env var) when it's
+  set -- an unlisted `Origin` gets no
+  `access-control-allow-origin` header back.
+
+### 17. Data retention pass for matched/cancelled/expired requests (`e62270a`)
+- SCOPE.md flags "real data protection for real location data" as a real
+  requirement -- a matched, cancelled, or expired request's precise
+  location and contact info used to just sit in Postgres forever with no
+  cleanup. Decided on `RETENTION_DAYS = 30` (`app/retention.py`) -- SCOPE.md
+  doesn't name a specific number, so this is my own reasonable
+  data-minimization default, worth revisiting if a real policy is ever
+  set.
+- `app/retention.py`'s `terminal_at()` is the one place that decides *when*
+  a request became retention-eligible: for `matched`/`cancelled` it's the
+  new `status_changed_at` field (`app/schemas.py`, written by
+  `MatchingEngine` on a match and by `POST /requests/{id}/cancel` on a
+  cancel); for a still-`open`-but-expired one-off request (TASKS.md #14),
+  it's that window's own `latest_departure` -- a `RecurringSchedule` never
+  reaches this path since `is_expired()` already always returns `False`
+  for one, matching docs/MATCHING_ALGORITHM.md's existing lifecycle
+  write-up (now updated to mention this pass). `is_due_for_anonymization()`
+  is just "has `RETENTION_DAYS` passed since then, and not already done."
+- The actual mutation is `RequestStore.anonymize_stale()` (`app/store.py`):
+  overwrites a due row's precise origin/destination with its own
+  neighborhood-level H3 cell center (`app/geo.py`'s new `cell_center()` --
+  same granularity every other user already sees pre-match, so this is
+  genuinely "anonymized," not just hidden) and `contact` with an empty
+  string, then stamps a new `anonymized_at` so a later run skips it
+  instead of reprocessing. Only scans not-yet-anonymized rows, so repeated
+  calls stay cheap.
+- Deliberately didn't wire this to any in-app scheduler -- there's no
+  cron/background-job infra in this app on purpose (TASKS.md #14's own
+  reasoning), but unlike expiry, retention has to mutate stored rows, not
+  just compute a display value at read time, so it needs a real external
+  trigger. `scripts/anonymize_stale_requests.py` is that trigger -- run it
+  by hand or from an external cron once deployed (TASKS.md #13/#18);
+  documented in the root README's new "Data retention" section.
+- Tests (`tests/test_retention.py`): `terminal_at()`/`is_due_for_
+  anonymization()` covered directly (still-open/unexpired -> not due,
+  matched/cancelled past the window -> due, matched not yet past the
+  window -> not due, already-anonymized -> never due again). Then the
+  real acceptance check against Postgres: a long-matched request's row
+  actually gets its contact wiped and its precise point replaced (still
+  the same coarse cell, just not the original lat/lng) after
+  `anonymize_stale()` runs; a recently-matched or still-open request is
+  left untouched; and running it twice is idempotent (second run
+  anonymizes nothing new, keeps the original `anonymized_at`).
+
+### 16. Minimal abuse/harassment reporting (`e439520`)
+- SCOPE.md's "part that isn't just an engineering decision" names "some
+  way to handle harassment/abuse reports" as needed before this goes live
+  to real people -- nothing existed for this before this task.
+- `POST /requests/{id}/report` (`app/router.py`) takes a `reason` (and an
+  optional `reporter_request_id` -- the same no-login "proof of
+  involvement" `viewer_request_id` already stands in for elsewhere,
+  optional since someone just browsing the public list without ever
+  posting a request of their own can still see something worth
+  reporting). 404s if the reported request doesn't exist; 422s on an
+  empty reason via Pydantic's `min_length=1` rather than silently storing
+  a blank one.
+- Own table (`abuse_reports`, `migrations/versions/0002_abuse_reports.py`),
+  own store (`app/reports.py`'s `ReportStore`, mirroring `app/store.py`'s
+  shape but write-only -- `add()` and nothing else), own ORM model
+  (`AbuseReportORM` in `app/models.py`). Deliberately **no** FK to
+  `ride_requests` and no GET route anywhere -- "stored durably, visible
+  nowhere publicly" is this task's whole acceptance bar, not a
+  moderation workflow or admin UI, which this explicitly doesn't build.
+- Tests (`tests/test_reports.py`): `ReportStore.add()` survives a
+  simulated restart the same way `tests/test_store_persistence.py` proves
+  for `RequestStore` (a fresh session factory, not a shared Python
+  object, has to be what returns the row); the HTTP route stores a real
+  row keyed by the reported request's id, records
+  `reporter_request_id` when given; an unknown request id 404s and
+  writes nothing; an empty reason 422s and writes nothing; and a report's
+  reason text never shows up in `GET /requests` or `GET /requests/{id}`'s
+  response body. `tests/conftest.py` now truncates `abuse_reports`
+  alongside `ride_requests` between tests.
+
+### 15. Recurring-request lifecycle: cancel/withdraw + decide "expired" semantics (`ed3cae4`)
+- The decision task 14 left open: I'm going with poster-initiated cancel
+  as the *only* way a recurring request stops being matchable -- it never
+  expires on its own. SCOPE.md never gives a recurring pattern an end
+  date, so "today's occurrence already happened" was never going to mean
+  "the whole standing request is dead" (tomorrow's occurrence hasn't).
+  Per-occurrence expiry isn't something the current schema can even
+  represent without a real redesign -- a recurring request is one
+  `RideRequest`, not one row per weekday occurrence; `expand_schedule()`
+  only materializes occurrences transiently, for scoring. Writing this
+  down for real in docs/MATCHING_ALGORITHM.md's new "Request lifecycle"
+  section instead of leaving it implicit, per this task's own acceptance
+  wording.
+- `POST /requests/{id}/cancel` (`app/router.py`) sets a new
+  `RequestStatus.CANCELLED` (`app/schemas.py`) -- deliberately a distinct
+  value from `EXPIRED`, since one is poster-initiated and stored, the
+  other is time-based and computed, never stored. Works on both schedule
+  shapes -- the endpoint only checks `status == OPEN`, doesn't care which
+  schedule type it's cancelling -- so this also fills the plain gap
+  SCOPE.md's "live status" item implies shouldn't exist: a one-off
+  request had no way to be withdrawn before it matched either.
+- Only an `open` request can be cancelled -- `matched`/`expired`/already-
+  `cancelled` all 409 rather than silently no-op, so a caller can tell a
+  real cancel happened from one that didn't. (A `matched` request already
+  revealed contact info to its counterpart; there's no unmatch flow to
+  build here.)
+- The real reason this needed engine code, not just a status flip:
+  `store.get()` hands the cancel endpoint a *fresh* `RideRequest`
+  instance built from the DB row, not the same Python object sitting in
+  `MatchingEngine._unmatched`'s pool -- flipping the fresh copy's status
+  alone wouldn't stop the still-pooled one from winning a later match.
+  `MatchingEngine.remove_from_pool(request_id)` (`app/matching/engine.py`)
+  is what actually drops it from that pool, called right after the status
+  flip.
+- Tests: `tests/test_engine.py` covers `remove_from_pool()` directly
+  (drops a pooled request by id, no-ops for an id never pooled) and this
+  task's own acceptance wording -- a request removed from the pool can't
+  win a later match that would otherwise have paired it (mirrors the
+  known-good rider-1/rider-7 pair, same as task 14's expiry test).
+  `tests/test_requests_api.py` covers the HTTP surface: a cancelled
+  request reads back `cancelled` and drops out of `GET /requests`'
+  open-only list, 404 on an unknown id, 409 on cancelling twice, and 409
+  on cancelling an already-matched request.
+
+### 14. Live status -- auto-expire past-window one-off requests (`64af644`)
+- SCOPE.md's MVP item 4 ("live status: open / matched / expired... without
+  the poster manually re-posting") named `expired` as a real state back in
+  task 1, and `RequestStatus.EXPIRED` has existed in `app/schemas.py` since
+  then, but nothing ever set it -- a one-off request whose window had
+  fully passed just sat there showing `open` forever. `app/matching/
+  scoring.py`'s new `is_expired(request, now=None)` is the one place that
+  answers "has this window passed," and both read paths use it: `app/
+  privacy.py`'s `to_public()` reports `expired` for a still-OPEN request
+  whose window is behind `now` (computed at read time, not written back to
+  the store -- no cron/background job needed, matching how `app/matching/
+  engine.py` already only cares about the pool it holds in memory), and
+  the engine (`match_batch()`/`on_new_request()`) skips an expired request
+  or candidate rather than matching it, so an unread stale post can't
+  quietly win a match slot a still-live request could use.
+- Deliberately scoped to `OneOffSchedule` only. A `RecurringSchedule` is a
+  standing weekly pattern with no end date SCOPE.md ever specifies -- "the
+  Monday occurrence already happened" doesn't mean the whole recurring
+  request should read as expired, since Tuesday's occurrence hasn't. Left
+  `is_expired()` returning `False` for every recurring request rather than
+  guessing at semantics (does a recurring request ever expire on its own,
+  or only get cancelled by its poster -- and there's no cancel endpoint
+  either). **Decision needed before this is closed for recurring
+  requests**: what "expired" should mean for a standing pattern, and
+  whether a cancel/pause action is the real fix here instead.
+- Tests: `tests/test_scoring.py` covers `is_expired()` directly (past
+  window true, upcoming window false, always false for recurring).
+  `tests/test_engine.py` proves an expired request is excluded from
+  `match_batch()` (never wins the slot the sample dataset's known-good
+  rider-1/rider-7 pair would otherwise fill), and that `on_new_request()`
+  neither matches nor pools an expired incoming request, nor matches
+  against a pool candidate that expired while waiting.
+  `tests/test_requests_api.py`'s new test posts a request with an
+  already-past window and confirms both `POST /requests`' own response and
+  a follow-up `GET /requests/{id}` and `GET /requests` all report
+  `"status": "expired"`, with nothing in the store ever writing that value
+  -- the actual HTTP-level acceptance check for SCOPE.md's "without the
+  poster manually re-posting."
+
+### 12. Minimal frontend — live matches + reveal (`ce2b9bf`)
 - `GET /mine/{request_id}` (`app/web.py`) is the rider's own "waiting for a
   match" page -- lands there straight off `POST /new`'s redirect (changed
   from redirecting to `/browse`, since this page is what needs to know
@@ -94,7 +341,7 @@ that works" to "something a real person can actually open and use."
   to reproduce this by hand are in the root README's new "Web frontend"
   section.
 
-### 11. Minimal frontend — submit + browse (`81827b3`)
+### 11. Minimal frontend — submit + browse (`2b5fac9`)
 - `app/web.py` adds `GET`/`POST /new` (the submission form) and
   `GET /browse` (the open-requests list), served as plain Jinja2 templates
   (`app/templates/`) plus one vanilla-JS file (`app/static/app.js`) --
@@ -129,7 +376,7 @@ that works" to "something a real person can actually open and use."
   `Jinja2Templates` and FastAPI's `Form()` parsing both need them and
   neither came in transitively already.
 
-### 10. Geocoding — informal place names to coordinates (`5e6f523`)
+### 10. Geocoding — informal place names to coordinates (`cce8747`)
 - `app/geocoding.py`'s `geocode_place()` wraps Nominatim's `/search`
   endpoint: a `viewbox` covering every town SCOPE.md names (Fairfax,
   Ashburn, Herndon, Chantilly, Reston, Aldie, Manassas, Sterling, South
@@ -170,7 +417,7 @@ that works" to "something a real person can actually open and use."
   call this fully trustworthy. Steps are in the README's new "Geocoding"
   section.
 
-### 1. Data models + sample dataset (`1329205300f1b225c1393eb17fbc848dca0e1861`)
+### 1. Data models + sample dataset (`46966dd`)
 - `RideRequest` now has a `schedule: OneOffSchedule | RecurringSchedule`
   union (one or the other, never both), `status` (open/matched/expired,
   default open), and a required `contact` field. `Location.coarse_cell()`
@@ -183,7 +430,7 @@ that works" to "something a real person can actually open and use."
 - Excluding `contact` from pre-match API responses is left to task 6
   (response-shaping), per that task's own acceptance criteria.
 
-### 2. Spatial bucketing (`66bdb57736584d7cfe3e6c2b394490ad5031558e`)
+### 2. Spatial bucketing (`9c0670d`)
 - `app/matching/bucketing.py` builds origin/destination H3 cell indexes
   once (`build_indexes()`) and reuses them for every candidate lookup
   (`candidates_for()` / `candidate_groups()`), so this stays a
@@ -202,7 +449,7 @@ that works" to "something a real person can actually open and use."
   directional-scoring job, not bucketing's -- bucketing only prunes on
   distance.
 
-### 3. Compatibility scoring (`cbc6655c5d03e476bad0f70a7154733f9692ef28`)
+### 3. Compatibility scoring (`1158014`)
 - `app/matching/scoring.py` implements the four dimensions from
   docs/MATCHING_ALGORITHM.md: `spatial_score()` and `directional_score()`
   (haversine distance + bearing cosine similarity, both new in
@@ -220,7 +467,7 @@ that works" to "something a real person can actually open and use."
   window) score higher via `compatibility_score()` than rider-1/rider-2
   (opposite direction) -- the known-good-vs-known-bad acceptance test.
 
-### 4. Greedy matching engine (`10a92dd`)
+### 4. Greedy matching engine (`6e36739`)
 - `app/matching/engine.py`'s `MatchingEngine.match_batch()` scores every
   bucketed candidate pair once (bucketing #2 + scoring #3), sorts
   descending, and assigns greedily with no backtracking, per the design
@@ -243,7 +490,7 @@ that works" to "something a real person can actually open and use."
 - A successful match flips both requests' `status` to `matched` in place;
   everything else stays `open` (verified against the full sample dataset).
 
-### 5. Incremental matching + in-process pub/sub (`7f8cb1f`)
+### 5. Incremental matching + in-process pub/sub (`f236525`)
 - `MatchingEngine.on_new_request()` is match_batch()'s incremental sibling:
   it builds bucketing indexes over just `self._unmatched` (the running
   pool, not every open request) and scores `request` only against its own
@@ -265,7 +512,7 @@ that works" to "something a real person can actually open and use."
   (`on_new_request` called twice, matching on the second call); and an
   `asyncio`-driven test exercising `submit()`/`run_forever()` end to end.
 
-### 6. Structured intake + privacy-safe read API (`4e645ef`)
+### 6. Structured intake + privacy-safe read API (`b22259a`)
 - `app/router.py` adds `POST /requests` (structured `RideRequestCreate`
   body, no free text -- task 1's form fields directly) and `GET /requests`
   (coarse area + fuzzed window only). `WS /matches` streams each
@@ -304,7 +551,7 @@ that works" to "something a real person can actually open and use."
   just in the return value of some function. Manual curl/websocket smoke
   test documented in the root README.
 
-### 7. Post-match reveal (`0258de7`)
+### 7. Post-match reveal (`bee4d17`)
 - `RideRequest` gets a new `matched_with: Optional[UUID]` field, set by
   `MatchingEngine` (both `match_batch()` and `on_new_request()`) right
   alongside the existing `status = MATCHED` flip -- so a matched pair's
@@ -328,7 +575,7 @@ that works" to "something a real person can actually open and use."
   the redacted view, an unmatched request's own `GET` is redacted too, and
   an unknown id 404s.
 
-### 8. Simulator + minimal live view (`8188ce5`)
+### 8. Simulator + minimal live view (`033f6cf`)
 - `backend/simulate.py` replays `app/sample_data.py`'s `SAMPLE_REQUESTS`
   against a *running* server (`POST /requests`, staggered across a
   compressed `--seconds` window, default 15s) while a second `asyncio`
@@ -359,7 +606,7 @@ that works" to "something a real person can actually open and use."
   `simulate.py` imports it directly rather than relying on it coming along
   transitively through `uvicorn[standard]`.
 
-### 9. Persistence: PostgreSQL-backed request store (`f296292`)
+### 9. Persistence: PostgreSQL-backed request store (`7f26a0d`)
 - `app/store.py`'s `RequestStore` is now Postgres-backed: `app/models.py`
   has the SQLAlchemy `RideRequestORM` table, `app/db.py`'s
   `make_session_factory()` builds a session factory from `DATABASE_URL`

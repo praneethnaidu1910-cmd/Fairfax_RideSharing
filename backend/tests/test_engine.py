@@ -39,6 +39,21 @@ def test_match_batch_updates_status_of_matched_requests_only():
         assert request.status == expected
 
 
+def test_match_batch_match_reason_is_real_not_a_canned_string():
+    # SCOPE.md MVP item 6: the engine has to actually state why a given
+    # pair matched, not print the same sentence for every match.
+    requests = _sample_copy()
+    rider_1_id = requests[0].id
+    rider_7_id = requests[6].id
+
+    matches = MatchingEngine().match_batch(requests)
+
+    match = next(m for m in matches if set(m.request_ids) == {rider_1_id, rider_7_id})
+    assert "mi apart" in match.reason
+    assert "min window overlap" in match.reason
+    assert "capacity fits" in match.reason
+
+
 def test_match_batch_produces_no_capacity_violations():
     requests = _sample_copy()
     by_id = {r.id: r for r in requests}
@@ -86,6 +101,97 @@ def test_match_batch_excludes_opposite_direction_pair():
     assert matches == []
     assert request_a.status == RequestStatus.OPEN
     assert request_b.status == RequestStatus.OPEN
+
+
+def test_match_batch_skips_an_expired_open_request():
+    # rider-1/rider-7 are the known-good pair (test_match_batch_matches_
+    # close_same_direction_pair above); backdating rider-1's window into
+    # the past should pull it out of matching entirely (TASKS.md #14)
+    # rather than letting it win the slot a still-live request could use.
+    requests = _sample_copy()
+    rider_1 = requests[0]
+    rider_7_id = requests[6].id
+    now = datetime.utcnow()
+    rider_1.schedule = OneOffSchedule(
+        earliest_departure=now - timedelta(hours=2), latest_departure=now - timedelta(hours=1)
+    )
+
+    matches = MatchingEngine().match_batch(requests)
+
+    matched_ids = {rid for m in matches for rid in m.request_ids}
+    assert rider_1.id not in matched_ids
+    assert rider_7_id not in matched_ids
+    assert rider_1.status == RequestStatus.OPEN  # never flipped, just excluded
+
+
+def test_on_new_request_does_not_match_or_pool_an_expired_incoming_request():
+    engine = MatchingEngine()
+    by_rider = {r.rider_id: r for r in _sample_copy()}
+    rider_1 = by_rider["rider-1"]
+    now = datetime.utcnow()
+    rider_1.schedule = OneOffSchedule(
+        earliest_departure=now - timedelta(hours=2), latest_departure=now - timedelta(hours=1)
+    )
+
+    matches = engine.on_new_request(rider_1)
+
+    assert matches == []
+    assert rider_1 not in engine._unmatched
+
+
+def test_on_new_request_skips_a_candidate_that_expired_while_pooled():
+    engine = MatchingEngine()
+    by_rider = {r.rider_id: r for r in _sample_copy()}
+    rider_1 = by_rider["rider-1"]
+    now = datetime.utcnow()
+    rider_1.schedule = OneOffSchedule(
+        earliest_departure=now - timedelta(hours=2), latest_departure=now - timedelta(hours=1)
+    )
+    engine._unmatched.append(rider_1)
+
+    matches = engine.on_new_request(by_rider["rider-7"])
+
+    assert matches == []
+    assert by_rider["rider-7"] in engine._unmatched
+    assert rider_1.status == RequestStatus.OPEN
+
+
+def test_remove_from_pool_drops_a_pooled_request_by_id():
+    engine = MatchingEngine()
+    by_rider = {r.rider_id: r for r in _sample_copy()}
+    engine._unmatched.append(by_rider["rider-1"])
+
+    engine.remove_from_pool(by_rider["rider-1"].id)
+
+    assert engine._unmatched == []
+
+
+def test_remove_from_pool_is_a_noop_for_an_id_never_pooled():
+    engine = MatchingEngine()
+    by_rider = {r.rider_id: r for r in _sample_copy()}
+    engine._unmatched.append(by_rider["rider-1"])
+
+    engine.remove_from_pool(by_rider["rider-7"].id)  # never pooled
+
+    assert engine._unmatched == [by_rider["rider-1"]]
+
+
+def test_a_cancelled_pooled_request_cannot_win_a_later_match_slot():
+    # TASKS.md #15's own acceptance wording: prove a cancelled request
+    # can't win a match slot. remove_from_pool() is what POST
+    # /requests/{id}/cancel calls -- rider-1 sitting in the pool,
+    # "cancelled" (removed), then rider-7 arrives and would have matched
+    # rider-1 (the known-good pair) but now has nothing to match.
+    engine = MatchingEngine()
+    by_rider = {r.rider_id: r for r in _sample_copy()}
+    engine._unmatched.append(by_rider["rider-1"])
+
+    engine.remove_from_pool(by_rider["rider-1"].id)
+    matches = engine.on_new_request(by_rider["rider-7"])
+
+    assert matches == []
+    assert by_rider["rider-7"] in engine._unmatched
+    assert by_rider["rider-1"].status == RequestStatus.OPEN  # never touched by remove_from_pool
 
 
 def test_on_new_request_matches_close_pair_scoring_only_bucketed_candidates(monkeypatch):
