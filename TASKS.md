@@ -4,8 +4,12 @@ Rules for how this file is used (read this before running any task, human or
 scheduled agent):
 
 - Work **one task at a time**, top to bottom, unless told otherwise.
-- Every task branches off `main` into `nightly` (or continues on it),
-  never commits to `main` directly.
+- Work is now driven by `docs/BUILD_PLAN.md`. One phase is one branch,
+  `feat/phase-N-short-name`, and one pull request that I review and merge
+  by hand. Automated runs never commit to or push `main` or `nightly`.
+  A new phase branch starts from the previous phase's branch tip, or from
+  `origin/main` once that branch has been merged. Phase 0 starts from
+  `origin/nightly`.
 - A task is only "done" when its acceptance criteria pass — run the tests,
   don't just write code and stop.
 - If a task turns out to be bigger than it looks, stop, commit what works,
@@ -20,8 +24,21 @@ scheduled agent):
   hard ceiling, not a target to hit regardless of readiness — 0 or 1
   commits in a run because nothing else was safely done yet is fine, not
   a shortfall.
-- I merge `nightly` into `main` myself, by hand, after I've reviewed it —
-  automated runs never do this.
+- I merge each phase's pull request into `main` myself, by hand, after
+  I've reviewed it — automated runs never do this.
+- **No more self-assigned bug hunts.** Tasks 21 to 85 were mostly the
+  runs looking for edge-case bugs in the backend after the listed work ran
+  out. That's done. If a run notices another one, it adds a line to
+  `docs/KNOWN_ISSUES.md` instead of fixing it, unless the bug breaks the
+  current phase or turns a test red.
+- Anything a sandbox can't run (Docker, kind, Terraform, browsers for
+  Playwright or Lighthouse) still gets written carefully. Run what does
+  work, and write under the task which acceptance checks were **not** run
+  here and who has to run them. Never mark those parts verified, and never
+  write a measured number that wasn't measured. Every real number goes in
+  `docs/RESULTS.md` with its date and the exact command.
+- Anything I have to do by hand goes under a "Needs you" heading in the
+  task, so I can find it quickly.
 - **Anything requiring a real account, billing, or a secret only I have
   (hosting signup, a database connection string, an API key) is off
   limits to automated runs, no exceptions** — task 13 below is explicitly
@@ -33,11 +50,89 @@ Phase 2 items (multi-region, payments, SMS/OTP identity, moderation
 tooling) are intentionally not listed here — see SCOPE.md's "Phase 2"
 section. Don't pull them forward without an explicit scope conversation.
 
-The original 8-task backlog (matching engine + API) is done -- see
-"Done" below. What's up next is what it takes to get from "backend
-that works" to "something a real person can actually open and use."
+The original backlog (matching engine, API, Postgres, geocoding, simple
+Jinja pages, cancel, reports, retention, a basic Dockerfile) is done -- see
+"Done" below. Where things stand as of 2026-12-15, measured: 264 passing
+tests, about 3,500 lines of backend code, about 580 lines of Jinja and
+JavaScript for the pages, one basic backend Dockerfile, and no CI, no
+frontend build, no Compose file, no Terraform. (`docs/BUILD_PLAN.md`
+quotes 226 tests; that number is out of date.) What's up next is the
+plan: CI, a React frontend, containers, multi-replica live matching,
+Kubernetes, AWS, and a deploy pipeline.
 
 ## Up next
+
+### 86. Phase 0: repo hygiene and backend CI
+- Do the Phase 0 section of `docs/BUILD_PLAN.md`: a README that matches
+  reality, `.github/workflows/backend.yml` (Python 3.11, Postgres 16
+  service, `alembic upgrade head`, `pytest` with coverage), ruff, gitleaks,
+  and a `Makefile`.
+- **Acceptance**: CI is green on the pull request with every test passing
+  and coverage written to `docs/RESULTS.md`.
+- The README was already rewritten on 2026-12-15 (it no longer says
+  "Scaffolding stage"), so skip that part. Update the test count in it
+  only if CI measures a different number.
+- Needs you: CI only runs on GitHub, so I check the green result myself.
+
+### 87. Phase 1: React + TypeScript frontend
+- Do the Phase 1 section of `docs/BUILD_PLAN.md` (Vite, React 18, strict
+  TypeScript, the six pages, mobile-first, WCAG 2.1 AA, Vitest and
+  Playwright tests, Lighthouse CI). Privacy rules bind the UI too. Remove
+  the Jinja pages in a separate commit once the React pages match them.
+- **Acceptance**: `npm run lint`, `typecheck`, `test` and `build` pass;
+  Playwright passes against the local stack; Lighthouse scores are in
+  `docs/RESULTS.md`.
+
+### 88. Phase 2: containers and the local full stack
+- Do the Phase 2 section of `docs/BUILD_PLAN.md` (multi-stage non-root
+  Dockerfiles, nginx for the frontend, `docker-compose.yml`, a separate
+  migrate service, a Trivy scan in CI).
+- **Acceptance**: `make up` starts the app at `http://localhost` and the
+  Playwright suite passes against it.
+
+### 89. Phase 3: live matching across several replicas
+- Do the Phase 3 section of `docs/BUILD_PLAN.md` (one matcher worker,
+  Postgres LISTEN/NOTIFY fan-out to every API replica, matches delivered
+  only to their two parties). Write `docs/ARCHITECTURE.md` with a Mermaid
+  diagram.
+- **Acceptance**: an integration test with two API instances and one
+  matcher where riders on each instance both get their match, a restart
+  test, and every existing test still green.
+
+### 90. Phase 4: Kubernetes
+- Do the Phase 4 section of `docs/BUILD_PLAN.md` (Kustomize base and local
+  overlay, probes, HPA, PDB, migration Job, a kind cluster in CI).
+- **Acceptance**: the kind job is green in CI.
+
+### 91. Phase 5: AWS infrastructure in Terraform
+- Do the Phase 5 section of `docs/BUILD_PLAN.md`. Write the modules and
+  the CI checks (`fmt`, `validate`, `tflint`, `checkov`, plan comment).
+- **Acceptance**: the plan is clean in CI.
+- Needs you (never attempted by a run): create the AWS account, turn on
+  MFA, set the billing alarm, run the bootstrap, run the first
+  `terraform apply`, and validate the certificate and domain. I also still
+  have to pick hosting Option A or B before this phase starts.
+
+### 92. Phase 6: CI/CD pipeline
+- Do the Phase 6 section of `docs/BUILD_PLAN.md`: `ci.yml`, `deploy.yml`,
+  and Dependabot. Document the branch protection settings I should turn on.
+- **Acceptance**: one full deploy from merge to live URL, with its run
+  linked in `docs/RESULTS.md`.
+- Needs you: create the GitHub Environment with my approval, add the AWS
+  role, and turn on branch protection.
+
+### 93. Phase 7: production hardening and a load test
+- Do the Phase 7 section of `docs/BUILD_PLAN.md` (settings, JSON logs,
+  `/healthz` and `/readyz`, rate limits, security headers, geocode cache,
+  a k6 or Locust load test, `docs/RUNBOOK.md`).
+- **Acceptance**: the load-test numbers are in `docs/RESULTS.md` and no
+  endpoint returns 5xx at the tested load.
+
+### 94. Phase 8: portfolio polish
+- Do the Phase 8 section of `docs/BUILD_PLAN.md`.
+- **Acceptance**: the README has the live URL, screenshots, the diagram,
+  badges and "How to run", and `docs/RESULTS.md` holds every number I
+  put on my resume.
 
 ### 13. Deployment (manual only -- not for automated runs)
 - Get the API, frontend, and database onto a real public URL. This does
@@ -84,6 +179,67 @@ that works" to "something a real person can actually open and use."
   criteria instead of guessing one here.
 
 ## Done
+
+### 85. Stop expand_schedule() from crashing on_new_request() with a bare OverflowError when a one-off rider's date lands within days of date.max
+- Not a numbered "Up next" item -- same story as 83/84: "Up next" only has
+  13/19/82 on it and none are automatable (13/19 manual-only, 82 a decision
+  I still need to make), so this morning run went looking for a real bug
+  again. Had a fork read fresh through the whole Done log plus the backend
+  before touching anything, specifically to avoid re-finding something
+  tasks 1-84 already closed. It came back with this one, and I verified
+  the reproduction myself before writing any fix, same as every other
+  entry in this log.
+- `expand_schedule()` (`app/matching/scoring.py`) does
+  `instance_date = reference_date + timedelta(days=days_ahead)`
+  (`days_ahead` 0-6) with no bound on how close `reference_date` can be to
+  `date.max` (9999-12-31). `OneOffSchedule`'s own validator
+  (`app/schemas.py`) only checks that `earliest_departure`/
+  `latest_departure` are naive and correctly ordered -- same documented
+  gap `app/privacy.py`'s `_shift_datetime()` already works around for the
+  *fuzzing* path (task 50), just unfixed here on the *matching* path.
+  `_instances_for_pair()` (`app/matching/engine.py`) anchors a
+  `RecurringSchedule`'s expansion to a one-off counterpart's own real
+  calendar date (task 64's fix) -- so a one-off rider posting a date
+  within ~6 days of `date.max` hands that exact date straight into this
+  arithmetic as `reference_date`, and some weekday's `days_ahead` pushes
+  the sum past what `date` can represent.
+- Confirmed real with a live engine/store call before writing any fix:
+  pooled a `RecurringSchedule` rider via a real `on_new_request()`, then
+  submitted a second, individually-valid `OneOffSchedule` rider dated
+  `9999-12-29` (passes `OneOffSchedule`'s own checks cleanly -- it never
+  validates range) at a compatible nearby origin/destination. The real
+  engine raised `OverflowError: date value out of range` straight out of
+  `on_new_request()`, before the request ever reached `self._unmatched`.
+  Because `run_forever()`'s own pipeline already wraps this call in
+  `asyncio.to_thread()` + `try/except Exception: logger.exception(...)`
+  (task 25/83), this doesn't take the whole pipeline down -- but it does
+  mean a legitimate-looking `POST /requests` that happens to bucket near a
+  `RecurringSchedule` candidate and land close enough to `date.max` gets a
+  normal `201`, then silently drops out of scoring mid-request: the row
+  sits `status=open` in Postgres forever and can never match anyone, with
+  nothing surfacing that anything went wrong.
+- Fix: same "clamp instead of crash" shape as `_shift_datetime()`'s own
+  fix for task 50 -- wrapped `reference_date + timedelta(days=days_ahead)`
+  in `try/except OverflowError: instance_date = date.max`. Only affects
+  the one weekday/reference_date combination close enough to the range
+  limit to overflow; every other weekday's real computed date is
+  untouched, and `datetime.combine(date.max, ...)` never overflows on its
+  own since `date.max` and `datetime.max` share the same date.
+- Tests: `tests/test_scoring.py` adds
+  `test_expand_schedule_clamps_to_date_max_instead_of_overflowing` (a
+  weekday 3 days ahead of a `reference_date` 2 days before `date.max`,
+  pinning the clamp) and
+  `test_expand_schedule_does_not_clamp_a_weekday_that_does_not_overflow`
+  (same `reference_date`, a weekday that lands exactly on it, pinning that
+  the clamp doesn't fire when it shouldn't). `tests/test_engine.py` adds
+  `test_on_new_request_does_not_crash_scoring_a_one_off_rider_dated_near_date_max`,
+  the real engine-level reproduction above. Ran all three against the
+  pre-fix code first (stashed just `app/matching/scoring.py`) to confirm
+  they fail there -- the two overflow-triggering tests raised the real
+  `OverflowError`, and the non-overflowing boundary test already passed,
+  confirming it wasn't a vacuous assertion -- then confirmed all three
+  pass with the fix. Full suite, run three times in a row: 264 tests, up
+  from 261, all green every time.
 
 ### 84. Stop expand_schedule()'s live "today" path from keeping a recurring rider's own already-elapsed window for today instead of rolling to next week
 - Not a numbered "Up next" item -- "Up next" only has tasks 13/19/82 on it
