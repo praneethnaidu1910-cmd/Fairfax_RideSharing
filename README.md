@@ -1,22 +1,86 @@
-# Ride-Pooling Matching Engine (Demo)
+# Fairfax RideSharing
 
-A local, non-deployed technical demo of a ride-pooling matching engine —
-built to solve a specific, real problem: coordinating shared rides among
-~1,000 people across Fairfax, Ashburn, Herndon, Chantilly, and Reston, VA,
-currently done by scrolling a WhatsApp group and hoping you spot a
-compatible request in time.
+A ride-pooling app built for a real community: about 1,000 students and
+professionals across Fairfax, Ashburn, Herndon, Chantilly, Reston and nearby
+Northern Virginia towns who coordinate shared rides in a WhatsApp group today.
+In that group, people repost the same request every night, bump it with "still
+looking", and sometimes post a full home address to a thousand strangers.
 
-This is not a clone of Uber/Lyft. There are no live drivers, no live
-riders, and no real transactions — see [SCOPE.md](SCOPE.md) for exactly
-what this is and isn't. The interesting part is the matching logic (real
-geospatial + temporal compatibility scoring, not a database query) and the
-real-time architecture (incremental matching over a stream, not polling).
-Design details: [docs/MATCHING_ALGORITHM.md](docs/MATCHING_ALGORITHM.md).
+This app swaps that for a structured request form and a matching engine that
+pairs riders going the same way at overlapping times, without ever showing
+anyone's exact location or contact details before a match.
 
 ## Status
 
-Scaffolding stage — see [TASKS.md](TASKS.md) for the build backlog and
-what's done so far.
+**Working and tested, not deployed.** The matching engine, JSON API, Postgres
+storage and server-rendered web pages are built, and the suite has **264
+passing tests** (as of 2026-12-15).
+
+Not done yet, in the order I plan to do it (see
+[docs/BUILD_PLAN.md](docs/BUILD_PLAN.md)): continuous integration, a React and
+TypeScript frontend, a Docker Compose stack, live matching across several
+servers, Kubernetes manifests, AWS infrastructure in Terraform and a deploy
+pipeline. It also isn't open to real users: whether software-mediated
+cost-splitting counts as casual carpooling in Virginia is an open legal
+question that [SCOPE.md](SCOPE.md) says needs real research first.
+
+## What it does
+
+- **Post a ride.** A request is either a one-off trip or a recurring weekday
+  commute, with seats needed and a time window. Typing a place name such as
+  "GMU" looks up coordinates through OpenStreetMap's Nominatim.
+- **Match riders as requests arrive.** Each new request is compared only with
+  nearby pending ones, and a match is pushed to both riders over a WebSocket
+  with no page reload.
+- **Protect location by design.** Until two riders match, everyone else sees
+  only a neighborhood-sized area and a time window widened by 15 minutes on
+  each side. Exact pickup, drop-off and contact details go only to the matched
+  pair. After 30 days, old requests are reduced to the neighborhood level and
+  the contact is cleared (a job you run on a schedule).
+- **Cancel, report, expire.** Riders can cancel, anyone can report a problem,
+  and one-off requests expire when their window passes.
+- **Explain matches.** Each match records why it was made: how far apart
+  the pickups and drop-offs are, the difference in direction, and the minutes
+  of time overlap.
+
+Pages: `/new` (post), `/browse` (open requests), `/mine/<id>` (live status
+and reveal). API: `POST /requests`, `GET /requests`, `GET /requests/<id>`,
+`POST /requests/<id>/cancel`, `POST /requests/<id>/report`, `GET /geocode`,
+`WS /matches`, `GET /healthz`.
+
+## How matching works
+
+1. **Bucket.** Locations are turned into [H3](https://h3geo.org/) hexagon
+   cells (each side is about 460 m), so a request is only compared with ones in the
+   same or nearby cells instead of every other request.
+2. **Score.** Each candidate pair gets a weighted score from closeness
+   (40%, which drops to zero when pickups or drop-offs are 5 miles apart),
+   direction of travel (35%) and time overlap (25%). Hard rules rule a pair
+   out first: not enough seats, opposite directions, or time windows that
+   don't overlap.
+3. **Assign.** Pairs are taken best score first, with no backtracking. This is
+   a deliberately simple greedy baseline, and it only forms pairs of riders.
+4. **Stay incremental.** A new request only gets scored against its own
+   neighborhood in the waiting pool, so the cost doesn't grow with the total
+   number of requests.
+
+The reasoning behind each choice is in
+[docs/MATCHING_ALGORITHM.md](docs/MATCHING_ALGORITHM.md).
+
+## Built with
+
+Python 3.11, FastAPI, SQLAlchemy, Alembic, PostgreSQL, H3, WebSockets, Jinja
+templates with plain JavaScript, pytest, and a backend Dockerfile (written but
+not yet build-tested). Dependencies are in
+[backend/requirements.txt](backend/requirements.txt).
+
+## What it deliberately leaves out
+
+No payments (riders settle up themselves, as they do now), no accounts or
+SMS verification (open to join, as the WhatsApp group is), no road routing
+(distances are straight-line), and one region only. The reasons are in
+[SCOPE.md](SCOPE.md). One consequence worth knowing: because there are no
+logins, the id of your own request is what proves you're a match's counterpart.
 
 ## Dispatch demo (separate side module)
 
@@ -24,7 +88,7 @@ what's done so far.
 different, more familiar problem: matching one rider to the nearest
 *available driver* in a fixed fleet (haversine distance, not the
 rider-to-rider pooling this project is really about). It's a warm-up
-slice, not a replacement for the pooling engine above — see its own
+slice, not a replacement for the pooling engine above. See its own
 [README](backend/app/dispatch/README.md) for exactly what it does and
 doesn't do.
 

@@ -69,6 +69,9 @@ Kubernetes, AWS, and a deploy pipeline.
   and a `Makefile`.
 - **Acceptance**: CI is green on the pull request with every test passing
   and coverage written to `docs/RESULTS.md`.
+- The README was already rewritten on 2026-12-15 (it no longer says
+  "Scaffolding stage"), so skip that part. Update the test count in it
+  only if CI measures a different number.
 - Needs you: CI only runs on GitHub, so I check the green result myself.
 
 ### 87. Phase 1: React + TypeScript frontend
