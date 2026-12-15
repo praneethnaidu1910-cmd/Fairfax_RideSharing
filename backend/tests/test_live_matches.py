@@ -230,7 +230,7 @@ def test_mine_page_shows_waiting_before_match_and_reveal_after():
 
         with client.websocket_connect("/matches") as websocket:
             websocket.send_json({"request_id": a["id"]})
-            b = client.post("/requests", json=payload_b).json()
+            client.post("/requests", json=payload_b)
             websocket.receive_json()  # block until actually matched
 
         matched_page = client.get(f"/mine/{a['id']}")

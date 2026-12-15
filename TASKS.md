@@ -72,7 +72,26 @@ Kubernetes, AWS, and a deploy pipeline.
 - The README was already rewritten on 2026-12-15 (it no longer says
   "Scaffolding stage"), so skip that part. Update the test count in it
   only if CI measures a different number.
-- Needs you: CI only runs on GitHub, so I check the green result myself.
+- **Progress (2026-12-15 evening run, `feat/phase-0-repo-hygiene-and-backend-ci`):**
+  pushed `.github/workflows/backend.yml` (Python 3.11, Postgres 16 service
+  container, `ruff check`, `alembic upgrade head`, `pytest --cov`, coverage
+  artifact upload) plus a `gitleaks` job, `backend/pyproject.toml` (ruff
+  config), `backend/requirements-dev.txt` (ruff + pytest-cov), and a root
+  `Makefile` (`test`/`lint`/`lint-fix`/`migrate`/`up`/`down`). Fixed the one
+  thing `ruff check` actually flagged (an unused variable in
+  `tests/test_live_matches.py`) -- no other behavior changes. Locally: 264
+  tests passing, 99% coverage, `ruff check .` clean -- all recorded in
+  `docs/RESULTS.md` with the exact commands. Deliberately did *not* turn on
+  `ruff format --check` yet -- it would reformat ~33 files/~930 lines on
+  first run, too big for this run's one-commit cap and not something to
+  fold silently into a hygiene PR; see `docs/KNOWN_ISSUES.md`.
+- Not locally verified (no Docker/gitleaks binary in the sandbox, and
+  running a downloaded binary was blocked here): the `gitleaks` job itself,
+  and the CI workflow's actual Postgres-16-service-container run (I only
+  ran the Python 3.13 sandbox equivalent locally; CI pins 3.11 as asked).
+- Needs you: CI only runs on GitHub, so I check the green result myself --
+  open the compare link in this run's summary, review the diff, and once
+  CI is green, merge and move this to Done (or tell me to on the next run).
 
 ### 87. Phase 1: React + TypeScript frontend
 - Do the Phase 1 section of `docs/BUILD_PLAN.md` (Vite, React 18, strict

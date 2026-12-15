@@ -1,0 +1,34 @@
+# Results
+
+Every number here is one I actually measured, with the date and the exact
+command. Nothing in this file is estimated -- if a phase's acceptance check
+can't run in the sandbox that built it (Docker, kind, Terraform, a browser),
+the corresponding number stays out until someone runs it for real and adds a
+line.
+
+## Phase 0: backend CI
+
+**2026-12-15**, run locally in the sandbox (Python 3.13.18, against a local
+Postgres 16) ahead of pushing `.github/workflows/backend.yml`, which pins
+Python 3.11 per `docs/BUILD_PLAN.md` and is the actual CI run:
+
+```
+cd backend && pytest --cov=app --cov-report=term-missing
+```
+
+- 264 passed, 0 failed
+- 99% statement coverage (886 statements, 9 missed) -- `app/matching/engine.py`
+  97%, `app/router.py` 99%, `app/schemas.py` 99%, `app/store.py` 99%, every
+  other module 100%.
+
+```
+cd backend && ruff check .
+```
+
+- Clean (`select = ["E4", "E7", "E9", "F"]`, see `backend/pyproject.toml`).
+
+**Not run here -- needs the actual GitHub Actions run to confirm:** the CI
+workflow itself (Python 3.11 + the real Postgres 16 service container,
+exactly as configured), and the `gitleaks` job (no local gitleaks binary in
+this sandbox; downloading and executing one was blocked here, so this was
+written and reasoned about, not locally verified).
