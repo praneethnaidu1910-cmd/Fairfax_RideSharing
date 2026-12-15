@@ -248,6 +248,23 @@ def expand_schedule(
     comparable as before), but now also lines up correctly against a
     OneOffSchedule's own real calendar date, and never produces a date
     earlier than reference_date itself.
+
+    reference_date + timedelta(days=days_ahead) can itself overflow:
+    nothing in OneOffSchedule's own validator (app/schemas.py) bounds how
+    far in the future earliest_departure/latest_departure can be, so
+    _instances_for_pair()'s anchored path (engine.py) can hand this a
+    reference_date within ~6 days of date.max -- same documented gap
+    app/privacy.py's _shift_datetime() already clamps for on the fuzzing
+    side (task 50). Confirmed real with a live engine/store call before
+    this fix: a pooled RecurringSchedule rider plus an incoming
+    OneOffSchedule rider dated 9999-12-29 (passes OneOffSchedule's own
+    checks -- it only validates ordering, not range) raised a bare
+    `OverflowError: date value out of range` straight out of
+    on_new_request(), dropping that request mid-scoring before it ever
+    reached self._unmatched -- the poster still gets a normal 201, but the
+    row sits status=open forever and can never match anyone. Same
+    "clamp instead of crash" fix as _shift_datetime(): catch the
+    OverflowError and clamp to date.max.
     """
     if isinstance(schedule, OneOffSchedule):
         return [schedule]
@@ -262,7 +279,10 @@ def expand_schedule(
             reference_date, schedule.latest_departure_time
         ):
             days_ahead = 7
-        instance_date = reference_date + timedelta(days=days_ahead)
+        try:
+            instance_date = reference_date + timedelta(days=days_ahead)
+        except OverflowError:
+            instance_date = date.max
         instances.append(
             OneOffSchedule(
                 earliest_departure=datetime.combine(instance_date, schedule.earliest_departure_time),

@@ -85,6 +85,67 @@ that works" to "something a real person can actually open and use."
 
 ## Done
 
+### 85. Stop expand_schedule() from crashing on_new_request() with a bare OverflowError when a one-off rider's date lands within days of date.max
+- Not a numbered "Up next" item -- same story as 83/84: "Up next" only has
+  13/19/82 on it and none are automatable (13/19 manual-only, 82 a decision
+  I still need to make), so this morning run went looking for a real bug
+  again. Had a fork read fresh through the whole Done log plus the backend
+  before touching anything, specifically to avoid re-finding something
+  tasks 1-84 already closed. It came back with this one, and I verified
+  the reproduction myself before writing any fix, same as every other
+  entry in this log.
+- `expand_schedule()` (`app/matching/scoring.py`) does
+  `instance_date = reference_date + timedelta(days=days_ahead)`
+  (`days_ahead` 0-6) with no bound on how close `reference_date` can be to
+  `date.max` (9999-12-31). `OneOffSchedule`'s own validator
+  (`app/schemas.py`) only checks that `earliest_departure`/
+  `latest_departure` are naive and correctly ordered -- same documented
+  gap `app/privacy.py`'s `_shift_datetime()` already works around for the
+  *fuzzing* path (task 50), just unfixed here on the *matching* path.
+  `_instances_for_pair()` (`app/matching/engine.py`) anchors a
+  `RecurringSchedule`'s expansion to a one-off counterpart's own real
+  calendar date (task 64's fix) -- so a one-off rider posting a date
+  within ~6 days of `date.max` hands that exact date straight into this
+  arithmetic as `reference_date`, and some weekday's `days_ahead` pushes
+  the sum past what `date` can represent.
+- Confirmed real with a live engine/store call before writing any fix:
+  pooled a `RecurringSchedule` rider via a real `on_new_request()`, then
+  submitted a second, individually-valid `OneOffSchedule` rider dated
+  `9999-12-29` (passes `OneOffSchedule`'s own checks cleanly -- it never
+  validates range) at a compatible nearby origin/destination. The real
+  engine raised `OverflowError: date value out of range` straight out of
+  `on_new_request()`, before the request ever reached `self._unmatched`.
+  Because `run_forever()`'s own pipeline already wraps this call in
+  `asyncio.to_thread()` + `try/except Exception: logger.exception(...)`
+  (task 25/83), this doesn't take the whole pipeline down -- but it does
+  mean a legitimate-looking `POST /requests` that happens to bucket near a
+  `RecurringSchedule` candidate and land close enough to `date.max` gets a
+  normal `201`, then silently drops out of scoring mid-request: the row
+  sits `status=open` in Postgres forever and can never match anyone, with
+  nothing surfacing that anything went wrong.
+- Fix: same "clamp instead of crash" shape as `_shift_datetime()`'s own
+  fix for task 50 -- wrapped `reference_date + timedelta(days=days_ahead)`
+  in `try/except OverflowError: instance_date = date.max`. Only affects
+  the one weekday/reference_date combination close enough to the range
+  limit to overflow; every other weekday's real computed date is
+  untouched, and `datetime.combine(date.max, ...)` never overflows on its
+  own since `date.max` and `datetime.max` share the same date.
+- Tests: `tests/test_scoring.py` adds
+  `test_expand_schedule_clamps_to_date_max_instead_of_overflowing` (a
+  weekday 3 days ahead of a `reference_date` 2 days before `date.max`,
+  pinning the clamp) and
+  `test_expand_schedule_does_not_clamp_a_weekday_that_does_not_overflow`
+  (same `reference_date`, a weekday that lands exactly on it, pinning that
+  the clamp doesn't fire when it shouldn't). `tests/test_engine.py` adds
+  `test_on_new_request_does_not_crash_scoring_a_one_off_rider_dated_near_date_max`,
+  the real engine-level reproduction above. Ran all three against the
+  pre-fix code first (stashed just `app/matching/scoring.py`) to confirm
+  they fail there -- the two overflow-triggering tests raised the real
+  `OverflowError`, and the non-overflowing boundary test already passed,
+  confirming it wasn't a vacuous assertion -- then confirmed all three
+  pass with the fix. Full suite, run three times in a row: 264 tests, up
+  from 261, all green every time.
+
 ### 84. Stop expand_schedule()'s live "today" path from keeping a recurring rider's own already-elapsed window for today instead of rolling to next week
 - Not a numbered "Up next" item -- "Up next" only has tasks 13/19/82 on it
   and none of them are automatable, so this morning run went looking for a

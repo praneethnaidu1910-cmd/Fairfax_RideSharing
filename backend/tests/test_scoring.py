@@ -309,3 +309,57 @@ def test_expand_schedule_recurring_multiple_weekdays_still_span_less_than_a_week
     dates = {i.earliest_departure.date() for i in instances}
     assert max(dates) - min(dates) < timedelta(days=7)
     assert min(dates) >= thursday
+
+
+def test_expand_schedule_clamps_to_date_max_instead_of_overflowing():
+    # reference_date + timedelta(days=days_ahead) can itself overflow when
+    # reference_date is within ~6 days of date.max -- reachable because
+    # OneOffSchedule's own validator never bounds how far in the future
+    # earliest_departure/latest_departure can be, and _instances_for_pair()
+    # (engine.py) anchors a RecurringSchedule's expansion to exactly that
+    # date when scoring it against a one-off rider. Confirmed real with a
+    # live engine/store call before this fix: a pooled RecurringSchedule
+    # rider plus an incoming OneOffSchedule rider dated 9999-12-29 raised a
+    # bare `OverflowError: date value out of range` straight out of
+    # on_new_request(). near_max is 2 days before date.max (9999-12-31),
+    # so weekday 3 days ahead (reference_date.weekday() + 3) is exactly the
+    # boundary this pins: one day further and it would've already overflowed.
+    near_max = date(9999, 12, 29)
+    reference_weekday = near_max.weekday()
+    overflowing_weekday = (reference_weekday + 3) % 7
+
+    instances = expand_schedule(
+        RecurringSchedule(
+            weekdays=[overflowing_weekday],
+            earliest_departure_time=time(9, 0),
+            latest_departure_time=time(9, 30),
+        ),
+        reference_date=near_max,
+    )
+
+    assert len(instances) == 1
+    assert instances[0].earliest_departure.date() == date.max
+    assert instances[0].latest_departure.date() == date.max
+
+
+def test_expand_schedule_does_not_clamp_a_weekday_that_does_not_overflow():
+    # The boundary test_expand_schedule_clamps_to_date_max_instead_of_
+    # overflowing pins from the other side: a weekday that lands on or
+    # before date.max keeps its real computed date, not a clamp applied
+    # unconditionally just because reference_date is close to the range
+    # limit.
+    near_max = date(9999, 12, 29)
+    reference_weekday = near_max.weekday()
+    same_day_weekday = reference_weekday
+
+    instances = expand_schedule(
+        RecurringSchedule(
+            weekdays=[same_day_weekday],
+            earliest_departure_time=time(9, 0),
+            latest_departure_time=time(9, 30),
+        ),
+        reference_date=near_max,
+    )
+
+    assert len(instances) == 1
+    assert instances[0].earliest_departure.date() == near_max

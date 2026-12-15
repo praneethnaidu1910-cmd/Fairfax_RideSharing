@@ -748,6 +748,56 @@ def test_on_new_request_matches_a_recurring_rider_against_a_one_off_occurrence_w
     assert one_off_rider.status == RequestStatus.MATCHED
 
 
+def test_on_new_request_does_not_crash_scoring_a_one_off_rider_dated_near_date_max():
+    # Same root cause as the test just above (expand_schedule() anchoring a
+    # RecurringSchedule to a one-off rider's own real calendar date), but
+    # the overflow side of it: nothing in OneOffSchedule's own validator
+    # (app/schemas.py) bounds how far in the *future*
+    # earliest_departure/latest_departure can be, so a one-off rider dated
+    # within days of date.max (9999-12-31) can push
+    # expand_schedule()'s `reference_date + timedelta(days=days_ahead)`
+    # straight past the range `date` can represent. Confirmed real with a
+    # live engine/store call before this fix: pooling a RecurringSchedule
+    # rider, then submitting a OneOffSchedule rider dated 9999-12-29 (valid
+    # per OneOffSchedule's own checks -- it only validates ordering, not
+    # range) raised a bare `OverflowError: date value out of range` out of
+    # on_new_request() itself, dropping that request mid-scoring before it
+    # ever reached self._unmatched: a normal 201 at the API layer, but a
+    # row that can never match anyone, with nothing surfacing that
+    # anything went wrong.
+    origin = Location(lat=38.8462, lng=-77.3064)
+    destination = Location(lat=38.9757, lng=-77.6122)
+    recurring_rider = RideRequest(
+        rider_id="recurring-commuter-near-date-max",
+        origin=origin,
+        destination=destination,
+        schedule=RecurringSchedule(
+            weekdays=[0, 1, 2, 3, 4, 5, 6],
+            earliest_departure_time=time(9, 0),
+            latest_departure_time=time(9, 30),
+        ),
+        contact="555-0305",
+    )
+    near_max_rider = RideRequest(
+        rider_id="one-off-rider-near-date-max",
+        origin=origin,
+        destination=destination,
+        schedule=OneOffSchedule(
+            earliest_departure=datetime(9999, 12, 29, 9, 0),
+            latest_departure=datetime(9999, 12, 29, 9, 30),
+        ),
+        contact="555-0306",
+    )
+
+    engine = MatchingEngine()
+    assert engine.on_new_request(recurring_rider) == []
+
+    matches = engine.on_new_request(near_max_rider)  # must not raise OverflowError
+
+    assert len(matches) == 1
+    assert set(matches[0].request_ids) == {recurring_rider.id, near_max_rider.id}
+
+
 def test_match_batch_matches_a_recurring_rider_against_a_one_off_occurrence_weeks_out():
     # Same gap as the on_new_request() version just above, in
     # match_batch()'s own (separate) call sites for the same
