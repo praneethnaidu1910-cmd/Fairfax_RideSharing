@@ -81,12 +81,16 @@ def fuzz_schedule(
     """Same schedule shape, widened by FUZZ_PADDING on both ends."""
     if isinstance(schedule, OneOffSchedule):
         return OneOffSchedule(
-            earliest_departure=_shift_datetime(schedule.earliest_departure, -FUZZ_PADDING),
+            earliest_departure=_shift_datetime(
+                schedule.earliest_departure, -FUZZ_PADDING
+            ),
             latest_departure=_shift_datetime(schedule.latest_departure, FUZZ_PADDING),
         )
     return RecurringSchedule(
         weekdays=schedule.weekdays,
-        earliest_departure_time=_shift_time(schedule.earliest_departure_time, -FUZZ_PADDING),
+        earliest_departure_time=_shift_time(
+            schedule.earliest_departure_time, -FUZZ_PADDING
+        ),
         latest_departure_time=_shift_time(schedule.latest_departure_time, FUZZ_PADDING),
     )
 

@@ -31,7 +31,9 @@ templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 
 @router.get("/new")
 def new_request_form(request: Request):
-    return templates.TemplateResponse(request, "new_request.html", {"form": None, "error": None})
+    return templates.TemplateResponse(
+        request, "new_request.html", {"form": None, "error": None}
+    )
 
 
 @router.post("/new")
@@ -138,7 +140,9 @@ async def submit_new_request(
         )
 
     if not origin_lat or not origin_lng:
-        return _error(f'Could not resolve pickup place "{origin_place}" -- pick a more specific name.')
+        return _error(
+            f'Could not resolve pickup place "{origin_place}" -- pick a more specific name.'
+        )
     if not destination_lat or not destination_lng:
         return _error(
             f'Could not resolve destination place "{destination_place}" -- pick a more specific name.'
@@ -167,7 +171,9 @@ async def submit_new_request(
         payload = RideRequestCreate(
             rider_id=rider_id,
             origin=Location(lat=float(origin_lat), lng=float(origin_lng)),
-            destination=Location(lat=float(destination_lat), lng=float(destination_lng)),
+            destination=Location(
+                lat=float(destination_lat), lng=float(destination_lng)
+            ),
             schedule=schedule,
             seats_needed=parsed_seats_needed,
             contact=contact,
@@ -189,7 +195,9 @@ def browse_requests(request: Request):
     # own docstring describes; the template never renders an id today, but
     # the data this handler builds shouldn't carry one to begin with.
     open_requests = [to_list_item(r) for r in request.app.state.store.list_open()]
-    return templates.TemplateResponse(request, "browse.html", {"requests": open_requests})
+    return templates.TemplateResponse(
+        request, "browse.html", {"requests": open_requests}
+    )
 
 
 @router.get("/mine/{request_id}")
@@ -226,5 +234,9 @@ def my_request_status(request_id: UUID, request: Request):
     return templates.TemplateResponse(
         request,
         "mine.html",
-        {"request_id": request_id, "reveal": reveal, "status": to_public(mine).status.value},
+        {
+            "request_id": request_id,
+            "reveal": reveal,
+            "status": to_public(mine).status.value,
+        },
     )

@@ -137,7 +137,9 @@ async def run(base_url: str, total_seconds: float, settle_seconds: float) -> Non
     rider_names: dict = {}
     printed: set = set()
     stop = asyncio.Event()
-    ws_url = base_url.replace("http://", "ws://").replace("https://", "wss://") + "/matches"
+    ws_url = (
+        base_url.replace("http://", "ws://").replace("https://", "wss://") + "/matches"
+    )
 
     async with httpx.AsyncClient(base_url=base_url, timeout=10.0) as client:
         watchers = await _publish_and_watch(
@@ -152,13 +154,19 @@ async def run(base_url: str, total_seconds: float, settle_seconds: float) -> Non
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--base-url", default=DEFAULT_BASE_URL, help="running server's base URL")
     parser.add_argument(
-        "--seconds", type=float, default=DEFAULT_SECONDS,
+        "--base-url", default=DEFAULT_BASE_URL, help="running server's base URL"
+    )
+    parser.add_argument(
+        "--seconds",
+        type=float,
+        default=DEFAULT_SECONDS,
         help="compressed total time to spread the sample dataset's posts over",
     )
     parser.add_argument(
-        "--settle", type=float, default=DEFAULT_SETTLE_SECONDS,
+        "--settle",
+        type=float,
+        default=DEFAULT_SETTLE_SECONDS,
         help="extra seconds to keep listening after the last post",
     )
     args = parser.parse_args()

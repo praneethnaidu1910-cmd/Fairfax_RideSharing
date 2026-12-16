@@ -4,7 +4,7 @@ Things I noticed but decided not to fix on the spot, per TASKS.md's rule
 against self-assigned bug hunts: noted here instead, unless they break the
 current phase or turn a test red.
 
-## ruff's default rule set reformats ~33 of the backend's ~50 files
+## ruff's default rule set (resolved 2026-12-16)
 
 `docs/BUILD_PLAN.md`'s Phase 0 asks for "ruff (lint and format check)." I
 wired up `ruff check` in CI (`backend/pyproject.toml` pins a conservative
@@ -12,17 +12,12 @@ wired up `ruff check` in CI (`backend/pyproject.toml` pins a conservative
 codes -- specifically so adding lint to an existing codebase doesn't also
 silently pull in style rules).
 
-I did not add `ruff format --check` to CI yet. Running `ruff format` for
-real touches about 33 files and ~930 lines, almost entirely in files that
-predate ruff entirely -- mechanical (quotes, line wraps, trailing commas),
-not a behavior change, but too large a diff for one commit under the
-evening budget, and not something to fold silently into a "repo hygiene"
-PR alongside CI/Makefile/workflow additions. It needs its own dedicated,
-reviewable commit. Measured 2026-12-15 with:
-
-```
-cd backend && ruff format --check .
-```
+`ruff format --check` was deferred on 2026-12-15 because running it for
+real touched ~33 files and ~930 lines, too big to fold silently into that
+run's hygiene commit. Ran it for real on 2026-12-16 as its own commit
+(mechanical -- line wraps, trailing commas, no behavior change), confirmed
+all 264 tests still pass, and added `ruff format --check` to CI and to
+`make lint`.
 
 Also flagged while running the wider rule set once to see what it'd find
 (not acted on, same reasoning): `DTZ003` (`datetime.utcnow()` used

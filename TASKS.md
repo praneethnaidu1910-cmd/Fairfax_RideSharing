@@ -89,9 +89,26 @@ Kubernetes, AWS, and a deploy pipeline.
   running a downloaded binary was blocked here): the `gitleaks` job itself,
   and the CI workflow's actual Postgres-16-service-container run (I only
   ran the Python 3.13 sandbox equivalent locally; CI pins 3.11 as asked).
-- Needs you: CI only runs on GitHub, so I check the green result myself --
-  open the compare link in this run's summary, review the diff, and once
-  CI is green, merge and move this to Done (or tell me to on the next run).
+- **Progress (2026-12-16 morning run, same branch):** ran the deferred
+  `ruff format` for real -- 33 files, ~860 lines, mechanical only (line
+  wraps/trailing commas, confirmed by re-running the full suite after:
+  still 264 passed, 99% coverage, identical to before). Added
+  `ruff format --check` to `.github/workflows/backend.yml` (right after
+  `ruff check`) and to `make lint`/`make lint-fix`. Updated
+  `docs/KNOWN_ISSUES.md` and `docs/RESULTS.md`. The `DTZ003`/`BLE001`
+  items in `docs/KNOWN_ISSUES.md` are still open -- not touched, per the
+  no-bug-hunt rule.
+- Checked why CI hasn't run yet: `.github/workflows/backend.yml` only
+  triggers on `push`/`pull_request` to `main`/`nightly` (per
+  `docs/BUILD_PLAN.md`'s own spec), so pushing to this feature branch
+  never ran it -- that's not a sandbox limitation, CI genuinely has not
+  run on this branch's commits yet, pending or not. No check runs exist
+  on `66f16d0` or the new formatting commit (confirmed via the GitHub
+  API). It'll run the moment a pull request targeting `main` opens.
+- Needs you: open the pull request from this branch into `main` (link in
+  this run's summary) -- that's what actually triggers CI for the first
+  time. Once it's green, review the diff and merge, then move this to
+  Done (or tell me to on the next run).
 
 ### 87. Phase 1: React + TypeScript frontend
 - Do the Phase 1 section of `docs/BUILD_PLAN.md` (Vite, React 18, strict

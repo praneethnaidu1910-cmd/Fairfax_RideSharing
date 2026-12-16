@@ -82,7 +82,9 @@ def geocode(q: str) -> Location:
 
 
 @router.post("/requests", response_model=RideRequestPublic, status_code=201)
-async def create_request(payload: RideRequestCreate, request: Request) -> RideRequestPublic:
+async def create_request(
+    payload: RideRequestCreate, request: Request
+) -> RideRequestPublic:
     ride_request = RideRequest(**payload.model_dump())
     # store.add() is a synchronous, blocking call -- a real network round
     # trip to Postgres (app/store.py's RequestStore.add(), psycopg2 under
@@ -141,7 +143,9 @@ def list_requests(request: Request) -> list[RideRequestListItem]:
 
 
 @router.get("/requests/{request_id}")
-def get_request(request_id: UUID, request: Request, viewer_request_id: Optional[UUID] = None):
+def get_request(
+    request_id: UUID, request: Request, viewer_request_id: Optional[UUID] = None
+):
     """Coarse/redacted (same shape as GET /requests) for anyone, except the
     matched counterpart, who gets the precise Location + contact (TASKS.md
     #7, SCOPE.md: "exact pickup point and contact info are exchanged only
@@ -244,7 +248,9 @@ def cancel_request(request_id: UUID, request: Request) -> RideRequestPublic:
         # is only here to report an accurate reason.
         current = store.get(request_id)
         effective_status = (
-            to_public(current).status if current is not None else RequestStatus.CANCELLED
+            to_public(current).status
+            if current is not None
+            else RequestStatus.CANCELLED
         )
         raise HTTPException(
             status_code=409,
@@ -258,7 +264,9 @@ def cancel_request(request_id: UUID, request: Request) -> RideRequestPublic:
 
 
 @router.post("/requests/{request_id}/report", status_code=201)
-def report_request(request_id: UUID, payload: AbuseReportCreate, request: Request) -> dict[str, str]:
+def report_request(
+    request_id: UUID, payload: AbuseReportCreate, request: Request
+) -> dict[str, str]:
     """A rider flagging a problem with a specific request/counterpart
     (TASKS.md #16, SCOPE.md's "some way to handle harassment/abuse
     reports"). Durably stored, never surfaced in any public response --
@@ -418,7 +426,9 @@ async def stream_matches(websocket: WebSocket) -> None:
             while True:
                 message = await websocket.receive()
                 if message["type"] == "websocket.disconnect":
-                    raise WebSocketDisconnect(message.get("code", 1000), message.get("reason"))
+                    raise WebSocketDisconnect(
+                        message.get("code", 1000), message.get("reason")
+                    )
 
         forward_task = asyncio.ensure_future(_forward_matches())
         disconnect_task = asyncio.ensure_future(_watch_for_disconnect())

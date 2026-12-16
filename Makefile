@@ -4,10 +4,10 @@ test:
 	cd backend && pytest
 
 lint:
-	cd backend && ruff check .
+	cd backend && ruff check . && ruff format --check .
 
 lint-fix:
-	cd backend && ruff check --fix .
+	cd backend && ruff check --fix . && ruff format .
 
 migrate:
 	cd backend && alembic upgrade head

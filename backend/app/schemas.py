@@ -61,7 +61,9 @@ def _reject_blank(value: str) -> str:
         character.isspace() or unicodedata.category(character) in ("Cf", "Cc")
         for character in value
     ):
-        raise ValueError("must not be empty, whitespace-only, or made up of invisible characters")
+        raise ValueError(
+            "must not be empty, whitespace-only, or made up of invisible characters"
+        )
     return value
 
 
@@ -207,7 +209,10 @@ class OneOffSchedule(BaseModel):
         # instead of posting or 422ing. Rejecting it here, before the
         # comparison that would otherwise crash, turns that into a clean
         # 422 at the one place client input enters this shape.
-        if self.earliest_departure.tzinfo is not None or self.latest_departure.tzinfo is not None:
+        if (
+            self.earliest_departure.tzinfo is not None
+            or self.latest_departure.tzinfo is not None
+        ):
             raise ValueError(
                 "earliest_departure/latest_departure must not include timezone info"
             )

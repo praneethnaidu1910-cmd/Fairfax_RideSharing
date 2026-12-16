@@ -27,6 +27,23 @@ cd backend && ruff check .
 
 - Clean (`select = ["E4", "E7", "E9", "F"]`, see `backend/pyproject.toml`).
 
+**2026-12-16**, after reformatting the backend with `ruff format` (33 files,
+mechanical only -- see `docs/KNOWN_ISSUES.md`) and re-running the suite
+locally (Python 3.13.18, same local Postgres 16) to confirm nothing changed:
+
+```
+cd backend && pytest --cov=app --cov-report=term-missing
+```
+
+- 264 passed, 0 failed, 99% statement coverage (886 statements, 9 missed) --
+  identical to the 2026-12-15 numbers above.
+
+```
+cd backend && ruff check . && ruff format --check .
+```
+
+- Both clean.
+
 **Not run here -- needs the actual GitHub Actions run to confirm:** the CI
 workflow itself (Python 3.11 + the real Postgres 16 service container,
 exactly as configured), and the `gitleaks` job (no local gitleaks binary in

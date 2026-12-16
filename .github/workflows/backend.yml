@@ -45,6 +45,10 @@ jobs:
         working-directory: backend
         run: ruff check .
 
+      - name: Format check (ruff format)
+        working-directory: backend
+        run: ruff format --check .
+
       - name: Run migrations
         working-directory: backend
         run: alembic upgrade head
