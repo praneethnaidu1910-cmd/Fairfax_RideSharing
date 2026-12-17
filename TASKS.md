@@ -70,6 +70,42 @@ Kubernetes, AWS, and a deploy pipeline.
 - **Acceptance**: `npm run lint`, `typecheck`, `test` and `build` pass;
   Playwright passes against the local stack; Lighthouse scores are in
   `docs/RESULTS.md`.
+- **Progress (2026-12-17, `feat/phase-1-react-frontend`, branched from
+  `feat/phase-0-repo-hygiene-and-backend-ci`'s tip since that PR isn't
+  merged to `main` yet):** scaffolded `frontend/` with Vite, React 18,
+  TypeScript in strict mode (`strict` + `noUncheckedIndexedAccess`), React
+  Router, TanStack Query, react-hook-form + zod (installed, not wired up
+  yet -- no form exists), CSS Modules with design tokens in
+  `src/styles/tokens.css` (colors incl. a dark-mode block, spacing, type
+  scale), and Vitest + React Testing Library. Oxlint (the template's
+  default, not ESLint) covers `npm run lint`; nothing in the build plan
+  requires ESLint specifically, just that lint passes.
+- Built the **Home** page for real: explains what the app is, a features
+  list pulled from the real privacy/matching behavior in the root
+  `README.md`, and links to Post a ride / Browse. Added a `NotFound` page so
+  clicking either link before those pages exist shows a real page instead
+  of a blank screen or a React Router crash -- intentional, not a bug.
+  3 Vitest + Testing Library tests on Home (heading text, both link hrefs).
+- All four of this task's non-Playwright/Lighthouse acceptance checks pass
+  for real, run locally: `npm run lint` (oxlint, clean), `npm run
+  typecheck` (`tsc -b --noEmit`, clean), `npm run test` (3 passed), `npm
+  run build` (typecheck + `vite build`, succeeds, ~284 KB JS / ~89 KB
+  gzipped).
+- **Not done yet**: Post a ride, Browse, My request, Report a problem, the
+  optional Leaflet map -- i.e. most of the page list and all of the
+  accessibility/mobile-first UX work that only shows up once there's a real
+  form and real data on screen. No Playwright tests yet (no pages to click
+  through together). No Lighthouse run (needs a browser against a built
+  page, and there's only one page worth measuring so far; also not
+  confirmed whether this sandbox has a usable browser for it -- untested
+  this run). The existing Jinja pages (`backend/app/web.py` +
+  `templates/`) are untouched; removing them is explicitly its own later
+  commit once React covers what they do.
+- This is a 3-to-5-day phase per `docs/BUILD_PLAN.md`'s own estimate and
+  this run's budget is one commit, so it's genuinely not done -- not a
+  scope decision I'm flagging, just size. Continuing it next run: Post a
+  ride page (the form, `/geocode` lookup, review step) is the natural next
+  slice since Browse and My request both need requests to exist first.
 
 ### 88. Phase 2: containers and the local full stack
 - Do the Phase 2 section of `docs/BUILD_PLAN.md` (multi-stage non-root
