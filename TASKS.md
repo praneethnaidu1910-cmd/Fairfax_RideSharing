@@ -91,21 +91,87 @@ Kubernetes, AWS, and a deploy pipeline.
   typecheck` (`tsc -b --noEmit`, clean), `npm run test` (3 passed), `npm
   run build` (typecheck + `vite build`, succeeds, ~284 KB JS / ~89 KB
   gzipped).
-- **Not done yet**: Post a ride, Browse, My request, Report a problem, the
-  optional Leaflet map -- i.e. most of the page list and all of the
-  accessibility/mobile-first UX work that only shows up once there's a real
-  form and real data on screen. No Playwright tests yet (no pages to click
-  through together). No Lighthouse run (needs a browser against a built
-  page, and there's only one page worth measuring so far; also not
-  confirmed whether this sandbox has a usable browser for it -- untested
-  this run). The existing Jinja pages (`backend/app/web.py` +
-  `templates/`) are untouched; removing them is explicitly its own later
-  commit once React covers what they do.
-- This is a 3-to-5-day phase per `docs/BUILD_PLAN.md`'s own estimate and
-  this run's budget is one commit, so it's genuinely not done -- not a
-  scope decision I'm flagging, just size. Continuing it next run: Post a
-  ride page (the form, `/geocode` lookup, review step) is the natural next
-  slice since Browse and My request both need requests to exist first.
+- **Progress (2026-12-17 evening, same branch):** built the **Post a ride**
+  page for real (`src/pages/PostRide.tsx`), a two-step form + review flow
+  on route `/post`:
+  - Fields: name, contact, pickup/destination place search backed by
+    `GET /geocode`, one-off vs. recurring schedule (radio-switched between
+    a datetime-local window and a weekday-checkbox + time-window pair),
+    seats needed. react-hook-form + zod (actually wired up this time, not
+    just installed) validate the whole thing, including cross-field rules
+    (latest not before earliest, at least one weekday, and -- the one
+    that's genuinely load-bearing -- a place must be successfully
+    *looked up*, not just typed, before continuing; editing the text after
+    a lookup clears the resolved coordinates so a stale lookup can never
+    be submitted). Every error is plain language, tied to its field with
+    `aria-invalid`/`aria-describedby`, and announced via `role="alert"`.
+  - Review step shows a plain-text summary and lets you go back and edit
+    before `POST /requests` actually fires. On success, it shows the
+    `origin_area`/`destination_area` strings the backend actually
+    returned -- i.e. what everyone *else* will see -- which is a decent
+    live check that the privacy rule (coarse area only, pre-match) is
+    actually being honored by this form, not just asserted.
+  - `vite.config.ts` now proxies `/geocode`, `/requests` and `/matches`
+    (WebSocket) to the backend in dev (`VITE_BACKEND_URL`, default
+    `http://localhost:8000`) -- no CORS env var needed locally; Phase 2's
+    nginx will do the equivalent for the built app.
+  - 8 new Vitest + Testing Library tests (`PostRide.test.tsx`, fetch
+    mocked): empty-submit validation, "typed but not looked up" rejected,
+    geocode-not-found surfaced in plain language, a full one-off post end
+    to end (asserts the actual JSON body sent to `POST /requests`), the
+    recurring weekday requirement, a full recurring post end to end, a
+    failed `POST /requests` shown without losing what was typed, and
+    Edit-goes-back-without-posting. 11 total now (3 existing Home + 8 new).
+  - All four non-Playwright/Lighthouse acceptance checks still pass for
+    real: `npm run lint` (oxlint -- one warning, not an error, flagging
+    react-hook-form's `watch()` as "incompatible" with React Compiler
+    memoization; harmless here, nothing in this file is memoized), `npm
+    run typecheck` (clean), `npm run test` (11 passed), `npm run build`
+    (succeeds, ~422 KB JS / ~130 KB gzipped -- up from ~284/89 KB, the
+    real cost of a real form library + validation + routing to a second
+    page).
+  - Beyond the four required checks, actually ran this one in a browser,
+    not just jsdom: this sandbox *does* have a usable headless Chromium
+    (`/opt/pw-browsers/chromium`, pre-installed) -- worth knowing for
+    Playwright/Lighthouse later, since the last note here said that was
+    untested. Started `npm run dev`, drove it with Playwright at a 360px
+    viewport: empty-submit shows all six expected errors, typing into a
+    field clears its own "enter a ___" error (confirmed a real bug this
+    way -- see below), the weekday checkboxes and focus ring render and
+    work, no console errors. Screenshot taken, not kept in the repo.
+  - **Bug found and fixed in the same commit** (not a separate bug-hunt --
+    this broke the page I was actively building, so it's in scope per the
+    rule above): the pickup/destination text inputs are driven by my own
+    `onQueryChange` handler calling `setValue()` directly (they're not
+    plain `register()` fields, since typing also has to clear any already-
+    resolved lat/lng) -- and `setValue()` without `{ shouldValidate: true
+    }` doesn't revalidate. So the "Enter a pickup location." /
+    "Enter a destination." errors from an empty first submit just sat
+    there, unchanged, even after typing a real place name into the field --
+    only caught because I actually looked at it running in a browser
+    instead of trusting that the Vitest suite (which types into the field
+    *before* ever submitting once) covered this order of operations. Fixed
+    by passing `{ shouldValidate: true }` on both `setValue` calls;
+    confirmed fixed with the same Playwright script, re-run after the fix.
+  - Each `LocationField` also got a `data-testid` (`origin`/`destination`)
+    so tests can scope to "the button next to *this* field" without
+    relying on CSS Modules' hashed class names holding still.
+- **Not done yet**: Browse, My request, Report a problem, the optional
+  Leaflet map. A freshly-posted request has nowhere to go yet -- the
+  success screen just prints the id inline and says so, since there's no
+  My request page to link to. No Playwright tests committed yet (the ad
+  hoc script above was a manual check, not a test file -- Playwright
+  itself isn't installed as a project dependency, and doing that properly
+  wants a real backend + Postgres running alongside it, which is more than
+  this commit's budget). No Lighthouse run. The existing Jinja pages
+  (`backend/app/web.py` + `templates/`) are still untouched.
+- Still a 3-to-5-day phase, still one commit this run, still genuinely not
+  done -- not a scope call, just size. Continuing it next run: Browse
+  (the open-requests list, `GET /requests`, coarse fields only) is the
+  natural next slice, since My request only makes sense once there's a
+  request id to land on after posting -- which argues for building My
+  request right after Browse, then wiring the success screen above to
+  actually link to it instead of just printing the id.
 
 ### 88. Phase 2: containers and the local full stack
 - Do the Phase 2 section of `docs/BUILD_PLAN.md` (multi-stage non-root
