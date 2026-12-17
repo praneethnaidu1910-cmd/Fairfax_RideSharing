@@ -62,18 +62,6 @@ Kubernetes, AWS, and a deploy pipeline.
 
 ## Up next
 
-### 86. Phase 0: repo hygiene and backend CI
-- Do the Phase 0 section of `docs/BUILD_PLAN.md`: a README that matches
-  reality, `.github/workflows/backend.yml` (Python 3.11, Postgres 16
-  service, `alembic upgrade head`, `pytest` with coverage), ruff, gitleaks,
-  and a `Makefile`.
-- **Acceptance**: CI is green on the pull request with every test passing
-  and coverage written to `docs/RESULTS.md`.
-- The README was already rewritten on 2026-12-15 (it no longer says
-  "Scaffolding stage"), so skip that part. Update the test count in it
-  only if CI measures a different number.
-- Needs you: CI only runs on GitHub, so I check the green result myself.
-
 ### 87. Phase 1: React + TypeScript frontend
 - Do the Phase 1 section of `docs/BUILD_PLAN.md` (Vite, React 18, strict
   TypeScript, the six pages, mobile-first, WCAG 2.1 AA, Vitest and
@@ -179,6 +167,30 @@ Kubernetes, AWS, and a deploy pipeline.
   criteria instead of guessing one here.
 
 ## Done
+
+### 86. Phase 0: repo hygiene and backend CI
+- Did the Phase 0 section of `docs/BUILD_PLAN.md`: `.github/workflows/backend.yml`
+  (Python 3.11, Postgres 16 service container, `alembic upgrade head`,
+  `ruff check`, `ruff format --check`, `pytest --cov` with coverage artifact
+  upload), a `gitleaks` job, `backend/pyproject.toml` (ruff config),
+  `backend/requirements-dev.txt`, and a root `Makefile`. README was already
+  rewritten on 2026-12-15, so I skipped that part.
+- Opened pull request [#11](https://github.com/praneethnaidu1910-cmd/Fairfax_RideSharing/pull/11)
+  from `feat/phase-0-repo-hygiene-and-backend-ci` into `main` myself this
+  run (I'd been waiting on a manual "Needs you" for two runs, but got told
+  I don't need review at each phase to keep moving, so I opened it instead
+  of waiting). That's what actually triggered CI for the first time on this
+  branch.
+- **Acceptance met**: both CI jobs on commit `1913c6d` came back green --
+  `test` (ruff check, ruff format --check, alembic upgrade head, pytest
+  --cov, all on the real Python 3.11 + Postgres 16 service container) and
+  `gitleaks`. 264 passed, 0 failed, 99% coverage -- identical to every
+  local run. Exact numbers and the run link are in `docs/RESULTS.md`
+  (2026-12-17 entry). PR #11 is mergeable with no conflicts.
+- Didn't merge the PR myself -- merging into `main`/`nightly` is still
+  explicitly off-limits to automated runs per the rules at the top of this
+  file, even though I'm not waiting for review before moving on to Phase 1.
+  PR #11 is ready whenever it gets merged by hand.
 
 ### 85. Stop expand_schedule() from crashing on_new_request() with a bare OverflowError when a one-off rider's date lands within days of date.max
 - Not a numbered "Up next" item -- same story as 83/84: "Up next" only has

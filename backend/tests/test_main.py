@@ -67,7 +67,9 @@ def test_create_request_rejects_a_nan_coordinate_instead_of_crashing_the_respons
 
     assert response.status_code == 422
     detail = response.json()["detail"]
-    assert any(error["loc"][-1] == "lat" and error["input"] == "nan" for error in detail)
+    assert any(
+        error["loc"][-1] == "lat" and error["input"] == "nan" for error in detail
+    )
 
 
 def test_lifespan_gives_the_report_store_the_same_session_factory_as_the_request_store():
@@ -82,7 +84,10 @@ def test_lifespan_gives_the_report_store_the_same_session_factory_as_the_request
     # open (TASKS.md #13's real-hosting-tier connection limits make this
     # matter, not just tidiness).
     with TestClient(app) as client:
-        assert client.app.state.report_store._session_factory is client.app.state.session_factory
+        assert (
+            client.app.state.report_store._session_factory
+            is client.app.state.session_factory
+        )
 
 
 def test_create_request_rejects_an_infinite_coordinate_instead_of_crashing_the_response():
@@ -102,4 +107,6 @@ def test_create_request_rejects_an_infinite_coordinate_instead_of_crashing_the_r
 
     assert response.status_code == 422
     detail = response.json()["detail"]
-    assert any(error["loc"][-1] == "lng" and error["input"] == "-inf" for error in detail)
+    assert any(
+        error["loc"][-1] == "lng" and error["input"] == "-inf" for error in detail
+    )
