@@ -62,54 +62,6 @@ Kubernetes, AWS, and a deploy pipeline.
 
 ## Up next
 
-### 86. Phase 0: repo hygiene and backend CI
-- Do the Phase 0 section of `docs/BUILD_PLAN.md`: a README that matches
-  reality, `.github/workflows/backend.yml` (Python 3.11, Postgres 16
-  service, `alembic upgrade head`, `pytest` with coverage), ruff, gitleaks,
-  and a `Makefile`.
-- **Acceptance**: CI is green on the pull request with every test passing
-  and coverage written to `docs/RESULTS.md`.
-- The README was already rewritten on 2026-12-15 (it no longer says
-  "Scaffolding stage"), so skip that part. Update the test count in it
-  only if CI measures a different number.
-- **Progress (2026-12-15 evening run, `feat/phase-0-repo-hygiene-and-backend-ci`):**
-  pushed `.github/workflows/backend.yml` (Python 3.11, Postgres 16 service
-  container, `ruff check`, `alembic upgrade head`, `pytest --cov`, coverage
-  artifact upload) plus a `gitleaks` job, `backend/pyproject.toml` (ruff
-  config), `backend/requirements-dev.txt` (ruff + pytest-cov), and a root
-  `Makefile` (`test`/`lint`/`lint-fix`/`migrate`/`up`/`down`). Fixed the one
-  thing `ruff check` actually flagged (an unused variable in
-  `tests/test_live_matches.py`) -- no other behavior changes. Locally: 264
-  tests passing, 99% coverage, `ruff check .` clean -- all recorded in
-  `docs/RESULTS.md` with the exact commands. Deliberately did *not* turn on
-  `ruff format --check` yet -- it would reformat ~33 files/~930 lines on
-  first run, too big for this run's one-commit cap and not something to
-  fold silently into a hygiene PR; see `docs/KNOWN_ISSUES.md`.
-- Not locally verified (no Docker/gitleaks binary in the sandbox, and
-  running a downloaded binary was blocked here): the `gitleaks` job itself,
-  and the CI workflow's actual Postgres-16-service-container run (I only
-  ran the Python 3.13 sandbox equivalent locally; CI pins 3.11 as asked).
-- **Progress (2026-12-16 morning run, same branch):** ran the deferred
-  `ruff format` for real -- 33 files, ~860 lines, mechanical only (line
-  wraps/trailing commas, confirmed by re-running the full suite after:
-  still 264 passed, 99% coverage, identical to before). Added
-  `ruff format --check` to `.github/workflows/backend.yml` (right after
-  `ruff check`) and to `make lint`/`make lint-fix`. Updated
-  `docs/KNOWN_ISSUES.md` and `docs/RESULTS.md`. The `DTZ003`/`BLE001`
-  items in `docs/KNOWN_ISSUES.md` are still open -- not touched, per the
-  no-bug-hunt rule.
-- Checked why CI hasn't run yet: `.github/workflows/backend.yml` only
-  triggers on `push`/`pull_request` to `main`/`nightly` (per
-  `docs/BUILD_PLAN.md`'s own spec), so pushing to this feature branch
-  never ran it -- that's not a sandbox limitation, CI genuinely has not
-  run on this branch's commits yet, pending or not. No check runs exist
-  on `66f16d0` or the new formatting commit (confirmed via the GitHub
-  API). It'll run the moment a pull request targeting `main` opens.
-- Needs you: open the pull request from this branch into `main` (link in
-  this run's summary) -- that's what actually triggers CI for the first
-  time. Once it's green, review the diff and merge, then move this to
-  Done (or tell me to on the next run).
-
 ### 87. Phase 1: React + TypeScript frontend
 - Do the Phase 1 section of `docs/BUILD_PLAN.md` (Vite, React 18, strict
   TypeScript, the six pages, mobile-first, WCAG 2.1 AA, Vitest and
@@ -215,6 +167,30 @@ Kubernetes, AWS, and a deploy pipeline.
   criteria instead of guessing one here.
 
 ## Done
+
+### 86. Phase 0: repo hygiene and backend CI
+- Did the Phase 0 section of `docs/BUILD_PLAN.md`: `.github/workflows/backend.yml`
+  (Python 3.11, Postgres 16 service container, `alembic upgrade head`,
+  `ruff check`, `ruff format --check`, `pytest --cov` with coverage artifact
+  upload), a `gitleaks` job, `backend/pyproject.toml` (ruff config),
+  `backend/requirements-dev.txt`, and a root `Makefile`. README was already
+  rewritten on 2026-12-15, so I skipped that part.
+- Opened pull request [#11](https://github.com/praneethnaidu1910-cmd/Fairfax_RideSharing/pull/11)
+  from `feat/phase-0-repo-hygiene-and-backend-ci` into `main` myself this
+  run (I'd been waiting on a manual "Needs you" for two runs, but got told
+  I don't need review at each phase to keep moving, so I opened it instead
+  of waiting). That's what actually triggered CI for the first time on this
+  branch.
+- **Acceptance met**: both CI jobs on commit `1913c6d` came back green --
+  `test` (ruff check, ruff format --check, alembic upgrade head, pytest
+  --cov, all on the real Python 3.11 + Postgres 16 service container) and
+  `gitleaks`. 264 passed, 0 failed, 99% coverage -- identical to every
+  local run. Exact numbers and the run link are in `docs/RESULTS.md`
+  (2026-12-17 entry). PR #11 is mergeable with no conflicts.
+- Didn't merge the PR myself -- merging into `main`/`nightly` is still
+  explicitly off-limits to automated runs per the rules at the top of this
+  file, even though I'm not waiting for review before moving on to Phase 1.
+  PR #11 is ready whenever it gets merged by hand.
 
 ### 85. Stop expand_schedule() from crashing on_new_request() with a bare OverflowError when a one-off rider's date lands within days of date.max
 - Not a numbered "Up next" item -- same story as 83/84: "Up next" only has

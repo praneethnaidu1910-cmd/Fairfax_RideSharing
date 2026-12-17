@@ -44,8 +44,20 @@ cd backend && ruff check . && ruff format --check .
 
 - Both clean.
 
-**Not run here -- needs the actual GitHub Actions run to confirm:** the CI
-workflow itself (Python 3.11 + the real Postgres 16 service container,
-exactly as configured), and the `gitleaks` job (no local gitleaks binary in
-this sandbox; downloading and executing one was blocked here, so this was
-written and reasoned about, not locally verified).
+**2026-12-17**, actual GitHub Actions run on pull request #11
+(`.github/workflows/backend.yml`, commit `1913c6d`, run
+[50079011619](https://github.com/praneethnaidu1910-cmd/Fairfax_RideSharing/actions/runs/50079011619)):
+Python 3.11.18, real Postgres 16 service container, `alembic upgrade head`,
+then:
+
+```
+pytest --cov=app --cov-report=term-missing --cov-report=xml
+```
+
+- 264 passed, 0 failed, 99% statement coverage (886 statements, 9 missed) --
+  identical to the numbers measured locally on 2026-12-15/16.
+
+`ruff check .` and `ruff format --check .` -- both clean (the `test` job
+ran these as a pre-step and the job succeeded). The `gitleaks` job also
+completed with `success`. Both CI jobs (`test`, `gitleaks`) on this commit
+are green; the PR is mergeable with no conflicts.
