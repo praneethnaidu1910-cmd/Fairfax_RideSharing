@@ -592,7 +592,7 @@ def test_own_status_carries_the_counterparts_full_reveal_once_matched():
         with client.websocket_connect("/matches") as websocket:
             a = client.post("/requests", json=payload_a).json()
             websocket.send_json({"request_id": a["id"]})
-            b = client.post("/requests", json=payload_b).json()
+            client.post("/requests", json=payload_b)
             websocket.receive_json()  # block until the two are actually matched
 
         own = client.get(f"/requests/{a['id']}/mine")
@@ -607,7 +607,12 @@ def test_own_status_carries_the_counterparts_full_reveal_once_matched():
 
 def test_own_status_reports_cancelled():
     payload = _one_off_payload(
-        "rider-mine-cancelled", (38.9, -77.6), (38.7, -77.0), 180, 30, contact="555-0604"
+        "rider-mine-cancelled",
+        (38.9, -77.6),
+        (38.7, -77.0),
+        180,
+        30,
+        contact="555-0604",
     )
 
     with TestClient(app) as client:
