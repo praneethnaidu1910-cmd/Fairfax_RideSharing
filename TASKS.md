@@ -200,21 +200,98 @@ Kubernetes, AWS, and a deploy pipeline.
     the role/database, only the schema inside one that already exists.
     264 passed, same as before this commit -- confirms this frontend-only
     change didn't touch backend behavior, not that it could have.
-- **Not done yet**: My request, Report a problem, the optional Leaflet
-  map. A freshly-posted request still has nowhere to go -- the success
-  screen still just prints the id inline, since My request doesn't exist
-  yet to link to. Still no Playwright tests committed as a project
-  dependency (the ad hoc scripts above are manual checks, not test
-  files), still no Lighthouse run. The existing Jinja pages
-  (`backend/app/web.py` + `templates/`) are still untouched.
+- **Progress (2026-12-18 evening, same branch):** built **My request**
+  (`src/pages/MyRequest.tsx`), route `/mine/:id`.
+  - Added one backend JSON endpoint, `GET /requests/{id}/mine`
+    (`backend/app/router.py`'s `get_own_request_status()`): the JSON
+    equivalent of the Jinja `/mine/{id}` page's own privileged read
+    (`app/web.py`'s `my_request_status()`), reusing `store.get()` +
+    `to_public()`, not a second matching or privacy code path. Needed
+    because `GET /requests/{id}` never exposes `matched_with` to anyone,
+    not even a request's own owner -- only to the matched counterpart. A
+    rider live on `/matches` when their `MatchGroup` event arrives already
+    has the counterpart's id from that event, but one who reconnects after
+    missing it (a dropped socket, a backgrounded tab, just opening
+    `/mine/{id}` fresh after already matching) had no way at all to recover
+    it from the JSON API -- unlike the Jinja page, which reads the store
+    directly server-side on every reload. 5 new backend tests
+    (`test_requests_api.py`): waiting/no-reveal, 404, the actual
+    counterpart reveal once matched, cancelled, expired. 269 passed (264 +
+    5), confirmed with `cd backend && pytest` after `service postgresql
+    start` + the same fresh role/database creation as last time.
+  - The page itself: polls `GET /requests/{id}/mine` every 5s (mirrors
+    `app/static/live.js`'s own `STATUS_POLL_INTERVAL_MS`) as the reliable
+    fallback that catches a cancel/expiry/match even if this tab's socket
+    missed it, and stops polling once the status can never change again
+    (`isSettled()`). A `/matches` WebSocket connects alongside it, registers
+    this page's own request id on open exactly like `live.js` does, and on
+    a matching `MatchGroup` event just invalidates the status query to
+    refetch immediately rather than fetching the reveal itself a second,
+    separate way -- the poll and the push notification both land on the
+    same one read.
+  - **Did not** port `live.js`'s own retry logic as-is -- its own file
+    doesn't actually reconnect the WebSocket at all (it opens the socket
+    exactly once; the retry/settled logic in there is only around the
+    *reveal fetch* and the *status poll*, not the socket itself), so there
+    was nothing to port on that front. `useMatchSocket()` adds real
+    reconnect with capped exponential backoff (1s/2s/4s/8s/15s) instead,
+    since BUILD_PLAN's Phase 1 spec asks for it explicitly ("automatic
+    reconnect and backoff, a 'connection lost, retrying' banner") and nothing
+    upstream already provided it.
+  - Cancel button with a confirm/back-out step ("Cancel this request?" ->
+    "Yes, cancel" / "No, keep it"), wired to the existing
+    `POST /requests/{id}/cancel`; only shown while `status === 'open'`,
+    matching the backend's own 409 rules.
+  - Post a ride's success screen now links to `/mine/{id}` instead of just
+    printing the id inline (the one thing last session's note flagged as
+    not done yet) -- `PostRide.test.tsx` updated to assert the link's
+    `href`, not just that the id text appears.
+  - 10 new Vitest + Testing Library tests (`MyRequest.test.tsx`): loading,
+    error+retry, waiting + socket registration, refetch-and-reveal on a
+    real `MatchGroup` message, ignoring one that doesn't name this id,
+    cancelled, expired, the reconnect banner on a socket drop, cancel
+    confirm-and-commit, and back-out-without-cancelling. jsdom has no real
+    `WebSocket`, so these drive a small hand-written `MockWebSocket` stand-
+    in instead of a mocking library. 28 total now (18 existing + 1 PostRide
+    link assertion + 10 new -- `Browse.test.tsx`/`Home.test.tsx` untouched).
+    All four non-Playwright/Lighthouse acceptance checks pass for real:
+    `npm run lint` (clean beyond the pre-existing `watch()` warning), `npm
+    run typecheck` (clean), `npm run test` (28 passed), `npm run build`
+    (succeeds, ~438 KB JS / ~135 KB gzipped).
+  - Drove the whole thing in this sandbox's real headless Chromium against
+    the real backend (fresh `fairfax_ridesharing_dev` Postgres database +
+    `alembic upgrade head`, `uvicorn` + `vite dev`, a 360px viewport): two
+    riders posted through real `POST /requests` calls, the first rider's
+    open `/mine/<id>` tab showed the waiting message, then -- the instant
+    the second rider's request landed and the two matched for real -- the
+    reveal rendered with no reload, correct name/contact/pickup/dropoff, no
+    console errors. Separately verified cancel (confirm, then commit, then
+    the cancelled message), the "no, keep it" back-out (stays open, no
+    network call made), and an unknown request id eventually showing
+    "request not found."
+  - **Bug noticed, not fixed, logged instead** (`docs/KNOWN_ISSUES.md`):
+    confirmed with that same live run that an error state (the 404 above)
+    took about 30 seconds to actually appear -- `src/main.tsx`'s one
+    `QueryClient` uses TanStack Query's default retry/backoff everywhere,
+    including on a 404 that will never succeed on retry. Pre-existing and
+    app-wide (Browse's and Post a ride's queries have the identical
+    default), not something to fix inside this one page's commit, and
+    nothing a Vitest suite would ever catch since every test `QueryClient`
+    already sets `retry: false`. Doesn't break this phase or turn a test
+    red, so logged rather than fixed per the rule above.
+- **Not done yet**: Report a problem, the optional Leaflet map. Still no
+  Playwright tests committed as a project dependency (the ad hoc scripts
+  above are manual checks, not test files), still no Lighthouse run. The
+  existing Jinja pages (`backend/app/web.py` + `templates/`) are still
+  untouched. The app-wide slow-error-state issue just above is also still
+  open.
 - Still a 3-to-5-day phase, still genuinely not done -- not a scope call,
-  just size. Continuing it next run: My request (`/mine/:id`, live status
-  over the `/matches` WebSocket with reconnect/backoff, the match reveal,
-  cancel with confirmation -- porting `app/static/live.js`'s own
-  reconnect/retry/settled logic rather than a thinner rewrite, since that
-  logic exists for real races this exact app hit before) is the natural
-  next slice, then wiring the Post a ride success screen to actually link
-  to it instead of printing the id inline.
+  just size. Continuing it next run: Report a problem
+  (`POST /requests/{id}/report`, already exists and needs no backend work)
+  is the natural next slice, small enough to actually finish Phase 1's
+  page list; then Playwright as a committed dependency and a first
+  Lighthouse run, which are what the phase's own acceptance criteria
+  actually ask for and neither exists yet.
 
 ### 88. Phase 2: containers and the local full stack
 - Do the Phase 2 section of `docs/BUILD_PLAN.md` (multi-stage non-root

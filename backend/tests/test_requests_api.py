@@ -554,6 +554,84 @@ def test_get_unknown_request_id_returns_404():
     assert response.status_code == 404
 
 
+def test_own_status_reports_open_with_no_reveal_before_any_match():
+    payload = _one_off_payload(
+        "rider-mine-waiting", (38.9, -77.6), (38.7, -77.0), 180, 30, contact="555-0601"
+    )
+
+    with TestClient(app) as client:
+        created = client.post("/requests", json=payload).json()
+        own = client.get(f"/requests/{created['id']}/mine")
+
+    assert own.status_code == 200
+    body = own.json()
+    assert body["status"] == "open"
+    assert body["reveal"] is None
+
+
+def test_own_status_unknown_request_id_returns_404():
+    with TestClient(app) as client:
+        response = client.get(f"/requests/{uuid4()}/mine")
+
+    assert response.status_code == 404
+
+
+def test_own_status_carries_the_counterparts_full_reveal_once_matched():
+    # This is the one thing GET /requests/{id} (no viewer_request_id) can
+    # never do, by design -- see get_own_request_status()'s own docstring:
+    # a rider who reconnects after missing their one /matches WebSocket
+    # event has no other way to recover who they matched with.
+    payload_a = _one_off_payload(
+        "rider-mine-a", FAIRFAX, ALDIE, 120, 30, contact="555-0602"
+    )
+    payload_b = _one_off_payload(
+        "rider-mine-b", NEAR_FAIRFAX, ALDIE, 125, 30, contact="555-0603"
+    )
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/matches") as websocket:
+            a = client.post("/requests", json=payload_a).json()
+            websocket.send_json({"request_id": a["id"]})
+            b = client.post("/requests", json=payload_b).json()
+            websocket.receive_json()  # block until the two are actually matched
+
+        own = client.get(f"/requests/{a['id']}/mine")
+
+    assert own.status_code == 200
+    body = own.json()
+    assert body["status"] == "matched"
+    assert body["reveal"]["rider_id"] == "rider-mine-b"
+    assert body["reveal"]["contact"] == "555-0603"
+    assert body["reveal"]["origin"] == {"lat": NEAR_FAIRFAX[0], "lng": NEAR_FAIRFAX[1]}
+
+
+def test_own_status_reports_cancelled():
+    payload = _one_off_payload(
+        "rider-mine-cancelled", (38.9, -77.6), (38.7, -77.0), 180, 30, contact="555-0604"
+    )
+
+    with TestClient(app) as client:
+        created = client.post("/requests", json=payload).json()
+        client.post(f"/requests/{created['id']}/cancel")
+        own = client.get(f"/requests/{created['id']}/mine")
+
+    assert own.status_code == 200
+    assert own.json()["status"] == "cancelled"
+
+
+def test_own_status_reports_expired():
+    payload = _one_off_payload(
+        "rider-mine-expired", FAIRFAX, ALDIE, -120, 30, contact="555-0605"
+    )
+
+    with TestClient(app) as client:
+        created = client.post("/requests", json=payload).json()
+        own = client.get(f"/requests/{created['id']}/mine")
+
+    assert own.status_code == 200
+    assert own.json()["status"] == "expired"
+
+
 def test_cancel_open_request_sets_cancelled_status_and_drops_it_from_the_open_list():
     # A lone request (no compatible pair in this payload) so it stays OPEN
     # and pooled, not MATCHED, until cancelled.

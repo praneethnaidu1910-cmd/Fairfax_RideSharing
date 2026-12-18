@@ -1,4 +1,10 @@
-import type { Location, RideRequestCreate, RideRequestListItem, RideRequestPublic } from './types'
+import type {
+  Location,
+  MyRequestStatus,
+  RideRequestCreate,
+  RideRequestListItem,
+  RideRequestPublic,
+} from './types'
 
 // Empty by default: in dev, Vite's own server.proxy (vite.config.ts) forwards
 // these same relative paths to the backend, so no origin needs hardcoding
@@ -84,4 +90,46 @@ export async function createRideRequest(
     throw await parseErrorResponse(response, "couldn't post your ride -- try again")
   }
   return (await response.json()) as RideRequestPublic
+}
+
+/** GET /requests/{id}/mine -- the owner's own privileged status + reveal
+ * read (never the coarse/public GET /requests/{id} shape; see
+ * MyRequestStatus's own comment in types.ts for why a separate read is
+ * needed at all). */
+export async function getMyRequestStatus(
+  requestId: string,
+  signal?: AbortSignal,
+): Promise<MyRequestStatus> {
+  const response = await fetch(`${API_BASE_URL}/requests/${requestId}/mine`, { signal })
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "couldn't load your request -- try again")
+  }
+  return (await response.json()) as MyRequestStatus
+}
+
+/** POST /requests/{id}/cancel -- withdraws an OPEN request. 409s (surfaced
+ * as an ApiError) if it's already matched, expired or cancelled. */
+export async function cancelRideRequest(
+  requestId: string,
+  signal?: AbortSignal,
+): Promise<RideRequestPublic> {
+  const response = await fetch(`${API_BASE_URL}/requests/${requestId}/cancel`, {
+    method: 'POST',
+    signal,
+  })
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "couldn't cancel this request -- try again")
+  }
+  return (await response.json()) as RideRequestPublic
+}
+
+/** The WebSocket URL for /matches, same-origin as whatever's serving this
+ * page -- relative, like every other call in this file, so Vite's dev
+ * proxy (vite.config.ts, `ws: true`) and Phase 2's nginx both just work
+ * with no separate env var. Exported as a function (not a constant) so
+ * tests can see it's called with the right value without needing a real
+ * `window.location`. */
+export function matchesSocketUrl(): string {
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  return `${protocol}//${window.location.host}${API_BASE_URL}/matches`
 }

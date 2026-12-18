@@ -3,6 +3,7 @@ import type { ChangeEvent, KeyboardEvent } from 'react'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useMutation } from '@tanstack/react-query'
+import { Link } from 'react-router-dom'
 import { z } from 'zod'
 import { ApiError, createRideRequest, geocodePlace } from '../api/client'
 import type { RideRequestCreate, RideRequestPublic, Schedule } from '../api/types'
@@ -351,8 +352,13 @@ export function PostRide() {
           contact details stay hidden until someone matches with you.
         </p>
         <p>
-          Keep this request id somewhere safe for now: <code>{submitted.id}</code>. There's no My
-          request page yet to look it up again, so this is the only place it's shown.
+          <Link to={`/mine/${submitted.id}`} className={styles.primaryAction}>
+            See your request's status
+          </Link>
+        </p>
+        <p className={styles.hint}>
+          Bookmark that link or keep this id somewhere safe: <code>{submitted.id}</code> -- there's
+          no way to look it up again otherwise.
         </p>
       </div>
     )

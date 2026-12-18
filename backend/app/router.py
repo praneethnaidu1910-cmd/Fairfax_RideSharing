@@ -168,6 +168,40 @@ def get_request(
     return to_public(target)
 
 
+@router.get("/requests/{request_id}/mine")
+def get_own_request_status(request_id: UUID, request: Request) -> dict:
+    """JSON equivalent of `/mine/{request_id}` (app/web.py's
+    my_request_status(), the Jinja "my request" page) -- the request id in
+    the URL is this caller's own proof of ownership, the same trust model
+    `POST /requests/{id}/cancel` already uses.
+
+    The React "My request" page (TASKS.md #87) needs this because
+    GET /requests/{id} above never exposes `matched_with` to anyone, not
+    even a request's own owner -- only to the matched counterpart, by
+    design (see get_request()'s own docstring). That's fine for a rider who
+    is live on `/matches` when their MatchGroup event arrives: the event
+    itself carries both ids, so the client already knows its counterpart's
+    id and can call GET /requests/{counterpart_id}?viewer_request_id=
+    directly. But a rider who reconnects after missing that one event (a
+    dropped WebSocket, a backgrounded tab, or just opening `/mine/{id}`
+    fresh after already having matched) has no way to learn who they
+    matched with from the public API at all -- the Jinja page sidesteps
+    this entirely by reading app.state.store directly, server-side, which
+    a JSON API client can't do. Reuses store.get() + to_public(), the same
+    two calls my_request_status() already makes -- not a second privacy or
+    matching code path.
+    """
+    store = request.app.state.store
+    mine = store.get(request_id)
+    if mine is None:
+        raise HTTPException(status_code=404, detail="request not found")
+
+    reveal = None
+    if mine.matched_with is not None:
+        reveal = store.get(mine.matched_with)
+    return {"status": to_public(mine).status.value, "reveal": reveal}
+
+
 @router.post("/requests/{request_id}/cancel", response_model=RideRequestPublic)
 def cancel_request(request_id: UUID, request: Request) -> RideRequestPublic:
     """Poster-initiated withdrawal (TASKS.md #15) -- SCOPE.md's "live

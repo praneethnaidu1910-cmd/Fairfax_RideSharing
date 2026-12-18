@@ -144,6 +144,10 @@ describe('PostRide', () => {
     expect(screen.getByText('Fairfax area')).toBeInTheDocument()
     expect(screen.getByText('Reston area')).toBeInTheDocument()
     expect(screen.getByText('req-123')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: /see your request's status/i })).toHaveAttribute(
+      'href',
+      '/mine/req-123',
+    )
 
     const requestsCall = fetchMock.mock.calls.find((call) =>
       String(call[0]).includes('/requests'),
