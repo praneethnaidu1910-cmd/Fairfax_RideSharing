@@ -38,3 +38,18 @@ export interface RideRequestPublic {
   status: string
   posted_at: string
 }
+
+// GET /requests' shape -- the open-requests list anyone can browse.
+// Deliberately has no `id` (see backend/app/schemas.py's
+// RideRequestListItem docstring: that used to be a real, exploitable
+// privacy hole, not a defense-in-depth nicety) -- never add one here to
+// "match" RideRequestPublic without reading why first.
+export interface RideRequestListItem {
+  rider_id: string
+  origin_area: string
+  destination_area: string
+  schedule: Schedule
+  seats_needed: number
+  status: string
+  posted_at: string
+}

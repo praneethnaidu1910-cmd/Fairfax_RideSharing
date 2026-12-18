@@ -156,22 +156,65 @@ Kubernetes, AWS, and a deploy pipeline.
   - Each `LocationField` also got a `data-testid` (`origin`/`destination`)
     so tests can scope to "the button next to *this* field" without
     relying on CSS Modules' hashed class names holding still.
-- **Not done yet**: Browse, My request, Report a problem, the optional
-  Leaflet map. A freshly-posted request has nowhere to go yet -- the
-  success screen just prints the id inline and says so, since there's no
-  My request page to link to. No Playwright tests committed yet (the ad
-  hoc script above was a manual check, not a test file -- Playwright
-  itself isn't installed as a project dependency, and doing that properly
-  wants a real backend + Postgres running alongside it, which is more than
-  this commit's budget). No Lighthouse run. The existing Jinja pages
+- **Progress (2026-12-18 morning, same branch):** built the **Browse**
+  page (`src/pages/Browse.tsx`), route `/browse`, reading the already-
+  public `GET /requests` (coarse fields only, no id -- same
+  `RideRequestListItem` shape the backend already locked down, added to
+  `src/api/types.ts`/`client.ts` as its own type rather than widening
+  `RideRequestPublic`).
+  - Cards show rider name, seat count, coarse origin/destination area, a
+    status badge, and the schedule (one-off window or recurring weekdays
+    + time window, same day-name formatting `templates/browse.html`
+    already used, just in TSX). Loading, empty (with a link to Post a
+    ride), and error (with a retry button, using the same `ApiError`
+    message plumbing `PostRide.tsx` already has) states are all real, not
+    placeholders -- there's no bare screen at any point.
+  - Client-side filters for area (free-text, matches origin or
+    destination), day, and seats, per the build plan. The backend has no
+    query params for this, and adding them wasn't this task's job (the
+    acceptance criterion is the UI having filters, not the API), so they
+    filter the one page of open requests the client already has. A day
+    filter on a one-off request reads the weekday off its own
+    (already-fuzzed) `earliest_departure` -- fuzzing never crosses a day
+    boundary, so this is safe to do client-side without re-deriving
+    anything the backend didn't already compute.
+  - 7 new Vitest + Testing Library tests (`Browse.test.tsx`): loading,
+    empty, error+retry, card contents for both schedule kinds, area
+    filter, seats filter, and the "no open requests match these filters"
+    state. 18 total now (11 existing + 7 new).
+  - All four non-Playwright/Lighthouse acceptance checks pass for real:
+    `npm run lint` (clean beyond the pre-existing `watch()` warning noted
+    above), `npm run typecheck` (clean), `npm run test` (18 passed), `npm
+    run build` (succeeds, ~434 KB JS / ~134 KB gzipped).
+  - Also drove this one in the real headless Chromium this sandbox has
+    (same approach as the Post a ride commit), with `/requests` mocked
+    via route interception at a 360px viewport: both schedule kinds
+    render correctly, the area filter hides/shows the right cards, the
+    seats filter does too, and the no-match message appears -- no console
+    errors. Caught nothing this time; a good sign the Vitest suite's own
+    coverage here was actually adequate going in, not that I didn't look.
+  - Also ran `cd backend && pytest` after `service postgresql start` --
+    needed a fresh `CREATE ROLE fairfax_app` + `CREATE DATABASE
+    fairfax_ridesharing_test` first, since the sandbox's Postgres starts
+    empty each run; conftest.py's own migration fixture doesn't create
+    the role/database, only the schema inside one that already exists.
+    264 passed, same as before this commit -- confirms this frontend-only
+    change didn't touch backend behavior, not that it could have.
+- **Not done yet**: My request, Report a problem, the optional Leaflet
+  map. A freshly-posted request still has nowhere to go -- the success
+  screen still just prints the id inline, since My request doesn't exist
+  yet to link to. Still no Playwright tests committed as a project
+  dependency (the ad hoc scripts above are manual checks, not test
+  files), still no Lighthouse run. The existing Jinja pages
   (`backend/app/web.py` + `templates/`) are still untouched.
-- Still a 3-to-5-day phase, still one commit this run, still genuinely not
-  done -- not a scope call, just size. Continuing it next run: Browse
-  (the open-requests list, `GET /requests`, coarse fields only) is the
-  natural next slice, since My request only makes sense once there's a
-  request id to land on after posting -- which argues for building My
-  request right after Browse, then wiring the success screen above to
-  actually link to it instead of just printing the id.
+- Still a 3-to-5-day phase, still genuinely not done -- not a scope call,
+  just size. Continuing it next run: My request (`/mine/:id`, live status
+  over the `/matches` WebSocket with reconnect/backoff, the match reveal,
+  cancel with confirmation -- porting `app/static/live.js`'s own
+  reconnect/retry/settled logic rather than a thinner rewrite, since that
+  logic exists for real races this exact app hit before) is the natural
+  next slice, then wiring the Post a ride success screen to actually link
+  to it instead of printing the id inline.
 
 ### 88. Phase 2: containers and the local full stack
 - Do the Phase 2 section of `docs/BUILD_PLAN.md` (multi-stage non-root

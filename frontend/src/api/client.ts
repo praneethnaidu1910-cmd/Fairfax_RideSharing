@@ -1,4 +1,4 @@
-import type { Location, RideRequestCreate, RideRequestPublic } from './types'
+import type { Location, RideRequestCreate, RideRequestListItem, RideRequestPublic } from './types'
 
 // Empty by default: in dev, Vite's own server.proxy (vite.config.ts) forwards
 // these same relative paths to the backend, so no origin needs hardcoding
@@ -56,6 +56,17 @@ export async function geocodePlace(query: string, signal?: AbortSignal): Promise
     throw await parseErrorResponse(response, "couldn't look up that place -- try again")
   }
   return (await response.json()) as Location
+}
+
+/** GET /requests -- the open-requests list anyone can browse. Coarse
+ * fields only, no id (see RideRequestListItem's own comment in types.ts
+ * for why that omission is load-bearing). */
+export async function listOpenRequests(signal?: AbortSignal): Promise<RideRequestListItem[]> {
+  const response = await fetch(`${API_BASE_URL}/requests`, { signal })
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "couldn't load open requests -- try again")
+  }
+  return (await response.json()) as RideRequestListItem[]
 }
 
 /** POST /requests -- posts a new ride request. */
