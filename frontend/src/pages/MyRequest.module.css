@@ -57,6 +57,10 @@
   margin: 0;
 }
 
+.reportLink {
+  margin: var(--space-3) 0 0;
+}
+
 .cancelArea {
   display: flex;
   flex-direction: column;
@@ -76,6 +80,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  text-decoration: none;
   padding: var(--space-3) var(--space-5);
   border-radius: var(--radius-sm);
   font-weight: 600;

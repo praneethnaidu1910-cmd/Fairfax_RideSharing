@@ -5,6 +5,7 @@ import { Home } from './pages/Home'
 import { MyRequest } from './pages/MyRequest'
 import { NotFound } from './pages/NotFound'
 import { PostRide } from './pages/PostRide'
+import { ReportProblem } from './pages/ReportProblem'
 
 export function App() {
   return (
@@ -14,6 +15,7 @@ export function App() {
         <Route path="/post" element={<PostRide />} />
         <Route path="/browse" element={<Browse />} />
         <Route path="/mine/:id" element={<MyRequest />} />
+        <Route path="/report/:requestId" element={<ReportProblem />} />
         <Route path="*" element={<NotFound />} />
       </Routes>
     </Layout>

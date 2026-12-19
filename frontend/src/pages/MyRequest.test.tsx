@@ -144,6 +144,10 @@ describe('MyRequest', () => {
     expect(await screen.findByText(/matched! your ride partner/i)).toBeInTheDocument()
     expect(screen.getByText('Sam')).toBeInTheDocument()
     expect(screen.getByText('sam@example.com')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: /report a problem with this match/i })).toHaveAttribute(
+      'href',
+      '/report/req-2?reporter=req-1',
+    )
   })
 
   it('ignores a MatchGroup that does not name this request', async () => {

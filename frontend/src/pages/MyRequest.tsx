@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { Query } from '@tanstack/react-query'
-import { useParams } from 'react-router-dom'
+import { Link, useParams } from 'react-router-dom'
 import { ApiError, cancelRideRequest, getMyRequestStatus, matchesSocketUrl } from '../api/client'
 import type { MatchGroup, MyRequestStatus, Schedule } from '../api/types'
 import { NotFound } from './NotFound'
@@ -191,6 +191,11 @@ export function MyRequest() {
                 <dt>Schedule</dt>
                 <dd>{formatSchedule(data.reveal.schedule)}</dd>
               </dl>
+              <p className={styles.reportLink}>
+                <Link to={`/report/${data.reveal.id}?reporter=${id}`} className={styles.secondaryAction}>
+                  Report a problem with this match
+                </Link>
+              </p>
             </div>
           ) : (
             <p>You've been matched -- reload this page to see your ride partner's details.</p>

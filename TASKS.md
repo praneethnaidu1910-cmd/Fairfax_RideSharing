@@ -279,19 +279,67 @@ Kubernetes, AWS, and a deploy pipeline.
     nothing a Vitest suite would ever catch since every test `QueryClient`
     already sets `retry: false`. Doesn't break this phase or turn a test
     red, so logged rather than fixed per the rule above.
-- **Not done yet**: Report a problem, the optional Leaflet map. Still no
-  Playwright tests committed as a project dependency (the ad hoc scripts
-  above are manual checks, not test files), still no Lighthouse run. The
+- **Progress (2026-12-19 morning, same branch):** built the **Report a
+  problem** page (`src/pages/ReportProblem.tsx`), route
+  `/report/:requestId`, no backend changes -- `POST /requests/{id}/report`
+  already existed and does.
+  - The one place this links from so far: My request's reveal, once
+    matched, now has a "Report a problem with this match" link to
+    `/report/<counterpart's reveal.id>?reporter=<my own id>`. The query
+    param, not a second route param, because it's optional on the backend
+    (`reporter_request_id`) -- a rider who somehow lands on this URL without
+    one (there's no other link to it yet, but the route itself doesn't
+    assume one) can still file a report, it just won't carry proof of who
+    filed it.
+  - One field (`reason`, a textarea), required and capped at 500 chars
+    client-side to match the backend's own `MAX_TEXT_FIELD_LENGTH`, same
+    `aria-invalid`/`aria-describedby`/`role="alert"` pattern as every other
+    form in this app. On success, a confirmation screen, no exact wording
+    about what happens to the report (there's deliberately no moderation
+    workflow yet, per `reports.py`'s own docstring) -- just that it's
+    logged, and a link back to `/mine/{reporter}` (or home, if there's no
+    reporter id to link back to).
+  - 5 new Vitest + Testing Library tests (`ReportProblem.test.tsx`): blank
+    reason rejected, whitespace-only reason rejected the same way, a real
+    submit asserting the exact JSON body (`reason` + `reporter_request_id`)
+    sent to `POST /requests/{id}/report`, the reporter-less case (no
+    `reporter_request_id` key in the body at all, not an empty string, and
+    the confirmation links home instead of to `/mine/undefined`), and a
+    failed submit (404) shown in plain language without clearing what was
+    typed. Plus 1 new assertion on `MyRequest.test.tsx`'s existing matched
+    test, for the new link's `href`. 34 total now (28 existing + 5 new + 1
+    extended). All four non-Playwright/Lighthouse acceptance checks pass
+    for real: `npm run lint` (clean beyond the pre-existing `watch()`
+    warning), `npm run typecheck` (clean), `npm run test` (34 passed),
+    `npm run build` (succeeds, ~442 KB JS / ~136 KB gzipped).
+  - Also drove it in this sandbox's real headless Chromium (`/opt/pw-
+    browsers/chromium`) against `npm run dev`, with the report POST mocked
+    via Playwright route interception at a 360px viewport: empty submit
+    shows the validation error with no network call, a real submit sends
+    exactly `{"reason": "...", "reporter_request_id": "req-1"}` to
+    `/requests/req-2/report`, the confirmation screen renders with the
+    right back-link href, no console errors.
+  - Also ran `cd backend && pytest` after `service postgresql start` (fresh
+    role/database, as this sandbox needs every run) -- 269 passed, same as
+    before this commit; this was a frontend-only change and touched no
+    backend code.
+- **Not done yet**: the optional Leaflet map. Still no Playwright tests
+  committed as a project dependency (the ad hoc scripts above and in this
+  commit are manual checks, not test files), still no Lighthouse run. The
   existing Jinja pages (`backend/app/web.py` + `templates/`) are still
-  untouched. The app-wide slow-error-state issue just above is also still
+  untouched. The app-wide slow-error-state issue noted above is also still
   open.
 - Still a 3-to-5-day phase, still genuinely not done -- not a scope call,
-  just size. Continuing it next run: Report a problem
-  (`POST /requests/{id}/report`, already exists and needs no backend work)
-  is the natural next slice, small enough to actually finish Phase 1's
-  page list; then Playwright as a committed dependency and a first
-  Lighthouse run, which are what the phase's own acceptance criteria
-  actually ask for and neither exists yet.
+  just size. All five required pages now exist, though, which is the
+  bigger remaining gap closed. Continuing it next run: Playwright as a
+  committed project dependency and a first real Lighthouse run are what
+  the phase's own acceptance criteria actually ask for and neither exists
+  yet; the Leaflet map is explicitly optional in `docs/BUILD_PLAN.md` and
+  can wait. Once Playwright and Lighthouse are in, the next commit after
+  that should remove the Jinja pages (`backend/app/web.py`'s Jinja routes +
+  `backend/app/templates/`) now that the React pages cover the same
+  ground, per the build plan's own instruction to do that "in a separate
+  commit."
 
 ### 88. Phase 2: containers and the local full stack
 - Do the Phase 2 section of `docs/BUILD_PLAN.md` (multi-stage non-root

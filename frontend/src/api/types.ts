@@ -74,6 +74,15 @@ export interface MatchGroup {
   reason: string
 }
 
+// POST /requests/{id}/report body (mirrors backend/app/schemas.py's
+// AbuseReportCreate). `reporter_request_id` is optional -- the same no-login
+// "proof of involvement" as elsewhere, but it's fine to omit: someone
+// reporting a request they only saw in Browse never had one to begin with.
+export interface AbuseReportCreate {
+  reason: string
+  reporter_request_id?: string
+}
+
 // GET /requests' shape -- the open-requests list anyone can browse.
 // Deliberately has no `id` (see backend/app/schemas.py's
 // RideRequestListItem docstring: that used to be a real, exploitable

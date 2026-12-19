@@ -1,4 +1,5 @@
 import type {
+  AbuseReportCreate,
   Location,
   MyRequestStatus,
   RideRequestCreate,
@@ -121,6 +122,27 @@ export async function cancelRideRequest(
     throw await parseErrorResponse(response, "couldn't cancel this request -- try again")
   }
   return (await response.json()) as RideRequestPublic
+}
+
+/** POST /requests/{id}/report -- flags a problem with a specific request.
+ * Durably stored server-side, never surfaced back in any response (the
+ * backend has no matching GET), so the only feedback this gives a rider is
+ * whether the write itself succeeded. */
+export async function reportRideRequest(
+  requestId: string,
+  payload: AbuseReportCreate,
+  signal?: AbortSignal,
+): Promise<{ status: string }> {
+  const response = await fetch(`${API_BASE_URL}/requests/${requestId}/report`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal,
+  })
+  if (!response.ok) {
+    throw await parseErrorResponse(response, "couldn't send your report -- try again")
+  }
+  return (await response.json()) as { status: string }
 }
 
 /** The WebSocket URL for /matches, same-origin as whatever's serving this
