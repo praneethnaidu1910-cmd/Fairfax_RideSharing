@@ -12,6 +12,12 @@ dist
 dist-ssr
 *.local
 
+# Playwright's own run output (e2e/ -- the tests themselves -- is committed)
+/test-results/
+/playwright-report/
+/blob-report/
+/playwright/.cache/
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

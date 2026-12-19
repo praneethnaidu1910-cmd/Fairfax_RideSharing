@@ -323,23 +323,74 @@ Kubernetes, AWS, and a deploy pipeline.
     role/database, as this sandbox needs every run) -- 269 passed, same as
     before this commit; this was a frontend-only change and touched no
     backend code.
-- **Not done yet**: the optional Leaflet map. Still no Playwright tests
-  committed as a project dependency (the ad hoc scripts above and in this
-  commit are manual checks, not test files), still no Lighthouse run. The
-  existing Jinja pages (`backend/app/web.py` + `templates/`) are still
-  untouched. The app-wide slow-error-state issue noted above is also still
-  open.
-- Still a 3-to-5-day phase, still genuinely not done -- not a scope call,
-  just size. All five required pages now exist, though, which is the
-  bigger remaining gap closed. Continuing it next run: Playwright as a
-  committed project dependency and a first real Lighthouse run are what
-  the phase's own acceptance criteria actually ask for and neither exists
-  yet; the Leaflet map is explicitly optional in `docs/BUILD_PLAN.md` and
-  can wait. Once Playwright and Lighthouse are in, the next commit after
-  that should remove the Jinja pages (`backend/app/web.py`'s Jinja routes +
-  `backend/app/templates/`) now that the React pages cover the same
-  ground, per the build plan's own instruction to do that "in a separate
-  commit."
+- **Progress (2026-12-19 evening, same branch):** added Playwright as a
+  real, committed project dependency (`@playwright/test` in
+  `package.json`, `frontend/playwright.config.ts`, `frontend/e2e/`) and
+  ran a first real Lighthouse pass -- the two acceptance checks this
+  phase was still missing.
+  - `e2e/` has 5 tests across 4 spec files, run at both a 360px mobile
+    viewport and a 1280px desktop viewport (`playwright.config.ts`'s two
+    projects -- 10 runs total): empty-submit validation (and that typing
+    into a field clears its own error -- the exact bug fixed while
+    building Post a ride), posting a ride and seeing it in Browse, cancel
+    with its confirm/back-out step, and two riders going the same way at
+    an overlapping time both getting the live match reveal over the real
+    `/matches` WebSocket. `GET /geocode` is mocked in every spec
+    (`e2e/helpers.ts`'s `mockGeocode`) for the same reason the backend's
+    own test suite mocks the same call -- this sandbox's network policy
+    denies `nominatim.openstreetmap.org` outright -- but every other call
+    is a real round trip against a real backend + Postgres. `npm run
+    typecheck` covers `e2e/` too now (`tsconfig.e2e.json`, referenced from
+    the root `tsconfig.json`), and `vite.config.ts`'s Vitest `exclude` now
+    keeps `e2e/**` out of `npm run test` (Vitest's default glob picked
+    those files up too and failed them, since they call Playwright's
+    `test`, not Vitest's).
+  - Ran the suite 4 times in a row against the local stack (real
+    `uvicorn` + a local Postgres 16, `npm run dev`): 10/10 every time. The
+    coordinates two riders need to actually match, or a request needs to
+    *not* accidentally match, are generated per test run
+    (`e2e/helpers.ts`'s `isolatedOrigin`/`isolationSalt`) rather than
+    fixed -- this suite has no per-run database reset (no Compose stack
+    to tear one down and recreate yet, that's Phase 2), so leftover open
+    requests from earlier runs really do accumulate, and a fixed test
+    fixture would eventually land in the same H3 bucket as one of its own
+    prior runs and silently cross-match. Caught this for real, not just
+    reasoned about it: a first version offset both lat and lng by the
+    *same* amount, which only ever placed a point on one fixed line, and
+    the committed post-and-browse spec actually failed on its second and
+    third runs (a brand-new rider immediately "matched" a leftover row
+    from an earlier run and vanished from the open list) before switching
+    to two independently-hashed offsets fixed it for good.
+  - All four of the phase's non-Playwright/Lighthouse checks still pass:
+    `npm run lint` (clean beyond the pre-existing `watch()` warning),
+    `npm run typecheck` (clean, `e2e/` included), `npm run test` (33
+    passed, Vitest only), `npm run build` (succeeds). `cd backend &&
+    pytest` also still 269 passed -- confirmed this was frontend-only.
+  - Lighthouse (mobile emulation + throttling, the production build via
+    `vite preview`): Home, Post a ride and Browse all scored 100
+    performance / 100 accessibility -- past the build plan's 90/95
+    targets. Numbers and the exact commands are in `docs/RESULTS.md`,
+    with the caveat that a tiny SPA on `localhost` with no CDN or real
+    load is a different measurement than Phase 5's eventual real deploy.
+    `vite.config.ts` also gained a `preview.proxy` (mirroring `server
+    .proxy`) so `vite preview` -- what Lighthouse actually measures --
+    doesn't 404 every API call Browse and Post a ride make.
+- **Not done yet**: the optional Leaflet map, the existing Jinja pages
+  (`backend/app/web.py` + `templates/`, still untouched), and the
+  app-wide slow-error-state issue noted above. Also not done: a frontend
+  CI workflow (there's still only `.github/workflows/backend.yml`) and a
+  Lighthouse *CI* job, as opposed to the one-off local run just recorded
+  -- out of scope for tonight's single commit, worth its own task.
+- Still a 3-to-5-day phase, but this is the last of the phase's own
+  required acceptance checks (`npm run lint`, `typecheck`, `test` and
+  `build` pass; Playwright passes against the local stack; Lighthouse
+  scores are in `docs/RESULTS.md`) -- all now genuinely true, just not
+  yet run anywhere but this sandbox. Continuing it next run: remove the
+  Jinja pages (`backend/app/web.py`'s Jinja routes + `backend/app
+  /templates/`) now that the React pages cover the same ground, per the
+  build plan's own instruction to do that "in a separate commit" -- then
+  decide whether a frontend CI workflow belongs in this phase's PR or is
+  its own follow-up task.
 
 ### 88. Phase 2: containers and the local full stack
 - Do the Phase 2 section of `docs/BUILD_PLAN.md` (multi-stage non-root
