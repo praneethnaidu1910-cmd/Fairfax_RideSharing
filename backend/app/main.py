@@ -133,7 +133,9 @@ app.include_router(dispatch_router)
 app.include_router(requests_router)
 app.include_router(web_router)
 app.mount(
-    "/static", StaticFiles(directory=str(Path(__file__).parent / "static")), name="static"
+    "/static",
+    StaticFiles(directory=str(Path(__file__).parent / "static")),
+    name="static",
 )
 
 

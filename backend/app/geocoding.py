@@ -94,7 +94,9 @@ def geocode_place(place_name: str) -> Location:
     response.raise_for_status()
     results = response.json()
     if not results:
-        raise PlaceNotFoundError(f"no match for {place_name!r} in the Northern Virginia area")
+        raise PlaceNotFoundError(
+            f"no match for {place_name!r} in the Northern Virginia area"
+        )
 
     top = results[0]
     try:

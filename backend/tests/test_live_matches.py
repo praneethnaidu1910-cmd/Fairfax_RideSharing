@@ -22,7 +22,9 @@ NEAR_FAIRFAX = (38.8500, -77.3100)
 ALDIE = (38.9757, -77.6122)
 
 
-def _one_off_payload(rider_id, origin, destination, minutes_from_now, duration_minutes, contact):
+def _one_off_payload(
+    rider_id, origin, destination, minutes_from_now, duration_minutes, contact
+):
     earliest = datetime.utcnow() + timedelta(minutes=minutes_from_now)
     latest = earliest + timedelta(minutes=duration_minutes)
     return {
@@ -42,15 +44,18 @@ def test_two_simultaneous_websocket_connections_both_see_the_same_match():
     # The two-browser-tabs case itself: before engine.subscribe() existed,
     # only one of two simultaneous /matches connections would ever get a
     # given match (they shared one queue, competing-consumer style).
-    payload_a = _one_off_payload("rider-live-a", FAIRFAX, ALDIE, 120, 30, contact="555-0401")
+    payload_a = _one_off_payload(
+        "rider-live-a", FAIRFAX, ALDIE, 120, 30, contact="555-0401"
+    )
     payload_b = _one_off_payload(
         "rider-live-b", NEAR_FAIRFAX, ALDIE, 125, 30, contact="555-0402"
     )
 
     with TestClient(app) as client:
-        with client.websocket_connect("/matches") as tab_a, client.websocket_connect(
-            "/matches"
-        ) as tab_b:
+        with (
+            client.websocket_connect("/matches") as tab_a,
+            client.websocket_connect("/matches") as tab_b,
+        ):
             a = client.post("/requests", json=payload_a).json()
             # Both tabs are the *same* rider watching their own request
             # (rider-live-a) -- that's the real two-tabs scenario, so both
@@ -96,14 +101,18 @@ def test_a_connection_never_receives_a_match_it_did_not_register_for():
     queue the whole time and got silently dropped, unsent, because it was
     never named by a registration.
     """
-    payload_a = _one_off_payload("rider-eve-a", FAIRFAX, ALDIE, 120, 30, contact="eve-secret-a")
+    payload_a = _one_off_payload(
+        "rider-eve-a", FAIRFAX, ALDIE, 120, 30, contact="eve-secret-a"
+    )
     payload_b = _one_off_payload(
         "rider-eve-b", NEAR_FAIRFAX, ALDIE, 125, 30, contact="eve-secret-b"
     )
     HERNDON = (38.9696, -77.3861)
     RESTON = (38.9586, -77.3570)
     NEAR_HERNDON = (38.9700, -77.3865)
-    payload_c = _one_off_payload("rider-eve-c", HERNDON, RESTON, 60, 20, contact="555-0701")
+    payload_c = _one_off_payload(
+        "rider-eve-c", HERNDON, RESTON, 60, 20, contact="555-0701"
+    )
     payload_d = _one_off_payload(
         "rider-eve-d", NEAR_HERNDON, RESTON, 62, 20, contact="555-0702"
     )
@@ -215,7 +224,9 @@ def test_a_connection_that_disconnects_after_registering_is_unsubscribed_even_wi
 
 
 def test_mine_page_shows_waiting_before_match_and_reveal_after():
-    payload_a = _one_off_payload("rider-mine-a", FAIRFAX, ALDIE, 120, 30, contact="555-0501")
+    payload_a = _one_off_payload(
+        "rider-mine-a", FAIRFAX, ALDIE, 120, 30, contact="555-0501"
+    )
     payload_b = _one_off_payload(
         "rider-mine-b", NEAR_FAIRFAX, ALDIE, 125, 30, contact="555-0502"
     )
@@ -230,7 +241,7 @@ def test_mine_page_shows_waiting_before_match_and_reveal_after():
 
         with client.websocket_connect("/matches") as websocket:
             websocket.send_json({"request_id": a["id"]})
-            b = client.post("/requests", json=payload_b).json()
+            client.post("/requests", json=payload_b)
             websocket.receive_json()  # block until actually matched
 
         matched_page = client.get(f"/mine/{a['id']}")
@@ -255,7 +266,9 @@ def test_mine_page_shows_cancelled_not_still_waiting_after_cancel():
     # "Waiting for a match" message as a genuinely open one, which is
     # actively misleading: the poster who just cancelled reloads this page
     # and is told their request is still live.
-    payload = _one_off_payload("rider-mine-cancel", FAIRFAX, ALDIE, 120, 30, contact="555-0601")
+    payload = _one_off_payload(
+        "rider-mine-cancel", FAIRFAX, ALDIE, 120, 30, contact="555-0601"
+    )
 
     with TestClient(app) as client:
         created = client.post("/requests", json=payload).json()

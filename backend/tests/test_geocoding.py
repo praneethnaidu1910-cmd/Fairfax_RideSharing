@@ -46,7 +46,9 @@ def test_geocode_place_resolves_known_place(mock_get, mock_wait):
 
 @patch("app.geocoding._wait_for_rate_limit")
 @patch("app.geocoding.httpx.get")
-def test_geocode_place_sends_identifying_user_agent_and_virginia_bounds(mock_get, mock_wait):
+def test_geocode_place_sends_identifying_user_agent_and_virginia_bounds(
+    mock_get, mock_wait
+):
     mock_get.return_value = _fake_response([{"lat": "38.9", "lon": "-77.4"}])
 
     geocode_place("Fairfax Corner")
@@ -77,7 +79,9 @@ def test_geocode_place_rejects_empty_input_without_calling_api(mock_get):
 
 @patch("app.geocoding._wait_for_rate_limit")
 @patch("app.geocoding.httpx.get")
-def test_geocode_place_raises_clear_error_on_an_out_of_range_coordinate(mock_get, mock_wait):
+def test_geocode_place_raises_clear_error_on_an_out_of_range_coordinate(
+    mock_get, mock_wait
+):
     # Nominatim is a real third-party service this sandbox can't call for
     # real (see this file's module docstring) -- so a malformed or garbage
     # result is a real possibility this code has to handle itself, not
@@ -95,7 +99,9 @@ def test_geocode_place_raises_clear_error_on_an_out_of_range_coordinate(mock_get
 
 @patch("app.geocoding._wait_for_rate_limit")
 @patch("app.geocoding.httpx.get")
-def test_geocode_place_raises_clear_error_on_a_non_numeric_coordinate(mock_get, mock_wait):
+def test_geocode_place_raises_clear_error_on_a_non_numeric_coordinate(
+    mock_get, mock_wait
+):
     # Same gap as the out-of-range case above, but hitting float()'s own
     # ValueError instead of Location's validator -- a non-numeric "lat"/
     # "lon" string from a malformed upstream result crashed the same way.
@@ -107,7 +113,9 @@ def test_geocode_place_raises_clear_error_on_a_non_numeric_coordinate(mock_get, 
 
 @patch("app.geocoding._wait_for_rate_limit")
 @patch("app.geocoding.httpx.get")
-def test_geocode_place_propagates_http_errors_instead_of_a_silent_wrong_match(mock_get, mock_wait):
+def test_geocode_place_propagates_http_errors_instead_of_a_silent_wrong_match(
+    mock_get, mock_wait
+):
     response = MagicMock()
     response.raise_for_status.side_effect = httpx.HTTPStatusError(
         "boom", request=MagicMock(), response=MagicMock(status_code=503)
@@ -125,9 +133,10 @@ def test_rate_limit_waits_at_least_one_second_between_real_calls():
     # Two monotonic() reads per call (elapsed check, then recording the
     # call): first call is "far" from t=0 so it doesn't wait; second call
     # lands 0.2s after the first, so it should sleep the remaining 0.8s.
-    with patch(
-        "app.geocoding.time.monotonic", side_effect=[100.0, 100.0, 100.2, 100.4]
-    ), patch("app.geocoding.time.sleep") as mock_sleep:
+    with (
+        patch("app.geocoding.time.monotonic", side_effect=[100.0, 100.0, 100.2, 100.4]),
+        patch("app.geocoding.time.sleep") as mock_sleep,
+    ):
         geocoding._wait_for_rate_limit()
         geocoding._wait_for_rate_limit()
 
@@ -196,7 +205,9 @@ def test_geocode_endpoint_returns_location_for_known_place(mock_geocode_place):
 
 
 @patch("app.router.geocode_place")
-def test_geocode_endpoint_404s_with_clear_error_for_unrecognized_place(mock_geocode_place):
+def test_geocode_endpoint_404s_with_clear_error_for_unrecognized_place(
+    mock_geocode_place,
+):
     mock_geocode_place.side_effect = PlaceNotFoundError("no match for 'Nowhereville'")
 
     with TestClient(app) as client:
@@ -220,7 +231,8 @@ def test_geocode_endpoint_503s_instead_of_a_raw_500_on_a_nominatim_error_status(
         "boom",
         request=httpx.Request("GET", "https://nominatim.openstreetmap.org/search"),
         response=httpx.Response(
-            503, request=httpx.Request("GET", "https://nominatim.openstreetmap.org/search")
+            503,
+            request=httpx.Request("GET", "https://nominatim.openstreetmap.org/search"),
         ),
     )
 
@@ -232,7 +244,9 @@ def test_geocode_endpoint_503s_instead_of_a_raw_500_on_a_nominatim_error_status(
 
 
 @patch("app.router.geocode_place")
-def test_geocode_endpoint_503s_instead_of_a_raw_500_on_a_nominatim_timeout(mock_geocode_place):
+def test_geocode_endpoint_503s_instead_of_a_raw_500_on_a_nominatim_timeout(
+    mock_geocode_place,
+):
     # Same gap as the error-status case above, but hit via a transport-level
     # failure (httpx.ConnectTimeout, an httpx.RequestError subclass) instead
     # of a bad response status -- a timeout never even reaches

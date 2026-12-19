@@ -62,18 +62,6 @@ Kubernetes, AWS, and a deploy pipeline.
 
 ## Up next
 
-### 86. Phase 0: repo hygiene and backend CI
-- Do the Phase 0 section of `docs/BUILD_PLAN.md`: a README that matches
-  reality, `.github/workflows/backend.yml` (Python 3.11, Postgres 16
-  service, `alembic upgrade head`, `pytest` with coverage), ruff, gitleaks,
-  and a `Makefile`.
-- **Acceptance**: CI is green on the pull request with every test passing
-  and coverage written to `docs/RESULTS.md`.
-- The README was already rewritten on 2026-12-15 (it no longer says
-  "Scaffolding stage"), so skip that part. Update the test count in it
-  only if CI measures a different number.
-- Needs you: CI only runs on GitHub, so I check the green result myself.
-
 ### 87. Phase 1: React + TypeScript frontend
 - Do the Phase 1 section of `docs/BUILD_PLAN.md` (Vite, React 18, strict
   TypeScript, the six pages, mobile-first, WCAG 2.1 AA, Vitest and
@@ -82,6 +70,276 @@ Kubernetes, AWS, and a deploy pipeline.
 - **Acceptance**: `npm run lint`, `typecheck`, `test` and `build` pass;
   Playwright passes against the local stack; Lighthouse scores are in
   `docs/RESULTS.md`.
+- **Progress (2026-12-17, `feat/phase-1-react-frontend`, branched from
+  `feat/phase-0-repo-hygiene-and-backend-ci`'s tip since that PR isn't
+  merged to `main` yet):** scaffolded `frontend/` with Vite, React 18,
+  TypeScript in strict mode (`strict` + `noUncheckedIndexedAccess`), React
+  Router, TanStack Query, react-hook-form + zod (installed, not wired up
+  yet -- no form exists), CSS Modules with design tokens in
+  `src/styles/tokens.css` (colors incl. a dark-mode block, spacing, type
+  scale), and Vitest + React Testing Library. Oxlint (the template's
+  default, not ESLint) covers `npm run lint`; nothing in the build plan
+  requires ESLint specifically, just that lint passes.
+- Built the **Home** page for real: explains what the app is, a features
+  list pulled from the real privacy/matching behavior in the root
+  `README.md`, and links to Post a ride / Browse. Added a `NotFound` page so
+  clicking either link before those pages exist shows a real page instead
+  of a blank screen or a React Router crash -- intentional, not a bug.
+  3 Vitest + Testing Library tests on Home (heading text, both link hrefs).
+- All four of this task's non-Playwright/Lighthouse acceptance checks pass
+  for real, run locally: `npm run lint` (oxlint, clean), `npm run
+  typecheck` (`tsc -b --noEmit`, clean), `npm run test` (3 passed), `npm
+  run build` (typecheck + `vite build`, succeeds, ~284 KB JS / ~89 KB
+  gzipped).
+- **Progress (2026-12-17 evening, same branch):** built the **Post a ride**
+  page for real (`src/pages/PostRide.tsx`), a two-step form + review flow
+  on route `/post`:
+  - Fields: name, contact, pickup/destination place search backed by
+    `GET /geocode`, one-off vs. recurring schedule (radio-switched between
+    a datetime-local window and a weekday-checkbox + time-window pair),
+    seats needed. react-hook-form + zod (actually wired up this time, not
+    just installed) validate the whole thing, including cross-field rules
+    (latest not before earliest, at least one weekday, and -- the one
+    that's genuinely load-bearing -- a place must be successfully
+    *looked up*, not just typed, before continuing; editing the text after
+    a lookup clears the resolved coordinates so a stale lookup can never
+    be submitted). Every error is plain language, tied to its field with
+    `aria-invalid`/`aria-describedby`, and announced via `role="alert"`.
+  - Review step shows a plain-text summary and lets you go back and edit
+    before `POST /requests` actually fires. On success, it shows the
+    `origin_area`/`destination_area` strings the backend actually
+    returned -- i.e. what everyone *else* will see -- which is a decent
+    live check that the privacy rule (coarse area only, pre-match) is
+    actually being honored by this form, not just asserted.
+  - `vite.config.ts` now proxies `/geocode`, `/requests` and `/matches`
+    (WebSocket) to the backend in dev (`VITE_BACKEND_URL`, default
+    `http://localhost:8000`) -- no CORS env var needed locally; Phase 2's
+    nginx will do the equivalent for the built app.
+  - 8 new Vitest + Testing Library tests (`PostRide.test.tsx`, fetch
+    mocked): empty-submit validation, "typed but not looked up" rejected,
+    geocode-not-found surfaced in plain language, a full one-off post end
+    to end (asserts the actual JSON body sent to `POST /requests`), the
+    recurring weekday requirement, a full recurring post end to end, a
+    failed `POST /requests` shown without losing what was typed, and
+    Edit-goes-back-without-posting. 11 total now (3 existing Home + 8 new).
+  - All four non-Playwright/Lighthouse acceptance checks still pass for
+    real: `npm run lint` (oxlint -- one warning, not an error, flagging
+    react-hook-form's `watch()` as "incompatible" with React Compiler
+    memoization; harmless here, nothing in this file is memoized), `npm
+    run typecheck` (clean), `npm run test` (11 passed), `npm run build`
+    (succeeds, ~422 KB JS / ~130 KB gzipped -- up from ~284/89 KB, the
+    real cost of a real form library + validation + routing to a second
+    page).
+  - Beyond the four required checks, actually ran this one in a browser,
+    not just jsdom: this sandbox *does* have a usable headless Chromium
+    (`/opt/pw-browsers/chromium`, pre-installed) -- worth knowing for
+    Playwright/Lighthouse later, since the last note here said that was
+    untested. Started `npm run dev`, drove it with Playwright at a 360px
+    viewport: empty-submit shows all six expected errors, typing into a
+    field clears its own "enter a ___" error (confirmed a real bug this
+    way -- see below), the weekday checkboxes and focus ring render and
+    work, no console errors. Screenshot taken, not kept in the repo.
+  - **Bug found and fixed in the same commit** (not a separate bug-hunt --
+    this broke the page I was actively building, so it's in scope per the
+    rule above): the pickup/destination text inputs are driven by my own
+    `onQueryChange` handler calling `setValue()` directly (they're not
+    plain `register()` fields, since typing also has to clear any already-
+    resolved lat/lng) -- and `setValue()` without `{ shouldValidate: true
+    }` doesn't revalidate. So the "Enter a pickup location." /
+    "Enter a destination." errors from an empty first submit just sat
+    there, unchanged, even after typing a real place name into the field --
+    only caught because I actually looked at it running in a browser
+    instead of trusting that the Vitest suite (which types into the field
+    *before* ever submitting once) covered this order of operations. Fixed
+    by passing `{ shouldValidate: true }` on both `setValue` calls;
+    confirmed fixed with the same Playwright script, re-run after the fix.
+  - Each `LocationField` also got a `data-testid` (`origin`/`destination`)
+    so tests can scope to "the button next to *this* field" without
+    relying on CSS Modules' hashed class names holding still.
+- **Progress (2026-12-18 morning, same branch):** built the **Browse**
+  page (`src/pages/Browse.tsx`), route `/browse`, reading the already-
+  public `GET /requests` (coarse fields only, no id -- same
+  `RideRequestListItem` shape the backend already locked down, added to
+  `src/api/types.ts`/`client.ts` as its own type rather than widening
+  `RideRequestPublic`).
+  - Cards show rider name, seat count, coarse origin/destination area, a
+    status badge, and the schedule (one-off window or recurring weekdays
+    + time window, same day-name formatting `templates/browse.html`
+    already used, just in TSX). Loading, empty (with a link to Post a
+    ride), and error (with a retry button, using the same `ApiError`
+    message plumbing `PostRide.tsx` already has) states are all real, not
+    placeholders -- there's no bare screen at any point.
+  - Client-side filters for area (free-text, matches origin or
+    destination), day, and seats, per the build plan. The backend has no
+    query params for this, and adding them wasn't this task's job (the
+    acceptance criterion is the UI having filters, not the API), so they
+    filter the one page of open requests the client already has. A day
+    filter on a one-off request reads the weekday off its own
+    (already-fuzzed) `earliest_departure` -- fuzzing never crosses a day
+    boundary, so this is safe to do client-side without re-deriving
+    anything the backend didn't already compute.
+  - 7 new Vitest + Testing Library tests (`Browse.test.tsx`): loading,
+    empty, error+retry, card contents for both schedule kinds, area
+    filter, seats filter, and the "no open requests match these filters"
+    state. 18 total now (11 existing + 7 new).
+  - All four non-Playwright/Lighthouse acceptance checks pass for real:
+    `npm run lint` (clean beyond the pre-existing `watch()` warning noted
+    above), `npm run typecheck` (clean), `npm run test` (18 passed), `npm
+    run build` (succeeds, ~434 KB JS / ~134 KB gzipped).
+  - Also drove this one in the real headless Chromium this sandbox has
+    (same approach as the Post a ride commit), with `/requests` mocked
+    via route interception at a 360px viewport: both schedule kinds
+    render correctly, the area filter hides/shows the right cards, the
+    seats filter does too, and the no-match message appears -- no console
+    errors. Caught nothing this time; a good sign the Vitest suite's own
+    coverage here was actually adequate going in, not that I didn't look.
+  - Also ran `cd backend && pytest` after `service postgresql start` --
+    needed a fresh `CREATE ROLE fairfax_app` + `CREATE DATABASE
+    fairfax_ridesharing_test` first, since the sandbox's Postgres starts
+    empty each run; conftest.py's own migration fixture doesn't create
+    the role/database, only the schema inside one that already exists.
+    264 passed, same as before this commit -- confirms this frontend-only
+    change didn't touch backend behavior, not that it could have.
+- **Progress (2026-12-18 evening, same branch):** built **My request**
+  (`src/pages/MyRequest.tsx`), route `/mine/:id`.
+  - Added one backend JSON endpoint, `GET /requests/{id}/mine`
+    (`backend/app/router.py`'s `get_own_request_status()`): the JSON
+    equivalent of the Jinja `/mine/{id}` page's own privileged read
+    (`app/web.py`'s `my_request_status()`), reusing `store.get()` +
+    `to_public()`, not a second matching or privacy code path. Needed
+    because `GET /requests/{id}` never exposes `matched_with` to anyone,
+    not even a request's own owner -- only to the matched counterpart. A
+    rider live on `/matches` when their `MatchGroup` event arrives already
+    has the counterpart's id from that event, but one who reconnects after
+    missing it (a dropped socket, a backgrounded tab, just opening
+    `/mine/{id}` fresh after already matching) had no way at all to recover
+    it from the JSON API -- unlike the Jinja page, which reads the store
+    directly server-side on every reload. 5 new backend tests
+    (`test_requests_api.py`): waiting/no-reveal, 404, the actual
+    counterpart reveal once matched, cancelled, expired. 269 passed (264 +
+    5), confirmed with `cd backend && pytest` after `service postgresql
+    start` + the same fresh role/database creation as last time.
+  - The page itself: polls `GET /requests/{id}/mine` every 5s (mirrors
+    `app/static/live.js`'s own `STATUS_POLL_INTERVAL_MS`) as the reliable
+    fallback that catches a cancel/expiry/match even if this tab's socket
+    missed it, and stops polling once the status can never change again
+    (`isSettled()`). A `/matches` WebSocket connects alongside it, registers
+    this page's own request id on open exactly like `live.js` does, and on
+    a matching `MatchGroup` event just invalidates the status query to
+    refetch immediately rather than fetching the reveal itself a second,
+    separate way -- the poll and the push notification both land on the
+    same one read.
+  - **Did not** port `live.js`'s own retry logic as-is -- its own file
+    doesn't actually reconnect the WebSocket at all (it opens the socket
+    exactly once; the retry/settled logic in there is only around the
+    *reveal fetch* and the *status poll*, not the socket itself), so there
+    was nothing to port on that front. `useMatchSocket()` adds real
+    reconnect with capped exponential backoff (1s/2s/4s/8s/15s) instead,
+    since BUILD_PLAN's Phase 1 spec asks for it explicitly ("automatic
+    reconnect and backoff, a 'connection lost, retrying' banner") and nothing
+    upstream already provided it.
+  - Cancel button with a confirm/back-out step ("Cancel this request?" ->
+    "Yes, cancel" / "No, keep it"), wired to the existing
+    `POST /requests/{id}/cancel`; only shown while `status === 'open'`,
+    matching the backend's own 409 rules.
+  - Post a ride's success screen now links to `/mine/{id}` instead of just
+    printing the id inline (the one thing last session's note flagged as
+    not done yet) -- `PostRide.test.tsx` updated to assert the link's
+    `href`, not just that the id text appears.
+  - 10 new Vitest + Testing Library tests (`MyRequest.test.tsx`): loading,
+    error+retry, waiting + socket registration, refetch-and-reveal on a
+    real `MatchGroup` message, ignoring one that doesn't name this id,
+    cancelled, expired, the reconnect banner on a socket drop, cancel
+    confirm-and-commit, and back-out-without-cancelling. jsdom has no real
+    `WebSocket`, so these drive a small hand-written `MockWebSocket` stand-
+    in instead of a mocking library. 28 total now (18 existing + 1 PostRide
+    link assertion + 10 new -- `Browse.test.tsx`/`Home.test.tsx` untouched).
+    All four non-Playwright/Lighthouse acceptance checks pass for real:
+    `npm run lint` (clean beyond the pre-existing `watch()` warning), `npm
+    run typecheck` (clean), `npm run test` (28 passed), `npm run build`
+    (succeeds, ~438 KB JS / ~135 KB gzipped).
+  - Drove the whole thing in this sandbox's real headless Chromium against
+    the real backend (fresh `fairfax_ridesharing_dev` Postgres database +
+    `alembic upgrade head`, `uvicorn` + `vite dev`, a 360px viewport): two
+    riders posted through real `POST /requests` calls, the first rider's
+    open `/mine/<id>` tab showed the waiting message, then -- the instant
+    the second rider's request landed and the two matched for real -- the
+    reveal rendered with no reload, correct name/contact/pickup/dropoff, no
+    console errors. Separately verified cancel (confirm, then commit, then
+    the cancelled message), the "no, keep it" back-out (stays open, no
+    network call made), and an unknown request id eventually showing
+    "request not found."
+  - **Bug noticed, not fixed, logged instead** (`docs/KNOWN_ISSUES.md`):
+    confirmed with that same live run that an error state (the 404 above)
+    took about 30 seconds to actually appear -- `src/main.tsx`'s one
+    `QueryClient` uses TanStack Query's default retry/backoff everywhere,
+    including on a 404 that will never succeed on retry. Pre-existing and
+    app-wide (Browse's and Post a ride's queries have the identical
+    default), not something to fix inside this one page's commit, and
+    nothing a Vitest suite would ever catch since every test `QueryClient`
+    already sets `retry: false`. Doesn't break this phase or turn a test
+    red, so logged rather than fixed per the rule above.
+- **Progress (2026-12-19 morning, same branch):** built the **Report a
+  problem** page (`src/pages/ReportProblem.tsx`), route
+  `/report/:requestId`, no backend changes -- `POST /requests/{id}/report`
+  already existed and does.
+  - The one place this links from so far: My request's reveal, once
+    matched, now has a "Report a problem with this match" link to
+    `/report/<counterpart's reveal.id>?reporter=<my own id>`. The query
+    param, not a second route param, because it's optional on the backend
+    (`reporter_request_id`) -- a rider who somehow lands on this URL without
+    one (there's no other link to it yet, but the route itself doesn't
+    assume one) can still file a report, it just won't carry proof of who
+    filed it.
+  - One field (`reason`, a textarea), required and capped at 500 chars
+    client-side to match the backend's own `MAX_TEXT_FIELD_LENGTH`, same
+    `aria-invalid`/`aria-describedby`/`role="alert"` pattern as every other
+    form in this app. On success, a confirmation screen, no exact wording
+    about what happens to the report (there's deliberately no moderation
+    workflow yet, per `reports.py`'s own docstring) -- just that it's
+    logged, and a link back to `/mine/{reporter}` (or home, if there's no
+    reporter id to link back to).
+  - 5 new Vitest + Testing Library tests (`ReportProblem.test.tsx`): blank
+    reason rejected, whitespace-only reason rejected the same way, a real
+    submit asserting the exact JSON body (`reason` + `reporter_request_id`)
+    sent to `POST /requests/{id}/report`, the reporter-less case (no
+    `reporter_request_id` key in the body at all, not an empty string, and
+    the confirmation links home instead of to `/mine/undefined`), and a
+    failed submit (404) shown in plain language without clearing what was
+    typed. Plus 1 new assertion on `MyRequest.test.tsx`'s existing matched
+    test, for the new link's `href`. 34 total now (28 existing + 5 new + 1
+    extended). All four non-Playwright/Lighthouse acceptance checks pass
+    for real: `npm run lint` (clean beyond the pre-existing `watch()`
+    warning), `npm run typecheck` (clean), `npm run test` (34 passed),
+    `npm run build` (succeeds, ~442 KB JS / ~136 KB gzipped).
+  - Also drove it in this sandbox's real headless Chromium (`/opt/pw-
+    browsers/chromium`) against `npm run dev`, with the report POST mocked
+    via Playwright route interception at a 360px viewport: empty submit
+    shows the validation error with no network call, a real submit sends
+    exactly `{"reason": "...", "reporter_request_id": "req-1"}` to
+    `/requests/req-2/report`, the confirmation screen renders with the
+    right back-link href, no console errors.
+  - Also ran `cd backend && pytest` after `service postgresql start` (fresh
+    role/database, as this sandbox needs every run) -- 269 passed, same as
+    before this commit; this was a frontend-only change and touched no
+    backend code.
+- **Not done yet**: the optional Leaflet map. Still no Playwright tests
+  committed as a project dependency (the ad hoc scripts above and in this
+  commit are manual checks, not test files), still no Lighthouse run. The
+  existing Jinja pages (`backend/app/web.py` + `templates/`) are still
+  untouched. The app-wide slow-error-state issue noted above is also still
+  open.
+- Still a 3-to-5-day phase, still genuinely not done -- not a scope call,
+  just size. All five required pages now exist, though, which is the
+  bigger remaining gap closed. Continuing it next run: Playwright as a
+  committed project dependency and a first real Lighthouse run are what
+  the phase's own acceptance criteria actually ask for and neither exists
+  yet; the Leaflet map is explicitly optional in `docs/BUILD_PLAN.md` and
+  can wait. Once Playwright and Lighthouse are in, the next commit after
+  that should remove the Jinja pages (`backend/app/web.py`'s Jinja routes +
+  `backend/app/templates/`) now that the React pages cover the same
+  ground, per the build plan's own instruction to do that "in a separate
+  commit."
 
 ### 88. Phase 2: containers and the local full stack
 - Do the Phase 2 section of `docs/BUILD_PLAN.md` (multi-stage non-root
@@ -179,6 +437,30 @@ Kubernetes, AWS, and a deploy pipeline.
   criteria instead of guessing one here.
 
 ## Done
+
+### 86. Phase 0: repo hygiene and backend CI
+- Did the Phase 0 section of `docs/BUILD_PLAN.md`: `.github/workflows/backend.yml`
+  (Python 3.11, Postgres 16 service container, `alembic upgrade head`,
+  `ruff check`, `ruff format --check`, `pytest --cov` with coverage artifact
+  upload), a `gitleaks` job, `backend/pyproject.toml` (ruff config),
+  `backend/requirements-dev.txt`, and a root `Makefile`. README was already
+  rewritten on 2026-12-15, so I skipped that part.
+- Opened pull request [#11](https://github.com/praneethnaidu1910-cmd/Fairfax_RideSharing/pull/11)
+  from `feat/phase-0-repo-hygiene-and-backend-ci` into `main` myself this
+  run (I'd been waiting on a manual "Needs you" for two runs, but got told
+  I don't need review at each phase to keep moving, so I opened it instead
+  of waiting). That's what actually triggered CI for the first time on this
+  branch.
+- **Acceptance met**: both CI jobs on commit `1913c6d` came back green --
+  `test` (ruff check, ruff format --check, alembic upgrade head, pytest
+  --cov, all on the real Python 3.11 + Postgres 16 service container) and
+  `gitleaks`. 264 passed, 0 failed, 99% coverage -- identical to every
+  local run. Exact numbers and the run link are in `docs/RESULTS.md`
+  (2026-12-17 entry). PR #11 is mergeable with no conflicts.
+- Didn't merge the PR myself -- merging into `main`/`nightly` is still
+  explicitly off-limits to automated runs per the rules at the top of this
+  file, even though I'm not waiting for review before moving on to Phase 1.
+  PR #11 is ready whenever it gets merged by hand.
 
 ### 85. Stop expand_schedule() from crashing on_new_request() with a bare OverflowError when a one-off rider's date lands within days of date.max
 - Not a numbered "Up next" item -- same story as 83/84: "Up next" only has

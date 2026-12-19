@@ -285,7 +285,9 @@ def test_unrecognized_schedule_type_still_rechecks_the_one_off_radio_on_an_unrel
 
     assert response.status_code == 400
     assert response.text.count("checked") == 1
-    one_off_input = response.text[response.text.find('value="one_off"') : response.text.find('value="recurring"')]
+    one_off_input = response.text[
+        response.text.find('value="one_off"') : response.text.find('value="recurring"')
+    ]
     assert "checked" in one_off_input
 
 
@@ -386,7 +388,10 @@ def test_missing_latest_departure_field_entirely_does_not_render_the_literal_wor
 
     assert response.status_code == 400
     assert 'value="None"' not in response.text
-    assert 'id="latest_departure" name="latest_departure"\n           value=""' in response.text
+    assert (
+        'id="latest_departure" name="latest_departure"\n           value=""'
+        in response.text
+    )
 
 
 def test_missing_origin_lat_field_entirely_does_not_poison_a_resubmission_with_the_literal_word_none():

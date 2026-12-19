@@ -1,12 +1,20 @@
 from datetime import datetime, time, timedelta
 
 from app.privacy import FUZZ_PADDING, fuzz_schedule, to_list_item, to_public
-from app.schemas import Location, OneOffSchedule, RecurringSchedule, RequestStatus, RideRequest
+from app.schemas import (
+    Location,
+    OneOffSchedule,
+    RecurringSchedule,
+    RequestStatus,
+    RideRequest,
+)
 
 
 def test_fuzz_schedule_widens_one_off_window_on_both_ends():
     now = datetime.utcnow()
-    schedule = OneOffSchedule(earliest_departure=now, latest_departure=now + timedelta(minutes=30))
+    schedule = OneOffSchedule(
+        earliest_departure=now, latest_departure=now + timedelta(minutes=30)
+    )
 
     fuzzed = fuzz_schedule(schedule)
 
@@ -16,7 +24,9 @@ def test_fuzz_schedule_widens_one_off_window_on_both_ends():
 
 def test_fuzz_schedule_widens_recurring_window_on_both_ends():
     schedule = RecurringSchedule(
-        weekdays=[0, 1, 2], earliest_departure_time=time(9, 0), latest_departure_time=time(9, 30)
+        weekdays=[0, 1, 2],
+        earliest_departure_time=time(9, 0),
+        latest_departure_time=time(9, 30),
     )
 
     fuzzed = fuzz_schedule(schedule)
