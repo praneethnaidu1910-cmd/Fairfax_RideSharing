@@ -30,8 +30,8 @@ from app.schemas import (
 router = APIRouter()
 
 # How long stream_matches() below waits for a freshly-opened connection to
-# send its registration message before giving up on it. app/static/live.js
-# sends its id immediately once the socket opens, so a real browser client
+# send its registration message before giving up on it. A real
+# WebSocket client sends its id immediately once the socket opens, so a real browser client
 # clears this in milliseconds -- this is only ever hit by a connection that
 # never registers at all (a dropped client, a stalled script, or anyone
 # just opening the endpoint and going quiet, which SCOPE.md's open-join/no-
@@ -353,7 +353,7 @@ async def stream_matches(websocket: WebSocket) -> None:
     handed both of them over for free.
 
     Fix: the first message a connection sends after opening is the id of
-    the one request it's actually watching (app/static/live.js sends it
+    the one request it's actually watching (a real client sends it
     right after the socket opens -- by the time that page exists, the
     rider's own id is already known, it was handed back by POST
     /requests). Only a MatchGroup that actually names that id gets
@@ -389,7 +389,7 @@ async def stream_matches(websocket: WebSocket) -> None:
     The timeout above only ever covers the registration wait. Once past
     it, this used to be a single `while True: match = await queue.get()`
     loop -- which never calls `websocket.receive()` again for the rest of
-    the connection's life, and app/static/live.js never sends a second
+    the connection's life, and a real client never sends a second
     message anyway. That's exactly how an ASGI server like uvicorn learns
     a client actually disconnected: it delivers a `websocket.disconnect`
     message the *next* time the app calls `receive()`, it doesn't cancel
@@ -451,7 +451,7 @@ async def stream_matches(websocket: WebSocket) -> None:
                     await websocket.send_json(match.model_dump(mode="json"))
 
         async def _watch_for_disconnect() -> None:
-            # app/static/live.js never sends a second message after
+            # A real client never sends a second message after
             # registration, so nothing here is ever acted on except the
             # one message that actually matters: the ASGI disconnect
             # notification that only ever arrives on the *next* receive()

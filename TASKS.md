@@ -375,22 +375,75 @@ Kubernetes, AWS, and a deploy pipeline.
     `vite.config.ts` also gained a `preview.proxy` (mirroring `server
     .proxy`) so `vite preview` -- what Lighthouse actually measures --
     doesn't 404 every API call Browse and Post a ride make.
-- **Not done yet**: the optional Leaflet map, the existing Jinja pages
-  (`backend/app/web.py` + `templates/`, still untouched), and the
-  app-wide slow-error-state issue noted above. Also not done: a frontend
-  CI workflow (there's still only `.github/workflows/backend.yml`) and a
-  Lighthouse *CI* job, as opposed to the one-off local run just recorded
-  -- out of scope for tonight's single commit, worth its own task.
-- Still a 3-to-5-day phase, but this is the last of the phase's own
-  required acceptance checks (`npm run lint`, `typecheck`, `test` and
-  `build` pass; Playwright passes against the local stack; Lighthouse
-  scores are in `docs/RESULTS.md`) -- all now genuinely true, just not
-  yet run anywhere but this sandbox. Continuing it next run: remove the
-  Jinja pages (`backend/app/web.py`'s Jinja routes + `backend/app
-  /templates/`) now that the React pages cover the same ground, per the
-  build plan's own instruction to do that "in a separate commit" -- then
-  decide whether a frontend CI workflow belongs in this phase's PR or is
-  its own follow-up task.
+- **Progress (2026-12-20 morning, same branch):** removed the Jinja pages
+  in their own commit, per the build plan's instruction to do that "in a
+  separate commit" once the React pages cover the same ground -- they do,
+  as of last run.
+  - Deleted `backend/app/web.py` (the `/new`, `/browse`, `/mine/{id}`
+    routes), `backend/app/templates/` (all four `.html` files) and
+    `backend/app/static/{app.js,live.js}` (only ever `<script src=...>`'d
+    from those templates, nothing else referenced them). Dropped the
+    `web_router` include and the `/static` `StaticFiles` mount from
+    `app/main.py`, and `jinja2`/`python-multipart` from
+    `requirements.txt` -- both were only pulled in for this Jinja form
+    (`Jinja2Templates`, `Form(...)`), grepped first to confirm nothing
+    else in the backend still imports either.
+  - Deleted `tests/test_web_frontend.py` (18 tests, all against `/new`
+    and `/browse`) and the four `/mine/{id}`-page tests inside
+    `tests/test_live_matches.py` (`test_mine_page_shows_waiting_before
+    _match_and_reveal_after`, `..._unknown_request_id_404s`,
+    `..._shows_cancelled_...`, `..._shows_expired_...`) -- all against
+    the now-deleted route. Not a coverage loss: the same status/reveal
+    behavior (waiting, 404, matched reveal, cancelled, expired) is
+    already covered by `GET /requests/{id}/mine`'s own 5 tests in
+    `test_requests_api.py`, added when that endpoint was built for the
+    React My request page. Reworded that file's own docstring and the
+    now-dangling `app/static/live.js` references in `router.py`/
+    `schemas.py`'s comments (5 spots) to say "a real WebSocket client"
+    instead of naming a file that no longer exists -- the invariants
+    those comments describe (the client sends its id once, right after
+    the socket opens, and never a second message) are still true of the
+    React frontend's `useMatchSocket`, just no longer embodied by that
+    one file.
+  - Updated the root `README.md`: the "Built with" line no longer claims
+    Jinja, the top-of-file pages/API summary points at `frontend/`
+    instead of `/new`/`/browse`/`/mine/<id>`, and the "Web frontend"
+    section (previously a manual two-tab smoke-test walkthrough of the
+    Jinja pages) now points at `frontend/README.md` and notes that the
+    Jinja pages existed and are gone, with the JSON API/WebSocket they
+    both sat on unchanged.
+  - Ran `cd backend && pytest` after `service postgresql start` + the
+    same fresh `CREATE ROLE fairfax_app` / `CREATE DATABASE
+    fairfax_ridesharing_test` this sandbox needs every run (this is a
+    brand-new sandbox this run, so also `pip install -r requirements.txt`
+    first): **247 passed** (269 - 18 - 4, exactly the removed tests,
+    nothing else moved). `ruff check .` and `ruff format --check .` both
+    clean. `python3 -c "from app.main import app"` imports cleanly (no
+    leftover reference to the deleted router/mount).
+  - Did **not** touch `frontend/README.md`'s own "Status" section (still
+    says "Only the Home page exists so far," stale since Post a ride/
+    Browse/My request/Report a problem all landed) -- that's the
+    frontend's own progress tracking, not something this Jinja-removal
+    commit broke, and it'll get corrected the next time that file's
+    touched for real frontend work rather than as a drive-by in an
+    unrelated commit.
+- **Not done yet**: the optional Leaflet map, a frontend CI workflow
+  (there's still only `.github/workflows/backend.yml`), and a Lighthouse
+  *CI* job (as opposed to the one-off local run already recorded). The
+  app-wide slow-error-state issue noted in the 2026-12-18 evening entry
+  above is also still just logged in `docs/KNOWN_ISSUES.md`, not fixed.
+- Still a 3-to-5-day phase. All of this phase's own required acceptance
+  checks (`npm run lint`, `typecheck`, `test` and `build` pass; Playwright
+  passes against the local stack; Lighthouse scores are in
+  `docs/RESULTS.md`) were already genuinely true as of last run; this
+  run's work was the build plan's own explicit follow-up ("remove the
+  Jinja routes and templates in a separate commit"), not a new
+  acceptance check. What's left before this phase can move to Done:
+  decide whether a frontend CI workflow (and Lighthouse CI) belongs in
+  this phase's own PR, since the build plan's Phase 1 acceptance only
+  asks for the scores to be *recorded*, not for CI to produce them -- a
+  reasonable read either way, worth doing as its own commit rather than
+  folded into this one.
 
 ### 88. Phase 2: containers and the local full stack
 - Do the Phase 2 section of `docs/BUILD_PLAN.md` (multi-stage non-root

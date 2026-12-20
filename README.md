@@ -43,10 +43,11 @@ question that [SCOPE.md](SCOPE.md) says needs real research first.
   the pickups and drop-offs are, the difference in direction, and the minutes
   of time overlap.
 
-Pages: `/new` (post), `/browse` (open requests), `/mine/<id>` (live status
-and reveal). API: `POST /requests`, `GET /requests`, `GET /requests/<id>`,
-`POST /requests/<id>/cancel`, `POST /requests/<id>/report`, `GET /geocode`,
-`WS /matches`, `GET /healthz`.
+Frontend: the React app in [frontend/](frontend/) -- Post a ride, Browse,
+My request (live status and reveal), Report a problem. API: `POST
+/requests`, `GET /requests`, `GET /requests/<id>`, `GET
+/requests/<id>/mine`, `POST /requests/<id>/cancel`, `POST
+/requests/<id>/report`, `GET /geocode`, `WS /matches`, `GET /healthz`.
 
 ## How matching works
 
@@ -69,10 +70,12 @@ The reasoning behind each choice is in
 
 ## Built with
 
-Python 3.11, FastAPI, SQLAlchemy, Alembic, PostgreSQL, H3, WebSockets, Jinja
-templates with plain JavaScript, pytest, and a backend Dockerfile (written but
-not yet build-tested). Dependencies are in
-[backend/requirements.txt](backend/requirements.txt).
+Backend: Python 3.11, FastAPI, SQLAlchemy, Alembic, PostgreSQL, H3,
+WebSockets, pytest, and a Dockerfile (written but not yet build-tested).
+Dependencies are in [backend/requirements.txt](backend/requirements.txt).
+Frontend: React 18, TypeScript (strict), Vite, React Router, TanStack
+Query, react-hook-form + zod, CSS Modules, Vitest + React Testing Library,
+Playwright -- see [frontend/package.json](frontend/package.json).
 
 ## What it deliberately leaves out
 
@@ -215,38 +218,18 @@ curl "http://127.0.0.1:8000/requests/<request-a-id>"                            
 
 ## Web frontend: submit, browse, and watch for a live match
 
-With the server running (`uvicorn app.main:app --reload` from `backend/`),
-`GET /new` (TASKS.md #11) is the structured intake form -- type a place name
-in the pickup/destination fields and it geocodes to lat/lng in the
-background (TASKS.md #10) before the form posts. Submitting redirects to
-`GET /mine/<request-id>` (TASKS.md #12), which opens a WebSocket to
-`/matches` and reveals the counterpart's real pickup point and contact the
-moment a match is found -- no page reload. `GET /browse` lists every open
-request in the same coarse, privacy-safe shape `GET /requests` returns.
+The UI is the React + TypeScript app in [frontend/](frontend/) (TASKS.md
+#87) -- Post a ride, Browse, My request (live status and match reveal over
+the `/matches` WebSocket, with reconnect/backoff), and Report a problem,
+all talking to the same JSON API documented above. See
+[frontend/README.md](frontend/README.md) for how to run it.
 
-Manual smoke test, the UI equivalent of the WebSocket/curl one above --
-this is what TASKS.md #12's acceptance criterion asks for, since there's no
-browser in this project's automated test sandbox to drive two tabs at once:
-
-1. Open `http://127.0.0.1:8000/new` in **two separate browser tabs**.
-2. In tab 1, post a one-off request (e.g. Fairfax -> Aldie, a departure
-   window a couple hours out). You land on `/mine/<id>`, showing "Waiting
-   for a match..."
-3. In tab 2, post a compatible request (close-but-not-identical origin,
-   same destination, an overlapping window -- mirroring the root README's
-   curl example above).
-4. Both tabs should update **within a second or two, without reloading**:
-   tab 1 shows tab 2's rider/contact/pickup/dropoff, and vice versa.
-
-Verified this exact flow with a headless-Chromium (Playwright) script
-against a live server in this sandbox, since `/geocode`'s own real-network
-call is blocked here the same way TASKS.md #10 already documents -- the
-script stubs that one endpoint and drives the rest of the app for real: two
-tabs, two posted requests, both reveals appearing live. That run also
-caught a real bug fixed alongside this: `app/static/app.js` was treating
-any failed `/geocode` call (including a transient 500) the same as a
-confirmed 404 "place not found," silently wiping out a field the rider had
-already filled in correctly.
+The backend used to also serve a server-rendered (Jinja2) version of these
+same three pages directly -- `/new`, `/browse`, `/mine/<id>` -- as the
+original, no-build-step UI. Those routes, their templates and their
+hand-written JavaScript are gone now that the React pages cover the same
+ground; the JSON API and the `/matches` WebSocket they both sat on top of
+are unchanged.
 
 ## Data retention
 

@@ -2,7 +2,6 @@ import asyncio
 import math
 import os
 from contextlib import asynccontextmanager
-from pathlib import Path
 from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, Request, Response, status
@@ -10,7 +9,6 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 
 from app.db import make_session_factory
@@ -19,7 +17,6 @@ from app.matching.engine import MatchingEngine
 from app.reports import ReportStore
 from app.router import router as requests_router
 from app.store import RequestStore
-from app.web import router as web_router
 
 
 @asynccontextmanager
@@ -131,12 +128,6 @@ if _allowed_origins:
 
 app.include_router(dispatch_router)
 app.include_router(requests_router)
-app.include_router(web_router)
-app.mount(
-    "/static",
-    StaticFiles(directory=str(Path(__file__).parent / "static")),
-    name="static",
-)
 
 
 @app.get("/healthz")
