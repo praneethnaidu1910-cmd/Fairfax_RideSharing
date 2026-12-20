@@ -62,6 +62,103 @@ Kubernetes, AWS, and a deploy pipeline.
 
 ## Up next
 
+### 88. Phase 2: containers and the local full stack
+- Do the Phase 2 section of `docs/BUILD_PLAN.md` (multi-stage non-root
+  Dockerfiles, nginx for the frontend, `docker-compose.yml`, a separate
+  migrate service, a Trivy scan in CI).
+- **Acceptance**: `make up` starts the app at `http://localhost` and the
+  Playwright suite passes against it.
+
+### 89. Phase 3: live matching across several replicas
+- Do the Phase 3 section of `docs/BUILD_PLAN.md` (one matcher worker,
+  Postgres LISTEN/NOTIFY fan-out to every API replica, matches delivered
+  only to their two parties). Write `docs/ARCHITECTURE.md` with a Mermaid
+  diagram.
+- **Acceptance**: an integration test with two API instances and one
+  matcher where riders on each instance both get their match, a restart
+  test, and every existing test still green.
+
+### 90. Phase 4: Kubernetes
+- Do the Phase 4 section of `docs/BUILD_PLAN.md` (Kustomize base and local
+  overlay, probes, HPA, PDB, migration Job, a kind cluster in CI).
+- **Acceptance**: the kind job is green in CI.
+
+### 91. Phase 5: AWS infrastructure in Terraform
+- Do the Phase 5 section of `docs/BUILD_PLAN.md`. Write the modules and
+  the CI checks (`fmt`, `validate`, `tflint`, `checkov`, plan comment).
+- **Acceptance**: the plan is clean in CI.
+- Needs you (never attempted by a run): create the AWS account, turn on
+  MFA, set the billing alarm, run the bootstrap, run the first
+  `terraform apply`, and validate the certificate and domain. I also still
+  have to pick hosting Option A or B before this phase starts.
+
+### 92. Phase 6: CI/CD pipeline
+- Do the Phase 6 section of `docs/BUILD_PLAN.md`: `ci.yml`, `deploy.yml`,
+  and Dependabot. Document the branch protection settings I should turn on.
+- **Acceptance**: one full deploy from merge to live URL, with its run
+  linked in `docs/RESULTS.md`.
+- Needs you: create the GitHub Environment with my approval, add the AWS
+  role, and turn on branch protection.
+
+### 93. Phase 7: production hardening and a load test
+- Do the Phase 7 section of `docs/BUILD_PLAN.md` (settings, JSON logs,
+  `/healthz` and `/readyz`, rate limits, security headers, geocode cache,
+  a k6 or Locust load test, `docs/RUNBOOK.md`).
+- **Acceptance**: the load-test numbers are in `docs/RESULTS.md` and no
+  endpoint returns 5xx at the tested load.
+
+### 94. Phase 8: portfolio polish
+- Do the Phase 8 section of `docs/BUILD_PLAN.md`.
+- **Acceptance**: the README has the live URL, screenshots, the diagram,
+  badges and "How to run", and `docs/RESULTS.md` holds every number I
+  put on my resume.
+
+### 13. Deployment (manual only -- not for automated runs)
+- Get the API, frontend, and database onto a real public URL. This does
+  **not** go through the scheduled routines -- see the rule above. It
+  needs a hosting account and billing setup, which is mine to do by
+  hand; once that account exists, an interactive session can configure
+  the app against whatever connection details/env vars I hand over.
+- **Acceptance**: the app is reachable at a real URL from a phone or
+  laptop that isn't the machine running it.
+
+### 19. Legal research memo: ride-cost-splitting vs. carpooling in Virginia (manual/research only -- not for automated code-writing runs)
+- SCOPE.md names this open question explicitly and says it's "worth
+  actually researching before this goes live... not something to
+  resolve by assumption in this file." This is a legal-risk judgment
+  call, not a coding task -- flagging it the same way task 13 is
+  flagged, so an automated run doesn't try to resolve it by writing code
+  or asserting a legal conclusion on my behalf.
+- **Acceptance**: this is mine to look into by hand (with a real
+  lawyer's input if it comes to that), not something a scheduled run
+  should check off.
+
+### 82. Decide whether an expired one-off request should actually disappear from `/requests`/`/browse`, not just read as "expired" forever (decision needed, not a coding task yet)
+- Found this while auditing for more unbounded-growth bugs in the same
+  shape as #44/#47/#59/#68 (all fixed already), but this one isn't
+  actually a bug under today's design, so I'm not touching code for it.
+  TASKS.md #14 deliberately computes `expired` at read time and never
+  writes it back -- "no cron job, compute it live" was the whole point.
+  The side effect: a one-off request that expires without ever matching
+  or getting cancelled keeps `status=open` in Postgres forever, so
+  `GET /requests`/`GET /browse` keep listing it (correctly labeled
+  `expired`) for as long as the row exists -- which, with nothing else
+  removing it, is indefinitely. The row's precise location/contact still
+  gets scrubbed by `anonymize_stale()` after `RETENTION_DAYS`, so this
+  isn't a privacy gap -- it's a "does the browse list grow forever with
+  stale expired entries" question.
+- I don't have a basis in SCOPE.md or docs/MATCHING_ALGORITHM.md to pick
+  an actual behavior here on my own -- should an expired request just
+  stop showing up in `/browse` at all (and after how long: immediately,
+  or after the same 30-day retention window), or is "visible but clearly
+  labeled expired" actually fine and this is a non-issue until real
+  traffic shows otherwise? That's a product call, not something to infer.
+- **Acceptance**: this is mine to decide by hand -- once there's an
+  actual answer, turn it into a real task with its own acceptance
+  criteria instead of guessing one here.
+
+## Done
+
 ### 87. Phase 1: React + TypeScript frontend
 - Do the Phase 1 section of `docs/BUILD_PLAN.md` (Vite, React 18, strict
   TypeScript, the six pages, mobile-first, WCAG 2.1 AA, Vitest and
@@ -444,103 +541,55 @@ Kubernetes, AWS, and a deploy pipeline.
   asks for the scores to be *recorded*, not for CI to produce them -- a
   reasonable read either way, worth doing as its own commit rather than
   folded into this one.
+- **Progress (2026-12-20 morning, second commit, same branch):** decided
+  that question the way I framed it above -- added
+  `.github/workflows/frontend.yml` (`npm ci`, lint, typecheck, test,
+  build, mirroring `backend.yml`'s own shape: `actions/checkout`, a
+  pinned runtime version, one job, one failure per step), but **not**
+  Playwright or Lighthouse CI. Reasoning: this phase's own acceptance
+  text only asks that `lint`/`typecheck`/`test`/`build` *pass* (any
+  CI is a bonus, not a requirement) and that Playwright/Lighthouse
+  *results* be recorded in `docs/RESULTS.md` -- it doesn't ask for either
+  to run in CI. Playwright-in-CI needs a live backend + Postgres +
+  migrations + `uvicorn`, i.e. essentially `docker-compose.yml`'s own
+  job, which is Phase 2's `make up`-based acceptance check, not this
+  phase's; wiring a second, parallel way to stand the stack up here
+  would be throwaway work once Phase 2 lands. Lighthouse CI has the same
+  problem one level further (it needs the *built*, served app). Ran the
+  whole thing locally first to make sure the workflow's steps are real,
+  not just plausible YAML: fresh `npm ci` (185 packages), `npm run lint`
+  (oxlint, same one pre-existing `watch()` warning as every prior run,
+  not an error), `npm run typecheck` (clean), `npm run test -- --run`
+  (33 passed), `npm run build` (succeeds, ~442 KB JS / ~136 KB gzipped).
+  Parsed the committed YAML with `python3 -c "import yaml;
+  yaml.safe_load(...)"` to catch a syntax mistake before relying on
+  GitHub Actions to tell me.
+  - **Not run here**: the workflow itself, since there's no GitHub
+    Actions runner in this sandbox -- this is the one thing in this task
+    that only CI (or you, reading the PR's checks tab) can actually
+    verify. Everything it runs was verified locally first, same commands,
+    same versions (Node 22, exactly what `setup-node` is pinned to here).
+  - Still not done: the optional Leaflet map and Playwright/Lighthouse
+    CI (deliberately deferred per the reasoning above, not forgotten).
+    This phase's branch is otherwise at the point every one of its own
+    acceptance checks is true and now also CI-checked for the
+    lint/typecheck/test/build subset -- ready for me to open the PR
+    linked at the top of this run's summary, whenever I'm ready to
+    review it; an automated run won't open it itself.
 
-### 88. Phase 2: containers and the local full stack
-- Do the Phase 2 section of `docs/BUILD_PLAN.md` (multi-stage non-root
-  Dockerfiles, nginx for the frontend, `docker-compose.yml`, a separate
-  migrate service, a Trivy scan in CI).
-- **Acceptance**: `make up` starts the app at `http://localhost` and the
-  Playwright suite passes against it.
-
-### 89. Phase 3: live matching across several replicas
-- Do the Phase 3 section of `docs/BUILD_PLAN.md` (one matcher worker,
-  Postgres LISTEN/NOTIFY fan-out to every API replica, matches delivered
-  only to their two parties). Write `docs/ARCHITECTURE.md` with a Mermaid
-  diagram.
-- **Acceptance**: an integration test with two API instances and one
-  matcher where riders on each instance both get their match, a restart
-  test, and every existing test still green.
-
-### 90. Phase 4: Kubernetes
-- Do the Phase 4 section of `docs/BUILD_PLAN.md` (Kustomize base and local
-  overlay, probes, HPA, PDB, migration Job, a kind cluster in CI).
-- **Acceptance**: the kind job is green in CI.
-
-### 91. Phase 5: AWS infrastructure in Terraform
-- Do the Phase 5 section of `docs/BUILD_PLAN.md`. Write the modules and
-  the CI checks (`fmt`, `validate`, `tflint`, `checkov`, plan comment).
-- **Acceptance**: the plan is clean in CI.
-- Needs you (never attempted by a run): create the AWS account, turn on
-  MFA, set the billing alarm, run the bootstrap, run the first
-  `terraform apply`, and validate the certificate and domain. I also still
-  have to pick hosting Option A or B before this phase starts.
-
-### 92. Phase 6: CI/CD pipeline
-- Do the Phase 6 section of `docs/BUILD_PLAN.md`: `ci.yml`, `deploy.yml`,
-  and Dependabot. Document the branch protection settings I should turn on.
-- **Acceptance**: one full deploy from merge to live URL, with its run
-  linked in `docs/RESULTS.md`.
-- Needs you: create the GitHub Environment with my approval, add the AWS
-  role, and turn on branch protection.
-
-### 93. Phase 7: production hardening and a load test
-- Do the Phase 7 section of `docs/BUILD_PLAN.md` (settings, JSON logs,
-  `/healthz` and `/readyz`, rate limits, security headers, geocode cache,
-  a k6 or Locust load test, `docs/RUNBOOK.md`).
-- **Acceptance**: the load-test numbers are in `docs/RESULTS.md` and no
-  endpoint returns 5xx at the tested load.
-
-### 94. Phase 8: portfolio polish
-- Do the Phase 8 section of `docs/BUILD_PLAN.md`.
-- **Acceptance**: the README has the live URL, screenshots, the diagram,
-  badges and "How to run", and `docs/RESULTS.md` holds every number I
-  put on my resume.
-
-### 13. Deployment (manual only -- not for automated runs)
-- Get the API, frontend, and database onto a real public URL. This does
-  **not** go through the scheduled routines -- see the rule above. It
-  needs a hosting account and billing setup, which is mine to do by
-  hand; once that account exists, an interactive session can configure
-  the app against whatever connection details/env vars I hand over.
-- **Acceptance**: the app is reachable at a real URL from a phone or
-  laptop that isn't the machine running it.
-
-### 19. Legal research memo: ride-cost-splitting vs. carpooling in Virginia (manual/research only -- not for automated code-writing runs)
-- SCOPE.md names this open question explicitly and says it's "worth
-  actually researching before this goes live... not something to
-  resolve by assumption in this file." This is a legal-risk judgment
-  call, not a coding task -- flagging it the same way task 13 is
-  flagged, so an automated run doesn't try to resolve it by writing code
-  or asserting a legal conclusion on my behalf.
-- **Acceptance**: this is mine to look into by hand (with a real
-  lawyer's input if it comes to that), not something a scheduled run
-  should check off.
-
-### 82. Decide whether an expired one-off request should actually disappear from `/requests`/`/browse`, not just read as "expired" forever (decision needed, not a coding task yet)
-- Found this while auditing for more unbounded-growth bugs in the same
-  shape as #44/#47/#59/#68 (all fixed already), but this one isn't
-  actually a bug under today's design, so I'm not touching code for it.
-  TASKS.md #14 deliberately computes `expired` at read time and never
-  writes it back -- "no cron job, compute it live" was the whole point.
-  The side effect: a one-off request that expires without ever matching
-  or getting cancelled keeps `status=open` in Postgres forever, so
-  `GET /requests`/`GET /browse` keep listing it (correctly labeled
-  `expired`) for as long as the row exists -- which, with nothing else
-  removing it, is indefinitely. The row's precise location/contact still
-  gets scrubbed by `anonymize_stale()` after `RETENTION_DAYS`, so this
-  isn't a privacy gap -- it's a "does the browse list grow forever with
-  stale expired entries" question.
-- I don't have a basis in SCOPE.md or docs/MATCHING_ALGORITHM.md to pick
-  an actual behavior here on my own -- should an expired request just
-  stop showing up in `/browse` at all (and after how long: immediately,
-  or after the same 30-day retention window), or is "visible but clearly
-  labeled expired" actually fine and this is a non-issue until real
-  traffic shows otherwise? That's a product call, not something to infer.
-- **Acceptance**: this is mine to decide by hand -- once there's an
-  actual answer, turn it into a real task with its own acceptance
-  criteria instead of guessing one here.
-
-## Done
+- **Acceptance met**: `npm run lint`, `typecheck`, `test` and `build` all
+  pass (33 Vitest tests, clean typecheck, clean lint beyond the one
+  pre-existing non-blocking `watch()` warning noted throughout this log,
+  successful production build); Playwright (10 runs: 5 specs x 2
+  viewports) passed against the local stack; Lighthouse scores (Home,
+  Post a ride, Browse: 100/100 performance/accessibility) are recorded in
+  `docs/RESULTS.md`. The Jinja pages this phase was meant to replace are
+  deleted (commit `9a212a5`), and `.github/workflows/frontend.yml` checks
+  lint/typecheck/test/build on every PR against `main`/`nightly` (second
+  commit this run). `cd backend && pytest` is still 247 passed, confirming
+  none of this touched backend behavior.
+- Not merged into `main` -- that's still mine to do by hand. Ready for the
+  pull request whenever I open one: branch `feat/phase-1-react-frontend`.
 
 ### 86. Phase 0: repo hygiene and backend CI
 - Did the Phase 0 section of `docs/BUILD_PLAN.md`: `.github/workflows/backend.yml`
