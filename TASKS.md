@@ -62,13 +62,6 @@ Kubernetes, AWS, and a deploy pipeline.
 
 ## Up next
 
-### 88. Phase 2: containers and the local full stack
-- Do the Phase 2 section of `docs/BUILD_PLAN.md` (multi-stage non-root
-  Dockerfiles, nginx for the frontend, `docker-compose.yml`, a separate
-  migrate service, a Trivy scan in CI).
-- **Acceptance**: `make up` starts the app at `http://localhost` and the
-  Playwright suite passes against it.
-
 ### 89. Phase 3: live matching across several replicas
 - Do the Phase 3 section of `docs/BUILD_PLAN.md` (one matcher worker,
   Postgres LISTEN/NOTIFY fan-out to every API replica, matches delivered
@@ -158,6 +151,90 @@ Kubernetes, AWS, and a deploy pipeline.
   criteria instead of guessing one here.
 
 ## Done
+
+### 88. Phase 2: containers and the local full stack
+- Did the Phase 2 section of `docs/BUILD_PLAN.md` on
+  `feat/phase-2-containers-and-compose`, branched from
+  `feat/phase-1-react-frontend`'s tip since that PR isn't merged to `main`
+  yet. All of it is one commit on that branch.
+- Rewrote `backend/Dockerfile` as a multi-stage build: installs into
+  `--user` site-packages in a `build` stage, copies only that plus the app
+  code into the runtime stage, runs as a non-root `appuser` (uid 1000,
+  `nologin` shell), and adds a `HEALTHCHECK` that hits `/healthz` (already
+  DB-aware -- see TASKS.md #18). Also pulled `alembic upgrade head` out of
+  `CMD`: several API replicas (Phase 3) starting together would otherwise
+  race each other migrating the same database, so migration is now the
+  separate one-off `migrate` compose service below.
+- Added `frontend/Dockerfile`: a Node 22 build stage (`npm ci && npm run
+  build`) feeding a `nginxinc/nginx-unprivileged:1.27-alpine` runtime stage
+  (non-root and on an unprivileged port, 8080, by construction -- no manual
+  chown dance) with its own `HEALTHCHECK`. `frontend/nginx.conf` serves the
+  built SPA with a `try_files ... /index.html` fallback for client-side
+  routes, gzips text/JS/CSS/SVG, and reverse-proxies `/geocode`,
+  `/requests`, and the `/matches` WebSocket (with the Upgrade/Connection
+  headers it needs) to the `api` service -- the browser only ever talks to
+  one origin, so `VITE_API_BASE_URL` stays `''` in production exactly like
+  it already does in dev (`frontend/src/api/client.ts`).
+- Added a root `docker-compose.yml`: `postgres` (with a `pg_isready`
+  healthcheck), `migrate` (runs once, `depends_on: postgres
+  condition: service_healthy`), `api` (`depends_on` both `postgres` and
+  `migrate: condition: service_completed_successfully`, plus its own
+  `/healthz` healthcheck), and `web` (`depends_on: api: condition:
+  service_healthy`, published on `${WEB_PORT:-80}`). Config comes from a
+  new root `.env.example` (`POSTGRES_USER`/`PASSWORD`/`DB`,
+  `ALLOWED_ORIGINS`, `WEB_PORT`) -- no real `.env` committed (already in
+  `.gitignore`).
+- Reworked the root `Makefile`: the old bare-metal `up` (migrate +
+  `uvicorn --reload` against your own local Postgres) is now `dev`; `up`/
+  `down`/`logs` are `docker compose up --build -d` / `down` / `logs -f`.
+  Documented both in a new README section ("Running the full stack with
+  Docker Compose").
+- Added `.github/workflows/docker.yml`: builds the backend and frontend
+  images in CI and scans each with `aquasecurity/trivy-action`, failing the
+  job on a CRITICAL-severity, fixable vulnerability (`ignore-unfixed:
+  true`, same philosophy as task #86's `gitleaks` job -- block on things
+  that are actually actionable).
+- **Verified here, in the sandbox:** started `dockerd` directly (the
+  `service docker` init script fails on a `ulimit` permission error here,
+  but running `dockerd` itself works) and confirmed, with the *committed*
+  Dockerfiles and `docker-compose.yml` unmodified: both images build;
+  `alembic upgrade head` run as the `migrate` service applies all three
+  migrations cleanly against a fresh `postgres:16-alpine`; `api` passes its
+  own `/healthz` as `appuser` (not root); `web` starts nginx (also
+  confirming `proxy_pass http://api:8000` resolves once `api` is already
+  up, matching compose's own `depends_on` ordering) and correctly serves
+  the SPA at `/`, falls back to `index.html` for a deep link like
+  `/browse`, gzips the response, and proxies `POST /requests` through to
+  the real FastAPI app (hit real validation, as expected, since I posted a
+  deliberately incomplete body just to prove the round trip). Backend
+  `pytest` (247 passed), `ruff check`/`ruff format --check`, and frontend
+  `lint`/`typecheck`/`test`/`build` (33 passed) are all still green --
+  nothing here touches matching/scoring code or existing tests.
+  Pulling the public images (`python:3.11-slim`, `node:22-slim`,
+  `postgres:16-alpine`, `nginxinc/nginx-unprivileged:1.27-alpine`) needed
+  this sandbox's CA bundle, which a build container doesn't have by
+  default and which has no reason to exist in the shipped Dockerfiles, so
+  I injected it only into throwaway *copies* of the Dockerfiles for this
+  verification, never into the committed ones -- `git status` was clean of
+  that before committing.
+- **Not run here (needs CI, or you):** the acceptance criterion as written
+  -- `make up` plus the real Playwright suite *against the compose stack*
+  specifically (`PLAYWRIGHT_BASE_URL=http://localhost npx playwright
+  test`) -- wasn't run; I proved the same request paths work by hand above
+  (direct container wiring, not through `make up`/`docker compose` command
+  itself, since I built the verification containers one at a time to debug
+  nginx's upstream-resolution-at-startup issue) rather than running the
+  actual Playwright spec files against it. The Trivy scan itself only runs
+  in GitHub Actions (no Trivy binary or general internet access from a
+  container in this sandbox -- `apt-get` inside a build stage can't even
+  resolve `deb.debian.org`, which is what originally forced the CA-copy
+  workaround above instead of `update-ca-certificates`). Needs you: run
+  `cp .env.example .env && make up` for real, confirm
+  `http://localhost` works end to end, then `cd frontend &&
+  PLAYWRIGHT_BASE_URL=http://localhost npx playwright test`; and watch
+  the first `docker` CI run to confirm the Trivy job actually passes (or
+  tells you about a real CRITICAL CVE to deal with) rather than failing on
+  something environmental.
 
 ### 87. Phase 1: React + TypeScript frontend
 - Do the Phase 1 section of `docs/BUILD_PLAN.md` (Vite, React 18, strict

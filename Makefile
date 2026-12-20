@@ -1,4 +1,4 @@
-.PHONY: test lint lint-fix migrate up down
+.PHONY: test lint lint-fix migrate dev up down logs
 
 test:
 	cd backend && pytest
@@ -12,8 +12,17 @@ lint-fix:
 migrate:
 	cd backend && alembic upgrade head
 
-up: migrate
+# Bare-metal run against your own local Postgres -- see README's
+# "Running locally". `make up`/`make down` below run the full containerized
+# stack (Postgres, migrate, api, web) instead.
+dev: migrate
 	cd backend && uvicorn app.main:app --reload
 
+up:
+	docker compose up --build -d
+
 down:
-	@echo "Nothing to tear down yet -- Ctrl-C the 'make up' process. 'docker-compose down' lands in Phase 2 (docs/BUILD_PLAN.md)."
+	docker compose down
+
+logs:
+	docker compose logs -f

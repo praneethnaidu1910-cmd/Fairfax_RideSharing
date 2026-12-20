@@ -124,6 +124,22 @@ migrations at the start of the run and truncating `ride_requests` between
 tests. Override with `DATABASE_URL` if your local Postgres role/database
 names differ from the default `fairfax_app`/`fairfax_ridesharing_test`.
 
+## Running the full stack with Docker Compose
+
+This spins up Postgres, a one-off migration, the API, and the frontend
+(built and served by nginx) together — no local Python or Node install
+needed.
+
+```bash
+cp .env.example .env   # edit it if you want non-default Postgres creds
+make up                # docker compose up --build -d
+```
+
+The app is then at `http://localhost`. `frontend/nginx.conf` serves the
+built SPA and reverse-proxies `/requests`, `/geocode`, and the `/matches`
+WebSocket to the `api` container, so the browser only ever talks to one
+origin. `make down` tears the stack down; `make logs` tails it.
+
 ## Geocoding: place names to coordinates
 
 `GET /geocode?q=<place name>` (TASKS.md #10) wraps Nominatim (OpenStreetMap)
