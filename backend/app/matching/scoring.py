@@ -35,7 +35,9 @@ MAX_PICKUP_DISTANCE_MILES = 5.0
 
 def spatial_score(a: RideRequest, b: RideRequest) -> float:
     """Average of normalized origin and destination closeness, 0..1."""
-    origin_distance = haversine_miles(a.origin.lat, a.origin.lng, b.origin.lat, b.origin.lng)
+    origin_distance = haversine_miles(
+        a.origin.lat, a.origin.lng, b.origin.lat, b.origin.lng
+    )
     destination_distance = haversine_miles(
         a.destination.lat, a.destination.lng, b.destination.lat, b.destination.lng
     )
@@ -51,8 +53,12 @@ def directional_score(a: RideRequest, b: RideRequest) -> float:
     docs/MATCHING_ALGORITHM.md: same corridor, same bearing -> ~1;
     same corridor, reversed bearing (180 degrees apart) -> ~0.
     """
-    bearing_a = bearing_degrees(a.origin.lat, a.origin.lng, a.destination.lat, a.destination.lng)
-    bearing_b = bearing_degrees(b.origin.lat, b.origin.lng, b.destination.lat, b.destination.lng)
+    bearing_a = bearing_degrees(
+        a.origin.lat, a.origin.lng, a.destination.lat, a.destination.lng
+    )
+    bearing_b = bearing_degrees(
+        b.origin.lat, b.origin.lng, b.destination.lat, b.destination.lng
+    )
     cosine_similarity = math.cos(math.radians(bearing_a - bearing_b))
     return (cosine_similarity + 1) / 2
 
@@ -136,12 +142,18 @@ def explain_match(
     overlap, capacity fit") -- built from the same numbers
     compatibility_score() already weighs, so every match gets its own
     explanation instead of one canned string identical for every match."""
-    origin_distance = haversine_miles(a.origin.lat, a.origin.lng, b.origin.lat, b.origin.lng)
+    origin_distance = haversine_miles(
+        a.origin.lat, a.origin.lng, b.origin.lat, b.origin.lng
+    )
     destination_distance = haversine_miles(
         a.destination.lat, a.destination.lng, b.destination.lat, b.destination.lng
     )
-    bearing_a = bearing_degrees(a.origin.lat, a.origin.lng, a.destination.lat, a.destination.lng)
-    bearing_b = bearing_degrees(b.origin.lat, b.origin.lng, b.destination.lat, b.destination.lng)
+    bearing_a = bearing_degrees(
+        a.origin.lat, a.origin.lng, a.destination.lat, a.destination.lng
+    )
+    bearing_b = bearing_degrees(
+        b.origin.lat, b.origin.lng, b.destination.lat, b.destination.lng
+    )
     bearing_difference = abs((bearing_a - bearing_b + 180) % 360 - 180)
     overlap_start = max(window_a.earliest_departure, window_b.earliest_departure)
     overlap_end = min(window_a.latest_departure, window_b.latest_departure)
@@ -275,8 +287,10 @@ def expand_schedule(
     instances = []
     for weekday in schedule.weekdays:
         days_ahead = (weekday - reference_date.weekday()) % 7
-        if live_today and days_ahead == 0 and now > datetime.combine(
-            reference_date, schedule.latest_departure_time
+        if (
+            live_today
+            and days_ahead == 0
+            and now > datetime.combine(reference_date, schedule.latest_departure_time)
         ):
             days_ahead = 7
         try:
@@ -285,8 +299,12 @@ def expand_schedule(
             instance_date = date.max
         instances.append(
             OneOffSchedule(
-                earliest_departure=datetime.combine(instance_date, schedule.earliest_departure_time),
-                latest_departure=datetime.combine(instance_date, schedule.latest_departure_time),
+                earliest_departure=datetime.combine(
+                    instance_date, schedule.earliest_departure_time
+                ),
+                latest_departure=datetime.combine(
+                    instance_date, schedule.latest_departure_time
+                ),
             )
         )
     return instances

@@ -24,7 +24,9 @@ from app.schemas import OneOffSchedule, RequestStatus, RideRequest
 RETENTION_DAYS = 30
 
 
-def terminal_at(request: RideRequest, now: Optional[datetime] = None) -> Optional[datetime]:
+def terminal_at(
+    request: RideRequest, now: Optional[datetime] = None
+) -> Optional[datetime]:
     """When `request` stopped being matchable, or None if it still is.
 
     - MATCHED/CANCELLED: `status_changed_at`, written by whatever flipped
@@ -45,7 +47,9 @@ def terminal_at(request: RideRequest, now: Optional[datetime] = None) -> Optiona
     return None
 
 
-def is_due_for_anonymization(request: RideRequest, now: Optional[datetime] = None) -> bool:
+def is_due_for_anonymization(
+    request: RideRequest, now: Optional[datetime] = None
+) -> bool:
     """Whether `request`'s precise location/contact should be scrubbed.
 
     Already-anonymized requests are never due again -- this keeps
