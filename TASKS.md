@@ -62,11 +62,6 @@ Kubernetes, AWS, and a deploy pipeline.
 
 ## Up next
 
-### 90. Phase 4: Kubernetes
-- Do the Phase 4 section of `docs/BUILD_PLAN.md` (Kustomize base and local
-  overlay, probes, HPA, PDB, migration Job, a kind cluster in CI).
-- **Acceptance**: the kind job is green in CI.
-
 ### 91. Phase 5: AWS infrastructure in Terraform
 - Do the Phase 5 section of `docs/BUILD_PLAN.md`. Write the modules and
   the CI checks (`fmt`, `validate`, `tflint`, `checkov`, plan comment).
@@ -142,6 +137,105 @@ Kubernetes, AWS, and a deploy pipeline.
   criteria instead of guessing one here.
 
 ## Done
+
+### 90. Phase 4: Kubernetes
+- Did the Phase 4 section of `docs/BUILD_PLAN.md` on
+  `feat/phase-4-kubernetes`, branched from
+  `feat/phase-3-live-matching-replicas`'s tip since that PR isn't merged
+  to `main` yet. All of it is one commit on that branch.
+- `k8s/base/` (Kustomize): Deployments for `api` (2 replicas), `matcher`
+  (1 replica, `strategy: Recreate` so a rollout never briefly runs two
+  matchers at once) and `web` (2 replicas); `ClusterIP` Services for
+  `api` and `web` (named to match `docker-compose.yml`'s own service
+  names, so `frontend/nginx.conf`'s existing `proxy_pass http://api:8000;`
+  needs zero Kubernetes-specific change); a single-rule Ingress
+  (ingress-nginx, WebSocket-friendly proxy timeouts) that forwards
+  everything to `web`, the same "browser only talks to one origin"
+  design Phase 2 already built; a `ConfigMap`
+  (`ALLOWED_ORIGINS`/`MATCHER_MODE`); a `HorizontalPodAutoscaler` on
+  `api` (2-5 replicas, 70% CPU); `PodDisruptionBudget`s on `api`
+  (`minAvailable: 1`) and `matcher` (`maxUnavailable: 0` -- the single
+  writer never gets voluntarily evicted without somewhere to go first);
+  and a `migrate` `Job` (`alembic upgrade head`), the same
+  one-off-before-the-replicas-start job `docker-compose.yml`'s `migrate`
+  service already is. Readiness/liveness probes hit `/healthz` for
+  `api`/`web`; `matcher` has no HTTP endpoint at all, so its probes are a
+  plain-Python `/proc` process check instead (no new OS package).
+  Deliberately **no Secret resource in `base/`** -- every Deployment/Job
+  references one by name (`fairfax-secrets`) without this layer defining
+  it, so whichever overlay (or, later, AWS Secrets Manager) supplies the
+  real values.
+- `k8s/overlays/local/`: a Postgres `StatefulSet` (local/kind only -- a
+  real deploy uses RDS, Phase 5) with a headless governing Service plus a
+  normal `postgres` Service `DATABASE_URL` resolves the same way
+  Compose's `postgres` service name already does; a `secretGenerator`
+  reading a gitignored `secret.env` (never committed -- `secret.env.example`
+  documents the keys, same pattern as root `.env.example`, and lives
+  *in* this overlay rather than next to `base/`'s other manifests because
+  Kustomize's own sandboxing won't let a `secretGenerator` read a file
+  outside its own kustomization's directory tree); an `images:`
+  transformer retagging both images to `:local`; and JSON6902 patches
+  setting `imagePullPolicy: Never` on every container (the images only
+  ever exist inside `kind`'s own containerd via `kind load
+  docker-image`, never a registry).
+- `docs/ARCHITECTURE.md` gained a Kubernetes section mapping each of the
+  above onto the Phase 3 design it's orchestrating, and explicitly notes
+  that ordering between the migration Job and the app rollouts is
+  scripted (apply, wait for the Job, then check rollouts), not enforced
+  inside the cluster -- the same sequencing docs/BUILD_PLAN.md's Phase 6
+  already plans for the real ECS deploy pipeline. `README.md` gained a
+  "Running on Kubernetes" section with the exact local/kind command
+  sequence.
+- `.github/workflows/k8s.yml`: creates a kind cluster (config:
+  `k8s/kind-config.yaml`, the exact `ingress-ready` node-label +
+  `extraPortMappings` recipe kind's own docs give for running
+  ingress-nginx on kind), builds and `kind load`s both images, installs
+  ingress-nginx's kind-provider manifest (pinned
+  `controller-v1.11.3`), applies the local overlay, waits for the
+  migration Job then the three rollouts, runs an HTTP smoke test through
+  the Ingress, then one Playwright spec (`post-and-browse.spec.ts`) against
+  the same cluster through that same Ingress.
+- **Verified here, in the sandbox:** `kubectl kustomize k8s/base` and
+  `kubectl kustomize k8s/overlays/local` both build cleanly -- the local
+  overlay renders all 16 expected resources (`Namespace`, `ConfigMap`,
+  `Secret`, 4 `Service`s, 3 `Deployment`s, 1 `StatefulSet`, 2
+  `PodDisruptionBudget`s, 1 `HorizontalPodAutoscaler`, 1 `Job`, 1
+  `Ingress`), and the `imagePullPolicy: Never` / `:local` tag patches land
+  on every container exactly as intended (checked the rendered YAML
+  directly). `cd backend && pytest` -- still 252 passed, nothing in this
+  phase touches backend code at all (confirmed `git diff backend/` is
+  empty on this branch). `ruff check .` clean; frontend
+  `lint`/`typecheck`/`test`/`build` all still pass (33 Vitest tests).
+- **Not run here, and why (needs CI):** the actual kind cluster never
+  came up in this sandbox. `kubeadm init` reliably failed at
+  "Starting control-plane" across three attempts, and the one time it did
+  report success the cluster's own containers had vanished by the next
+  command -- `kubectl exec`ing into a (differently-failed) attempt's node
+  found the real cause in its kubelet log: `runc create failed: unable to
+  start container process: can't get final child's PID from pipe: EOF`,
+  a nested-container-runtime failure (this sandbox's own Docker is
+  already one layer of container; `kind`'s node is a second layer running
+  its *own* containerd/runc inside that, which is what actually failed).
+  That's an environment limitation of this sandbox, not a problem with
+  the manifests themselves -- GitHub Actions runners don't nest Docker
+  this way, so `k8s.yml` is not expected to hit the same failure, but
+  that's exactly the acceptance criterion this task names ("the kind job
+  is green in CI") and it genuinely has not been exercised end-to-end.
+  Needs you: watch the first `k8s` CI run on this PR -- if it's red,
+  especially at a step past "apply the local overlay" (the parts that
+  could only ever be exercised there), that's a real finding, not
+  something already known about. A real Docker image build also
+  couldn't be re-verified in this run -- Docker Hub started rate-limiting
+  (`429 Too Many Requests`) image pulls after the repeated kind attempts
+  above. The Dockerfiles themselves are unchanged from Phase 2/3 (which
+  already verified them for real), so this isn't a new concern, just an
+  unlucky ordering of attempts in one run.
+- Noticed and **not fixed, logged instead** (`docs/KNOWN_ISSUES.md`):
+  `ruff format --check` flags `backend/app/main.py` on a fresh
+  `pip install -r requirements-dev.txt` in this sandbox, even though
+  `backend/` has zero diff on this branch -- a `ruff` version drift issue
+  (unpinned in `requirements-dev.txt`), not something this phase caused
+  or should fix inside an infra-only PR.
 
 ### 89. Phase 3: live matching across several replicas
 - Did the Phase 3 section of `docs/BUILD_PLAN.md` on

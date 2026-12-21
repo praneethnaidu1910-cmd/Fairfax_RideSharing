@@ -159,3 +159,61 @@ process/container *boundary* mechanics (three real OS processes instead
 of three concurrently-running event loops in one test process) --
 `docker-compose.yml`'s `matcher` service is the real three-process
 topology for `make up` and CI's `docker.yml` to exercise instead.
+
+## Kubernetes (Phase 4): the same topology, just orchestrated
+
+`k8s/` doesn't change anything about the design above -- it's the exact
+same three roles (`api`, `matcher`, `web`), the exact same Postgres
+LISTEN/NOTIFY fan-out, just expressed as Kubernetes objects instead of
+Compose services:
+
+- **`api`** is a Deployment with **2 replicas** behind a `ClusterIP`
+  Service named `api` -- this is the first place `MATCHER_MODE=external`
+  actually runs with more than one `api` replica for real, not just in
+  `docker-compose.yml`'s single-replica exercise of the same wiring.
+  A `HorizontalPodAutoscaler` can scale it to 5 on CPU (needs the
+  cluster's metrics-server, which kind doesn't ship -- see
+  `k8s/base/api-hpa.yaml`), and a `PodDisruptionBudget` keeps at least one
+  `api` Pod up through a voluntary node drain.
+- **`matcher`** is a Deployment pinned to **1 replica**, `strategy:
+  Recreate` (not the default rolling update) so a deploy never briefly
+  runs two matchers at once -- the one thing this process can't tolerate.
+  Its `PodDisruptionBudget` sets `maxUnavailable: 0`: Kubernetes won't
+  voluntarily evict the only matcher Pod until it has somewhere to
+  reschedule it, rather than leaving the pool with no matcher for however
+  long a drain takes. It has no Service in front of it (nothing routes
+  traffic *to* it), so its readiness/liveness probes are both a plain
+  `/proc` process check (see `k8s/base/matcher-deployment.yaml`'s own
+  comment) instead of an HTTP endpoint it doesn't have.
+- **`web`** is a Deployment (2 replicas) whose nginx does exactly what
+  `frontend/nginx.conf` already does in Compose: serve the built SPA and
+  reverse-proxy `/requests`, `/geocode` and `/matches` to the `api`
+  Service. The `api` k8s Service is deliberately named `api` (matching
+  the Compose service name) so that proxy config needs zero Kubernetes
+  awareness at all.
+- **Ingress** (ingress-nginx) only has one rule, forwarding everything to
+  `web` -- the browser already only talks to one origin thanks to `web`'s
+  own reverse proxy, so the Ingress has no reason to duplicate that
+  routing a second time.
+- **Migration** is a batch `Job` (`alembic upgrade head`), the same
+  one-off-before-the-replicas-start job `docker-compose.yml`'s `migrate`
+  service already is, so several `api` Pods starting together still never
+  race each other against the same schema.
+- **Postgres** is a `StatefulSet`, **local/kind overlay only**
+  (`k8s/overlays/local/`) -- a real deploy (Phase 5) uses RDS instead.
+
+**Ordering across all three roles' readiness and the migration Job is
+scripted, not enforced inside the cluster** (`.github/workflows/k8s.yml`:
+apply, wait for the Job to complete, *then* check rollout status and run
+the smoke test) -- the same "migrate, then roll the services" sequencing
+docs/BUILD_PLAN.md's Phase 6 already plans for the real ECS deploy
+pipeline, just scripted here instead of built as an in-cluster
+dependency (an initContainer polling the Job's status through the
+Kubernetes API, with the RBAC that needs, would do the same job but adds
+a moving part this demo-scale cluster doesn't need yet).
+
+See `k8s/base/kustomization.yaml` and `k8s/overlays/local/kustomization.yaml`
+for the full resource list, and their own file comments for why the
+Secret is deliberately not defined in `base/` (ConfigMap/Secret split,
+`k8s/base/configmap.yaml`'s comment) and why `secret.env.example` lives in
+the overlay rather than next to it.

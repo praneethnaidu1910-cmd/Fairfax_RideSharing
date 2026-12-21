@@ -1,0 +1,97 @@
+name: k8s
+
+on:
+  push:
+    branches: [main, nightly]
+  pull_request:
+    branches: [main, nightly]
+
+jobs:
+  kind:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create kind cluster
+        uses: helm/kind-action@v1.10.0
+        with:
+          cluster_name: fairfax
+          config: k8s/kind-config.yaml
+
+      - name: Build images
+        run: |
+          docker build -t fairfax-api:local backend
+          docker build -t fairfax-web:local frontend
+
+      - name: Load images into kind
+        run: |
+          kind load docker-image fairfax-api:local --name fairfax
+          kind load docker-image fairfax-web:local --name fairfax
+
+      # Pinned tag, kind's own provider-specific manifest -- see
+      # https://kind.sigs.k8s.io/docs/user/ingress/. The `ingress-ready`
+      # node label (k8s/kind-config.yaml) and the extraPortMappings there
+      # are what this manifest's hostNetwork Service actually binds to.
+      - name: Install ingress-nginx (kind provider)
+        run: |
+          kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.11.3/deploy/static/provider/kind/deploy.yaml
+          kubectl wait --namespace ingress-nginx \
+            --for=condition=ready pod \
+            --selector=app.kubernetes.io/component=controller \
+            --timeout=180s
+
+      - name: Apply the local overlay
+        run: |
+          cp k8s/overlays/local/secret.env.example k8s/overlays/local/secret.env
+          kubectl apply -k k8s/overlays/local
+
+      # Migrate first, then the app rollouts -- the same "migrate, then
+      # roll the services" order docs/BUILD_PLAN.md's Phase 6 plans for
+      # the real ECS deploy pipeline, scripted here rather than enforced
+      # inside the cluster (see k8s/base/migration-job.yaml's comment).
+      - name: Wait for the migration Job
+        run: kubectl wait --namespace fairfax --for=condition=complete job/migrate --timeout=180s
+
+      - name: Wait for rollouts
+        run: |
+          kubectl rollout status --namespace fairfax deployment/api --timeout=180s
+          kubectl rollout status --namespace fairfax deployment/matcher --timeout=180s
+          kubectl rollout status --namespace fairfax deployment/web --timeout=180s
+          kubectl rollout status --namespace fairfax statefulset/postgres --timeout=180s
+
+      # http://127.0.0.1:8880 is the hostPort k8s/kind-config.yaml maps
+      # onto the ingress-nginx controller's containerPort 80.
+      - name: Smoke test through the Ingress
+        run: |
+          curl -sSf http://127.0.0.1:8880/ -o /dev/null
+          curl -sSf -X POST http://127.0.0.1:8880/requests \
+            -H "Content-Type: application/json" \
+            -d '{"bad": "deliberately incomplete body, just checking the round trip reaches FastAPI validation"}' \
+            -o /tmp/smoke-requests.json -w "%{http_code}" | grep -q 422
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend deps + Playwright browsers
+        working-directory: frontend
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      # "a short Playwright subset through the Ingress" per
+      # docs/BUILD_PLAN.md's Phase 4 -- one spec, not the full suite
+      # (match-and-reveal.spec.ts and cancel.spec.ts need two browser
+      # contexts racing a live match over the /matches WebSocket, which
+      # through this one-off kind cluster's Ingress is worth its own,
+      # separate pass later rather than bundling into this already-long
+      # job). post-and-browse.spec.ts exercises POST /requests, GET
+      # /requests (Browse) and the privacy rule (coarse area only) in one
+      # pass, all through the real Ingress -> web -> api hop.
+      - name: Playwright subset against the kind cluster
+        working-directory: frontend
+        env:
+          PLAYWRIGHT_BASE_URL: http://127.0.0.1:8880
+        run: npx playwright test e2e/post-and-browse.spec.ts --project=desktop-1280

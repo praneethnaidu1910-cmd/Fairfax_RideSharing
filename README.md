@@ -145,6 +145,36 @@ Live matching itself runs in the separate `matcher` service, not in
 replica needs to share one matching pool, fanned out over Postgres
 LISTEN/NOTIFY rather than an in-process queue).
 
+## Running on Kubernetes
+
+`k8s/base/` plus a `k8s/overlays/local/` overlay (Kustomize) run the same
+`api`/`matcher`/`web` topology above as Kubernetes Deployments instead of
+Compose services, with a Postgres `StatefulSet` for local/kind use only —
+see `docs/ARCHITECTURE.md`'s Kubernetes section for how each piece maps
+onto the design Phase 3 already built. Needs `kubectl`, `kustomize` and
+[`kind`](https://kind.sigs.k8s.io/) (plus ingress-nginx's
+[kind-specific manifest](https://kind.sigs.k8s.io/docs/user/ingress/)
+for the Ingress):
+
+```bash
+kind create cluster --config k8s/kind-config.yaml
+kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.11.3/deploy/static/provider/kind/deploy.yaml
+
+docker build -t fairfax-api:local backend
+docker build -t fairfax-web:local frontend
+kind load docker-image fairfax-api:local
+kind load docker-image fairfax-web:local
+
+cp k8s/overlays/local/secret.env.example k8s/overlays/local/secret.env   # edit for non-default creds
+kubectl apply -k k8s/overlays/local
+```
+
+The app is then at `http://127.0.0.1:8880` (the hostPort `k8s/kind-config.yaml`
+maps onto the Ingress). `.github/workflows/k8s.yml` runs this same sequence
+in CI against a fresh kind cluster on every PR, including the migration
+Job, the rollout waits, a smoke test and a short Playwright subset through
+the Ingress.
+
 ## Geocoding: place names to coordinates
 
 `GET /geocode?q=<place name>` (TASKS.md #10) wraps Nominatim (OpenStreetMap)

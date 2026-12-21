@@ -1,0 +1,22 @@
+# CI-only cluster bootstrap config, not an app manifest (kustomize never
+# reads this) -- .github/workflows/k8s.yml's `helm/kind-action` step uses
+# it to create the kind cluster itself. `ingress-ready=true` plus the
+# port mappings below are the exact recipe kind's own docs give for
+# running ingress-nginx on kind: https://kind.sigs.k8s.io/docs/user/ingress/
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+    kubeadmConfigPatches:
+      - |
+        kind: InitConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            node-labels: "ingress-ready=true"
+    extraPortMappings:
+      - containerPort: 80
+        hostPort: 8880
+        protocol: TCP
+      - containerPort: 443
+        hostPort: 8843
+        protocol: TCP

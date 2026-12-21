@@ -166,3 +166,61 @@ Phase 2's own verification note already describes). Needs you: watch the
 first `docker` CI run on this PR to confirm the `matcher` image (same
 image as `api`, just a different `command:` in compose -- no second
 Dockerfile) scans clean the same way `api`'s already does.
+
+## Phase 4: Kubernetes
+
+**2026-12-21**, static validation only -- no live cluster came up in this
+sandbox (see TASKS.md #90's own note: `kind`'s node runs a second,
+nested container runtime inside this sandbox's own Docker, and that
+nested `runc` reliably failed to start the control plane's containers
+here -- a sandbox limitation, not something about the manifests):
+
+```
+kubectl kustomize k8s/base
+kubectl kustomize k8s/overlays/local
+```
+
+- Both build cleanly. The local overlay renders exactly 16 resources:
+  1 `Namespace`, 1 `ConfigMap`, 1 `Secret` (from the overlay's
+  `secretGenerator`), 4 `Service`s (`api`, `web`, `postgres`,
+  `postgres-headless`), 3 `Deployment`s (`api`, `matcher`, `web`), 1
+  `StatefulSet` (`postgres`), 2 `PodDisruptionBudget`s (`api`,
+  `matcher`), 1 `HorizontalPodAutoscaler` (`api`), 1 `Job` (`migrate`),
+  1 `Ingress`. Every container's `image:` tag is rewritten to `:local`
+  and every container gets `imagePullPolicy: Never` (checked directly in
+  the rendered YAML, not just assumed from the kustomization files).
+
+```
+cd backend && pytest
+```
+
+- 252 passed, 0 failed -- unchanged from Phase 3 (this phase makes no
+  backend code changes at all; `git diff backend/` on this branch is
+  empty).
+
+```
+cd backend && ruff check .
+```
+
+- Clean. (`ruff format --check .` flags one pre-existing, unrelated file
+  on a fresh dependency install here -- see `docs/KNOWN_ISSUES.md`; not
+  something this phase touched or caused.)
+
+```
+cd frontend && npm run lint && npm run typecheck && npm run test -- --run && npm run build
+```
+
+- All pass -- `oxlint` clean (one pre-existing warning, unrelated), 33
+  Vitest tests passed, `tsc -b` clean, `vite build` succeeded. Also
+  unchanged from Phase 1/3: this phase adds no frontend code.
+
+**Not run here, and why it matters:** the actual kind cluster, the
+`k8s.yml` CI workflow's full sequence (cluster create, image build/load,
+ingress-nginx install, overlay apply, migration Job wait, rollout waits,
+the HTTP smoke test, the Playwright subset through the Ingress), and a
+fresh Docker image build (Docker Hub started rate-limiting pulls --
+`429 Too Many Requests` -- after the repeated kind attempts in this same
+run; the Dockerfiles are unchanged from Phase 2/3, which already verified
+them for real). This task's own acceptance criterion ("the kind job is
+green in CI") genuinely depends on the first real `k8s` GitHub Actions
+run on this PR, not on anything measured here. Needs you: watch that run.

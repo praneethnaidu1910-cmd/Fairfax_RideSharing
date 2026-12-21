@@ -1,0 +1,15 @@
+# Named `api`, not `fairfax-api` or similar -- frontend/nginx.conf's
+# `proxy_pass http://api:8000;` (unchanged since Phase 2/Docker Compose)
+# resolves this over cluster DNS exactly the way it resolves the
+# `api` Compose service today, so the web Deployment needs no
+# Kubernetes-specific config at all.
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+spec:
+  selector:
+    app: api
+  ports:
+    - port: 8000
+      targetPort: 8000

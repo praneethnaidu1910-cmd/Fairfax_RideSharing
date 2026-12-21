@@ -1,0 +1,29 @@
+# Headless: required by the StatefulSet above for its stable per-Pod DNS
+# (not actually used for that here, since there's only one replica, but
+# StatefulSet.spec.serviceName has to point at *something*).
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-headless
+spec:
+  clusterIP: None
+  selector:
+    app: postgres
+  ports:
+    - port: 5432
+      targetPort: 5432
+---
+# Regular ClusterIP Service, named `postgres` -- `DATABASE_URL` in
+# secret.env.example's `postgres:5432` host matches this Service name,
+# same convention docker-compose.yml already uses for its own `postgres`
+# service.
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  selector:
+    app: postgres
+  ports:
+    - port: 5432
+      targetPort: 5432

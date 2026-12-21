@@ -1,0 +1,15 @@
+# maxUnavailable 0 on a 1-replica Deployment: a voluntary disruption
+# (node drain, cluster-autoscaler) can't evict the only matcher Pod until
+# Kubernetes has somewhere to reschedule it first, instead of silently
+# leaving the pool with no matcher for however long a drain takes. A
+# non-voluntary loss (the node itself dying) isn't something a PDB can
+# stop either way -- that's what the reconciliation sweep is for.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: matcher
+spec:
+  maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: matcher

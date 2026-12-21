@@ -48,3 +48,22 @@ Not fixing it now: this is a one-line, app-wide `QueryClient` default
 but it affects every page already built, not just this one, so it's a
 cross-cutting call rather than something to fold into one page's commit.
 Worth doing before Phase 1 is actually done.
+
+## `ruff format --check` flags `backend/app/main.py` on a fresh install, unrelated to this phase's own changes (noticed doing Phase 4, TASKS.md #90)
+
+Found while re-verifying `cd backend && pytest`/`ruff` still pass before
+this phase's own commit, on a branch where `backend/` has no diff at all
+(confirmed with `git diff backend/app/main.py` -- empty). `ruff check .`
+is clean; `ruff format --check .` wants to add a blank line before
+`main.py`'s `@asynccontextmanager`-decorated `lifespan()`, right after
+its own docstring/comment block. `requirements-dev.txt` pins `ruff` with
+no version (just `ruff`), so this sandbox installed 0.16.9 today; Phase
+3's own last verification of this exact file apparently ran against an
+older ruff whose formatter didn't want that blank line. Not a real
+formatting regression in the file -- a formatter-version drift the next
+`pip install -r requirements-dev.txt` anywhere (CI included) will hit the
+same way. Not fixing it here: it's unrelated to Phase 4 (Kubernetes,
+infra-only), and a one-line reformat of `app/main.py` deserves its own
+small commit, not a drive-by inside an infra PR. Pinning `ruff` in
+`requirements-dev.txt` would stop this from silently drifting again and
+is probably the better fix than just running `ruff format` once.

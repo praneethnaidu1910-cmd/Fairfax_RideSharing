@@ -1,0 +1,64 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+  - postgres-statefulset.yaml
+  - postgres-service.yaml
+
+# `secret.env` is gitignored (see root .gitignore and
+# secret.env.example's own comment) -- CI (k8s.yml) and anyone running
+# this overlay by hand copy the .example file to it first. kind/local-only
+# values, not a real secret. (Kustomize won't let a secretGenerator read a
+# file outside this kustomization's own directory tree, which is why this
+# lives here instead of next to k8s/base's other manifests.)
+secretGenerator:
+  - name: fairfax-secrets
+    envs:
+      - secret.env
+
+# k8s.yml builds these two images locally and `kind load`s them straight
+# into the cluster's own containerd -- `:local` is just a tag that isn't
+# `:latest`, so a stale `:latest` already sitting in the node's image
+# cache (there usually isn't one on a fresh kind cluster, but this is
+# what the imagePullPolicy patch below is for too) can't be picked up by
+# mistake instead of the image actually just built and loaded.
+images:
+  - name: fairfax-api
+    newTag: local
+  - name: fairfax-web
+    newTag: local
+
+# Never pull -- these images only exist inside the kind cluster's own
+# containerd (kind load docker-image), not in any registry, so the
+# default IfNotPresent would 404 the one time a node *doesn't* already
+# have the image cached.
+patches:
+  - target:
+      kind: Deployment
+      name: api
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Never
+  - target:
+      kind: Deployment
+      name: matcher
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Never
+  - target:
+      kind: Deployment
+      name: web
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Never
+  - target:
+      kind: Job
+      name: migrate
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/imagePullPolicy
+        value: Never
