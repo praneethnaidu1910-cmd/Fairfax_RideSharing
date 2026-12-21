@@ -1,0 +1,161 @@
+# Architecture: live matching across several replicas (Phase 3)
+
+Phase 2 (`docker-compose.yml`) already has one `api` container, one `web`
+container, and one Postgres. That's still fine for one `api` replica. The
+problem Phase 3 solves: before this, `MatchingEngine.run_forever()` and
+the per-connection `/matches` subscriber queues (`app/matching/engine.py`)
+all lived *inside* that one API process. A second `api` replica would
+have its own, completely separate `MatchingEngine` instance -- its own
+empty pool, its own subscriber list -- so a rider talking to replica A and
+a rider talking to replica B could never be scored against each other, and
+even if they somehow were, only the replica that happened to find the
+match could ever tell its own WebSocket clients about it.
+
+## The fix: one matcher, Postgres LISTEN/NOTIFY, N stateless-for-matching replicas
+
+- Exactly **one** `matcher` process (`app/matcher_main.py`) now runs the
+  real `MatchingEngine` -- the only pool, the only place `on_new_request()`
+  is ever called for real traffic. One replica, same reason the embedded
+  pipeline was always one event loop per process: nothing in this engine
+  partitions work between two writers.
+- Every `api` replica stops matching anything itself. It only:
+  1. Stores a new/cancelled request in Postgres (unchanged -- TASKS.md #9),
+     then tells the matcher over `NOTIFY` that something changed.
+  2. LISTENs for the matcher's own `NOTIFY` when a match is found, and
+     relays it to whichever of *its own* connected `/matches` WebSocket
+     clients are watching one of the two ids -- the exact same
+     `subscribe()`/`_subscribers` fan-out `run_forever()` always did, just
+     fed by Postgres instead of this process's own pipeline.
+- No new paid infrastructure: LISTEN/NOTIFY is a feature of the one
+  Postgres this app already depends on, not a message broker.
+
+This is `MATCHER_MODE=external` (`app/main.py`, `app/live_matching.py`).
+`MATCHER_MODE=embedded` -- the default, and what every test still runs as
+-- is the pre-Phase-3 behavior, completely unchanged: one process runs its
+own engine, fed directly, no Postgres NOTIFY involved at all. A single
+`docker compose up` replica has no reason to split itself across two
+containers just to talk to itself over the network, so Phase 4's
+multi-replica Kubernetes deployment is the first place `external` mode is
+actually the one running in anger; `docker-compose.yml` here switches
+`api` to it anyway, specifically so this phase's own plumbing (the
+`matcher` service, the three channels below) is exercised by `make up`
+before Phase 4 ever needs it to work unattended in a cluster.
+
+## The three channels
+
+| Channel | Sender | Receiver | Payload | Meaning |
+|---|---|---|---|---|
+| `fairfax_new_request` | any `api` replica | the matcher | request id | "I just stored this -- go score it" |
+| `fairfax_request_cancelled` | any `api` replica | the matcher | request id | "drop this id from the live pool" |
+| `fairfax_match_found` | the matcher | every `api` replica | `MatchGroup` JSON | "this pair just matched -- relay it to your own clients" |
+
+`app/notify.py` is the one piece of plumbing shared by every sender and
+receiver above: `notify()` for the SQL `NOTIFY` itself (through the same
+SQLAlchemy session factory every other write already uses -- no second
+connection pool just to send one), and `PostgresListener` for the
+receiving side (a single long-lived psycopg2 connection in autocommit
+mode, bridged onto asyncio via `loop.add_reader` on its socket -- the
+usual way to await a `NOTIFY` without polling or a second, async-native
+driver alongside the sync psycopg2 this app uses everywhere else).
+
+## Nothing is lost to a dropped NOTIFY
+
+Postgres never queues or replays a `NOTIFY` for a connection that wasn't
+LISTENing yet, or that briefly dropped. Two independent safety nets, so a
+single missed notification is a bounded delay, never a stranded request:
+
+- **The matcher's own periodic reconciliation** (`app/matcher_main.py`,
+  `RECONCILE_INTERVAL_SECONDS`, default 15s): re-scans
+  `store.list_open()` for any `OPEN` request its own pool
+  (`engine.pool_ids()`) doesn't have yet, and feeds it through
+  `on_new_request()` exactly as a fresh `NEW_REQUEST_CHANNEL` arrival
+  would. Also what seeds the pool from scratch at startup, so a freshly
+  started (or restarted) matcher resumes matching requests posted before
+  it existed, not just ones that arrive afterward.
+- **The client's own fallback status poll**
+  (`frontend/src/pages/MyRequest.tsx`'s `STATUS_POLL_INTERVAL_MS`,
+  unchanged from Phase 1): every match is already durably committed in
+  Postgres (`store.save_pair_if_both_open()`) by the time the matcher ever
+  `NOTIFY`s about it, so even if an `api` replica's own relay listener
+  misses that `NOTIFY` entirely (a brief connection drop,
+  `app/live_matching.py`'s `relay_matches_forever()` reconnecting), the
+  client's own 5-second poll of `GET /requests/{id}/mine` still picks up
+  the real status within a few seconds. This is also what covers "an API
+  replica restarts and a client has to reconnect" -- the client's own
+  WebSocket reconnect-with-backoff (already built in Phase 1) and this
+  fallback poll together mean a dropped connection is never the only way
+  a match could reach the client.
+
+Both listener loops (`app/matcher_main.py`'s and
+`app/live_matching.py`'s) also wrap their own `PostgresListener` in an
+outer retry loop, so a dropped Postgres connection reconnects after a
+short delay instead of silently ending that background task for good.
+
+## Diagram
+
+```mermaid
+sequenceDiagram
+    participant RiderA as Rider A's browser
+    participant ApiA as api replica A
+    participant DB as Postgres
+    participant Matcher as matcher (1 replica)
+    participant ApiB as api replica B
+    participant RiderB as Rider B's browser
+
+    RiderA->>ApiA: POST /requests (rider A)
+    ApiA->>DB: INSERT ride_requests (status=open)
+    ApiA->>DB: NOTIFY fairfax_new_request(A.id)
+    RiderA->>ApiA: WS /matches, register(A.id)
+
+    RiderB->>ApiB: POST /requests (rider B)
+    ApiB->>DB: INSERT ride_requests (status=open)
+    ApiB->>DB: NOTIFY fairfax_new_request(B.id)
+    RiderB->>ApiB: WS /matches, register(B.id)
+
+    DB-->>Matcher: LISTEN fairfax_new_request -> A.id
+    Matcher->>DB: SELECT ride_requests WHERE id=A.id
+    Matcher->>Matcher: on_new_request(A) -- pools it, no candidate yet
+
+    DB-->>Matcher: LISTEN fairfax_new_request -> B.id
+    Matcher->>DB: SELECT ride_requests WHERE id=B.id
+    Matcher->>Matcher: on_new_request(B) -- matches A and B
+    Matcher->>DB: UPDATE both rows (status=matched), atomically
+    Matcher->>DB: NOTIFY fairfax_match_found({A.id, B.id, score, reason})
+
+    DB-->>ApiA: LISTEN fairfax_match_found -> MatchGroup
+    ApiA->>RiderA: WS message (A.id is in request_ids)
+    DB-->>ApiB: LISTEN fairfax_match_found -> MatchGroup
+    ApiB->>RiderB: WS message (B.id is in request_ids)
+```
+
+## What a restart actually loses
+
+- **The matcher restarts.** Its in-memory pool is gone, but every `OPEN`
+  request is still a row in Postgres -- the periodic reconciliation sweep
+  above rebuilds the pool from the store on startup, same as a normal
+  reconcile pass. No request is permanently stranded; worst case is a
+  `RECONCILE_INTERVAL_SECONDS`-ish delay before a request posted during
+  the matcher's downtime gets matched. Covered by
+  `tests/test_live_matching_replicas.py::test_a_request_posted_before_the_matcher_starts_still_gets_matched`.
+- **An `api` replica restarts.** It never held any matching state to
+  begin with (`MATCHER_MODE=external`) -- only its own WebSocket
+  connections, which die with the process either way. The client's
+  reconnect-with-backoff plus fallback status poll (above) is what
+  recovers for it; nothing server-side needs to "remember" a dropped
+  connection.
+
+## Tests
+
+`tests/test_live_matching_replicas.py` is the integration test this
+phase's acceptance criterion asks for: two independent FastAPI app
+instances (`app.main.create_app()`, each with its own `app.state` --
+store, engine, dispatcher, background relay task, exactly what two real
+containers would each have) plus the real `app.matcher_main.run()`
+coroutine on its own thread/event loop, all three talking only to the one
+real test Postgres database. A rider registered on replica A's `/matches`
+and a rider registered on replica B's both receive their match. A second
+test proves the matcher-restart case above. What this doesn't exercise is
+process/container *boundary* mechanics (three real OS processes instead
+of three concurrently-running event loops in one test process) --
+`docker-compose.yml`'s `matcher` service is the real three-process
+topology for `make up` and CI's `docker.yml` to exercise instead.

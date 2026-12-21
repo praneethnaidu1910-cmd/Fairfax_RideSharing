@@ -126,9 +126,9 @@ names differ from the default `fairfax_app`/`fairfax_ridesharing_test`.
 
 ## Running the full stack with Docker Compose
 
-This spins up Postgres, a one-off migration, the API, and the frontend
-(built and served by nginx) together — no local Python or Node install
-needed.
+This spins up Postgres, a one-off migration, the matcher worker, the API,
+and the frontend (built and served by nginx) together — no local Python
+or Node install needed.
 
 ```bash
 cp .env.example .env   # edit it if you want non-default Postgres creds
@@ -139,6 +139,11 @@ The app is then at `http://localhost`. `frontend/nginx.conf` serves the
 built SPA and reverse-proxies `/requests`, `/geocode`, and the `/matches`
 WebSocket to the `api` container, so the browser only ever talks to one
 origin. `make down` tears the stack down; `make logs` tails it.
+
+Live matching itself runs in the separate `matcher` service, not in
+`api` — see `docs/ARCHITECTURE.md` for why (Phase 3: more than one `api`
+replica needs to share one matching pool, fanned out over Postgres
+LISTEN/NOTIFY rather than an in-process queue).
 
 ## Geocoding: place names to coordinates
 

@@ -121,11 +121,16 @@ async def create_request(
     # explicitly here since this route has to stay `async def` for the
     # engine.submit() call right below it.
     await asyncio.to_thread(request.app.state.store.add, ride_request)
-    # Queues onto the engine's real-time pipeline (TASKS.md #5) rather than
-    # matching inline -- run_forever() (started at app startup) picks it up
-    # and publishes any match to every subscribe()'d queue for /matches to
-    # stream (stream_matches() below subscribes once per connection).
-    await request.app.state.engine.submit(ride_request)
+    # Hands off to app.state.dispatcher rather than app.state.engine
+    # directly (docs/BUILD_PLAN.md's Phase 3) -- in the default
+    # MATCHER_MODE=embedded this still just queues onto the engine's own
+    # real-time pipeline (TASKS.md #5), exactly as before: run_forever()
+    # (started at app startup) picks it up and publishes any match to
+    # every subscribe()'d queue for /matches to stream (stream_matches()
+    # below subscribes once per connection). Under MATCHER_MODE=external
+    # it instead notifies the separate matcher worker over Postgres
+    # LISTEN/NOTIFY -- see app/live_matching.py.
+    await request.app.state.dispatcher.submit_new(ride_request)
     return to_public(ride_request)
 
 
@@ -290,10 +295,13 @@ def cancel_request(request_id: UUID, request: Request) -> RideRequestPublic:
             status_code=409,
             detail=f"cannot cancel a request with status '{effective_status.value}'",
         )
-    # store.get() above returned a fresh instance, not whatever object
-    # engine._unmatched may hold for this id -- this is what actually
+    # store.get() above returned a fresh instance, not whatever object the
+    # live matching pool may hold for this id -- this is what actually
     # stops it from winning a future match, not the status flip alone.
-    request.app.state.engine.remove_from_pool(target.id)
+    # Same dispatcher indirection as create_request()'s submit_new() above:
+    # embedded mode drops it from this process's own engine pool directly;
+    # external mode notifies the separate matcher worker to do the same.
+    request.app.state.dispatcher.cancel(target.id)
     return to_public(target)
 
 

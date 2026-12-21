@@ -666,6 +666,17 @@ class MatchingEngine:
         with self._unmatched_lock:
             self._unmatched = [r for r in self._unmatched if r.id != request_id]
 
+    def pool_ids(self) -> set[UUID]:
+        """The id of every request currently sitting in self._unmatched --
+        a read-only snapshot for a caller that needs to know what's
+        already pooled without reaching into this engine's own internals
+        directly. app/matcher_main.py's periodic reconciliation sweep
+        (docs/BUILD_PLAN.md's Phase 3) is the only caller today: it needs
+        to skip anything already pooled rather than re-running
+        on_new_request() on a request this engine is already tracking."""
+        with self._unmatched_lock:
+            return {r.id for r in self._unmatched}
+
     def subscribe(self) -> "asyncio.Queue[MatchGroup]":
         """Registers a new queue that receives a copy of every future match
         -- call this once per WebSocket connection (TASKS.md #12 needs two
@@ -677,6 +688,19 @@ class MatchingEngine:
 
     def unsubscribe(self, queue: "asyncio.Queue[MatchGroup]") -> None:
         self._subscribers.remove(queue)
+
+    async def publish(self, match: MatchGroup) -> None:
+        """Fans `match` out to every subscribe()'d queue -- the one piece
+        of run_forever()'s loop (below) that a caller outside this engine
+        also needs: app/live_matching.py's relay task calls this directly
+        for a match the *matcher* process found (docs/BUILD_PLAN.md's
+        Phase 3, MATCHER_MODE=external), which never ran through this
+        engine's own on_new_request()/run_forever() at all, just the
+        fan-out. run_forever() itself calls this too, so there's exactly
+        one place that iterates self._subscribers, not two copies of the
+        same loop to keep in sync."""
+        for subscriber in self._subscribers:
+            await subscriber.put(match)
 
     async def run_forever(self) -> None:
         """Drain `incoming` one request at a time, running each through
@@ -766,8 +790,7 @@ class MatchingEngine:
                         continue
                 matches = await asyncio.to_thread(self.on_new_request, request)
                 for match in matches:
-                    for subscriber in self._subscribers:
-                        await subscriber.put(match)
+                    await self.publish(match)
             except Exception:
                 logger.exception(
                     "on_new_request failed for request %s -- dropping it, pipeline stays up",

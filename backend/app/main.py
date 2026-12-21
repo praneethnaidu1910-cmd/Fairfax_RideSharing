@@ -13,14 +13,34 @@ from sqlalchemy import text
 
 from app.db import make_session_factory
 from app.dispatch.router import router as dispatch_router
+from app.live_matching import (
+    EmbeddedDispatcher,
+    ExternalDispatcher,
+    relay_matches_forever,
+)
 from app.matching.engine import MatchingEngine
 from app.reports import ReportStore
 from app.router import router as requests_router
 from app.store import RequestStore
 
-
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    # Read fresh at startup, not once at import time: two create_app()
+    # instances in the same process (tests/test_live_matching_replicas.py
+    # builds exactly this, two API replicas sharing one database) each
+    # get their own lifespan() call, and nothing should stop them reading
+    # a MATCHER_MODE that was changed in between.
+    #
+    # "embedded" (default, unchanged from before Phase 3): this process
+    # runs its own matching pipeline, exactly as it always has -- every
+    # existing test runs this way, and it's still what a single
+    # `docker compose up` replica needs. "external" (docs/BUILD_PLAN.md's
+    # Phase 3): matching runs in the separate app/matcher_main.py worker
+    # instead, so more than one API replica can share one live matching
+    # pool -- see app/live_matching.py's own docstring and
+    # docs/ARCHITECTURE.md for the full design.
+    matcher_mode = os.environ.get("MATCHER_MODE", "embedded")
+
     # Fresh per app instance (not a module-level singleton) so each
     # `with TestClient(app) as client:` in tests starts from an empty,
     # in-memory matching pool instead of leaking state across tests. The
@@ -31,6 +51,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     session_factory = make_session_factory()
     app.state.session_factory = session_factory
     app.state.store = RequestStore(session_factory)
+    # Still constructed in both modes: even in MATCHER_MODE=external this
+    # engine never pools or scores anything itself (nothing ever calls
+    # its submit()/run_forever()), but app/router.py's /matches WebSocket
+    # still needs *a* subscribe()/unsubscribe()/_subscribers registry for
+    # this replica's own connections, and relay_matches_forever() below is
+    # what feeds it in that mode instead of run_forever().
     app.state.engine = MatchingEngine(store=app.state.store)
     # Abuse/harassment reports (TASKS.md #16) -- its own store, own table,
     # but the same database as the request store above, so it reuses that
@@ -39,17 +65,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # would open a second, needless pool of real Postgres connections
     # against the same database for no functional reason.
     app.state.report_store = ReportStore(session_factory)
-    # run_forever() is the incremental-matching pipeline from TASKS.md #5 --
-    # started here, per that module's own docstring, so POST /requests can
-    # just submit() and let this task do the matching in the background.
-    pipeline_task = asyncio.create_task(app.state.engine.run_forever())
+
+    background_task: "asyncio.Task[None]"
+    if matcher_mode == "external":
+        app.state.dispatcher = ExternalDispatcher(session_factory)
+        background_task = asyncio.create_task(
+            relay_matches_forever(app.state.engine, os.environ["DATABASE_URL"])
+        )
+    else:
+        app.state.dispatcher = EmbeddedDispatcher(app.state.engine)
+        # run_forever() is the incremental-matching pipeline from TASKS.md
+        # #5 -- started here, per that module's own docstring, so POST
+        # /requests can just submit() and let this task do the matching
+        # in the background.
+        background_task = asyncio.create_task(app.state.engine.run_forever())
     try:
         yield
     finally:
-        pipeline_task.cancel()
-
-
-app = FastAPI(title="Ride-Pooling Matching Engine (Demo)", lifespan=lifespan)
+        background_task.cancel()
 
 
 def _json_safe(value: Any) -> Any:
@@ -95,16 +128,6 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
-@app.exception_handler(RequestValidationError)
-async def _validation_exception_handler(
-    request: Request, exc: RequestValidationError
-) -> JSONResponse:
-    return JSONResponse(
-        status_code=422,
-        content={"detail": _json_safe(jsonable_encoder(exc.errors()))},
-    )
-
-
 def parse_allowed_origins(raw: str) -> list[str]:
     """`ALLOWED_ORIGINS` is a comma-separated env var, e.g.
     "https://app.example.com,https://www.example.com". Blank entries
@@ -114,34 +137,65 @@ def parse_allowed_origins(raw: str) -> list[str]:
     return [origin.strip() for origin in raw.split(",") if origin.strip()]
 
 
-# TASKS.md #18: CORS has to be an explicit, documented choice, not whatever
-# FastAPI's defaults happen to be (which is "no CORS middleware at all,"
-# i.e. browsers block every cross-origin request).
-_allowed_origins = parse_allowed_origins(os.environ.get("ALLOWED_ORIGINS", ""))
-if _allowed_origins:
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=_allowed_origins,
-        allow_methods=["GET", "POST"],
-        allow_headers=["Content-Type"],
-    )
+def create_app() -> FastAPI:
+    """Builds one independent FastAPI instance -- its own app.state
+    (store, engine, dispatcher), its own lifespan background task(s).
+    Everything in this module used to just be `app = FastAPI(...)` plus a
+    handful of calls at import time, which is fine for a process that
+    only ever needs one app -- but docs/BUILD_PLAN.md's Phase 3 is
+    specifically about more than one API replica sharing one database,
+    and tests/test_live_matching_replicas.py needs two real, independent
+    app instances (two separate app.state dicts, two separate background
+    tasks) to actually exercise that, not one app imported twice (Python
+    caches the import; two `from app.main import app` don't give you two
+    apps). The module-level `app` below -- what `uvicorn app.main:app`
+    and every other existing test still import -- is just this function
+    called once, so nothing about single-app usage changes.
+    """
+    app = FastAPI(title="Ride-Pooling Matching Engine (Demo)", lifespan=lifespan)
 
-app.include_router(dispatch_router)
-app.include_router(requests_router)
+    @app.exception_handler(RequestValidationError)
+    async def _validation_exception_handler(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=422,
+            content={"detail": _json_safe(jsonable_encoder(exc.errors()))},
+        )
+
+    # TASKS.md #18: CORS has to be an explicit, documented choice, not
+    # whatever FastAPI's defaults happen to be (which is "no CORS
+    # middleware at all," i.e. browsers block every cross-origin request).
+    allowed_origins = parse_allowed_origins(os.environ.get("ALLOWED_ORIGINS", ""))
+    if allowed_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=allowed_origins,
+            allow_methods=["GET", "POST"],
+            allow_headers=["Content-Type"],
+        )
+
+    app.include_router(dispatch_router)
+    app.include_router(requests_router)
+
+    @app.get("/healthz")
+    def healthz(request: Request, response: Response) -> dict[str, str]:
+        """TASKS.md #18: a hosting platform's health check needs to know
+        the app can actually reach its database, not just that the
+        process is alive -- an app that's up but can't talk to Postgres
+        is not healthy from a deploy's point of view. Reads `request.app`
+        rather than the module-level `app` global so this keeps working
+        correctly regardless of which app instance actually served the
+        request."""
+        try:
+            with request.app.state.session_factory() as session:
+                session.execute(text("SELECT 1"))
+        except Exception:
+            response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+            return {"status": "error", "detail": "database unreachable"}
+        return {"status": "ok"}
+
+    return app
 
 
-@app.get("/healthz")
-def healthz(request: Request, response: Response) -> dict[str, str]:
-    """TASKS.md #18: a hosting platform's health check needs to know the
-    app can actually reach its database, not just that the process is
-    alive -- an app that's up but can't talk to Postgres is not healthy
-    from a deploy's point of view. Reads `request.app` rather than the
-    module-level `app` global so this keeps working correctly regardless
-    of which app instance actually served the request."""
-    try:
-        with request.app.state.session_factory() as session:
-            session.execute(text("SELECT 1"))
-    except Exception:
-        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
-        return {"status": "error", "detail": "database unreachable"}
-    return {"status": "ok"}
+app = create_app()

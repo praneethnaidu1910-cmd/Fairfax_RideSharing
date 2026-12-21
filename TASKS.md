@@ -62,15 +62,6 @@ Kubernetes, AWS, and a deploy pipeline.
 
 ## Up next
 
-### 89. Phase 3: live matching across several replicas
-- Do the Phase 3 section of `docs/BUILD_PLAN.md` (one matcher worker,
-  Postgres LISTEN/NOTIFY fan-out to every API replica, matches delivered
-  only to their two parties). Write `docs/ARCHITECTURE.md` with a Mermaid
-  diagram.
-- **Acceptance**: an integration test with two API instances and one
-  matcher where riders on each instance both get their match, a restart
-  test, and every existing test still green.
-
 ### 90. Phase 4: Kubernetes
 - Do the Phase 4 section of `docs/BUILD_PLAN.md` (Kustomize base and local
   overlay, probes, HPA, PDB, migration Job, a kind cluster in CI).
@@ -151,6 +142,82 @@ Kubernetes, AWS, and a deploy pipeline.
   criteria instead of guessing one here.
 
 ## Done
+
+### 89. Phase 3: live matching across several replicas
+- Did the Phase 3 section of `docs/BUILD_PLAN.md` on
+  `feat/phase-3-live-matching-replicas`, branched from
+  `feat/phase-2-containers-and-compose`'s tip since that PR isn't merged
+  to `main` yet. All of it is one commit on that branch.
+- The core split: `app/matcher_main.py` is now the one process that runs
+  a real `MatchingEngine` against the shared pool -- exactly one replica,
+  run as `python -m app.matcher_main` (same backend image as `api`, just a
+  different `command:` in `docker-compose.yml`, no second Dockerfile).
+  Every API replica stops matching anything itself; `app/main.py`'s
+  `MATCHER_MODE` env var picks between the pre-existing `embedded` path
+  (unchanged -- every existing test still runs this way, and it's still
+  what a single `docker compose` replica needs) and the new `external`
+  path, where an `api` replica only notifies the matcher over Postgres
+  LISTEN/NOTIFY and relays the matcher's own "matched" notification to
+  its own WebSocket clients. `app/live_matching.py` holds both dispatcher
+  shapes (`EmbeddedDispatcher`/`ExternalDispatcher`) behind one interface
+  `app/router.py` calls without caring which mode is live, plus the
+  relay task for `external` mode. `app/notify.py` is the shared
+  LISTEN/NOTIFY plumbing (one psycopg2 connection per listener, bridged
+  onto asyncio via `loop.add_reader` -- no new dependency, no asyncpg,
+  since this app already depends on psycopg2-binary for everything else).
+  `app/matching/engine.py` gained one small, behavior-preserving addition
+  (`publish()`, `pool_ids()`) so the relay task and the matcher's own
+  reconciliation sweep have a real public API instead of reaching into
+  `_subscribers`/`_unmatched` directly; `run_forever()` itself now calls
+  `publish()` too, so there's exactly one place that fans a match out to
+  subscribers, not two copies of the same loop.
+- Two safety nets against a NOTIFY Postgres never queues or replays for a
+  listener that wasn't connected yet: the matcher's own periodic
+  reconciliation sweep (`_reconcile_pool()`, every 15s, also what seeds
+  its pool from the store at startup/restart) and the client's own
+  existing fallback status poll (`frontend/src/pages/MyRequest.tsx`,
+  untouched -- a match is already durably committed in Postgres by the
+  time the matcher NOTIFYs anyone, so a missed push is only ever a few
+  seconds slower, never lost).
+- `app/main.py` also gained a `create_app()` factory (the module-level
+  `app` is just `create_app()` called once, same as before for every
+  existing import) -- needed so a test can build two real, independent
+  API instances sharing one database, which one `FastAPI` app imported
+  twice can't give you.
+- `docker-compose.yml`: added the `matcher` service and switched `api` to
+  `MATCHER_MODE=external`, so `make up` exercises the real three-process
+  topology Phase 4's Kubernetes deployment needs, not just the test
+  suite's in-process version of it. `README.md`'s Compose section updated
+  to match.
+- `docs/ARCHITECTURE.md`: the design doc and Mermaid sequence diagram the
+  acceptance criterion asks for -- the three LISTEN/NOTIFY channels, why
+  nothing is lost to a dropped connection, and what each kind of restart
+  (matcher vs. API replica) actually costs.
+- **Verified here, in the sandbox:** `cd backend && pytest` -- 252 passed
+  (247 pre-existing + 5 new), every old test green, nothing here touches
+  matching/scoring code. `ruff check .`/`ruff format --check .` clean.
+  Then the real thing, not just the in-process test: started `dockerd`
+  directly (same approach as task #88's own verification), built the
+  backend image (CA bundle injected into a throwaway Dockerfile *copy*
+  for the build only, never the committed one -- same as task #88), and
+  ran one real Postgres container, one real `matcher` container, and two
+  real `api` containers on one Docker network. A rider posted to the
+  container on port 18001 and a rider posted to the one on port 18002,
+  each with its own `/matches` WebSocket to its own container, both
+  received the same match -- the actual cross-container acceptance
+  criterion, over real Docker networking. Separately: stopped the
+  `matcher` container, posted both riders with no matcher running at all,
+  started a fresh `matcher` container, and both still got matched via its
+  startup reconciliation sweep. See `docs/RESULTS.md`'s Phase 3 entry for
+  the exact commands/coverage numbers.
+- **Not run here (needs CI, or you):** the Playwright subset against this
+  exact multi-container stack (only `postgres`/`migrate`/`matcher`/`api`
+  were part of the verification above, not `web`), and the `docker.yml`
+  CI workflow's Trivy scan itself (no general internet access from a
+  build container in this sandbox -- same limitation task #88 already
+  hit). Needs you: watch the first `docker` CI run on this PR to confirm
+  the `matcher` image (same image/scan as `api`'s already-passing one)
+  comes back clean too.
 
 ### 88. Phase 2: containers and the local full stack
 - Did the Phase 2 section of `docs/BUILD_PLAN.md` on

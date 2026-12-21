@@ -107,3 +107,62 @@ this is a small, dependency-light SPA served from `localhost` with no real
 network latency, CDN, or concurrent load -- a real, unthrottled production
 deploy (Phase 5) is a meaningfully different measurement, and belongs here
 as its own dated entry once it exists.
+
+## Phase 3: live matching across several replicas
+
+**2026-12-21**, backend suite, run locally in the sandbox (Python 3.13.18,
+local Postgres 16), after adding `app/notify.py`, `app/live_matching.py`,
+`app/matcher_main.py`, and `tests/test_live_matching_replicas.py`/
+`tests/test_notify.py`:
+
+```
+cd backend && pytest --cov=app --cov-report=term-missing
+```
+
+- 252 passed, 0 failed (247 pre-Phase-3 + 5 new: 3 in `test_notify.py`, 2 in
+  `test_live_matching_replicas.py`) -- 96% statement coverage overall (1019
+  statements, 39 missed); the three new modules are at 83% (`live_matching.py`),
+  71% (`matcher_main.py`), 97% (`notify.py`) -- the uncovered lines are each
+  module's own outer reconnect-after-a-dropped-listener branch, which the
+  test suite doesn't fault-inject a real connection drop to exercise.
+
+```
+cd backend && ruff check . && ruff format --check .
+```
+
+- Both clean.
+
+**2026-12-21**, the actual multi-replica acceptance check, run for real
+against Docker (not just `tests/test_live_matching_replicas.py`'s
+in-process simulation of it) -- `dockerd` started directly in this
+sandbox the same way Phase 2's own verification did. Built the backend
+image once (with the sandbox's own CA bundle injected into a throwaway
+*copy* of `backend/Dockerfile`, same approach and same reasoning as Phase
+2's own verification note below the Phase 2 entry in `TASKS.md` -- never
+in the committed Dockerfile), then ran one real `postgres:16-alpine`
+container, one real `matcher` container, and two real `api` containers
+(ports 18001/18002) on one Docker network, migrated with `alembic upgrade
+head`, and drove it with two small async scripts (httpx + websockets,
+kept in this run's scratchpad, not committed):
+
+- A rider's `POST /requests` to the container on port 18001 and a second
+  rider's to the one on port 18002, each with its own `/matches` WebSocket
+  connection to its own container -- both connections received the same
+  match (`request_ids` naming both riders), proving the cross-container
+  NOTIFY fan-out actually works over real Docker networking, not just
+  inside one pytest process.
+- The restart case: stopped the `matcher` container, posted both riders'
+  requests (so neither NOTIFY in `app.notify.NEW_REQUEST_CHANNEL` had
+  anything listening), started a fresh `matcher` container, and confirmed
+  its startup reconciliation sweep still found and matched both -- both
+  WebSocket connections received the match within the same test run.
+
+Not run here: the acceptance criterion's own Playwright subset against
+this exact multi-container compose stack (`docker-compose.yml`'s `web`
+service was not part of this verification, only `postgres`/`migrate`/
+`matcher`/`api`) and the `docker.yml` CI workflow's Trivy scan (no general
+internet access from a build container in this sandbox, same limitation
+Phase 2's own verification note already describes). Needs you: watch the
+first `docker` CI run on this PR to confirm the `matcher` image (same
+image as `api`, just a different `command:` in compose -- no second
+Dockerfile) scans clean the same way `api`'s already does.

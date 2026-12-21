@@ -31,17 +31,45 @@ services:
       postgres:
         condition: service_healthy
 
+  # The one process that actually matches requests (docs/ARCHITECTURE.md,
+  # Phase 3) -- same image as `api` (no separate Dockerfile needed), just
+  # a different entrypoint. Exactly one replica: nothing here partitions
+  # work between two matchers. No HEALTHCHECK of its own -- it serves no
+  # HTTP endpoint for one to call -- so compose never reports it as
+  # unhealthy for having none.
+  matcher:
+    build:
+      context: ./backend
+    command: ["python", "-m", "app.matcher_main"]
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-fairfax_app}:${POSTGRES_PASSWORD:-fairfax_app}@postgres:5432/${POSTGRES_DB:-fairfax_ridesharing}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      disable: true
+
   api:
     build:
       context: ./backend
     environment:
       DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-fairfax_app}:${POSTGRES_PASSWORD:-fairfax_app}@postgres:5432/${POSTGRES_DB:-fairfax_ridesharing}
       ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost}
+      # Phase 3: matching itself happens in the `matcher` service above,
+      # not here -- see docs/ARCHITECTURE.md. Lets this compose file
+      # exercise the same MATCHER_MODE=external wiring Phase 4's
+      # multi-replica Kubernetes deployment needs, instead of only ever
+      # testing it in the backend test suite.
+      MATCHER_MODE: external
     depends_on:
       postgres:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+      matcher:
+        condition: service_started
     healthcheck:
       test: ["CMD", "python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz').status == 200 else 1)"]
       interval: 10s
