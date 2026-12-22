@@ -224,3 +224,93 @@ run; the Dockerfiles are unchanged from Phase 2/3, which already verified
 them for real). This task's own acceptance criterion ("the kind job is
 green in CI") genuinely depends on the first real `k8s` GitHub Actions
 run on this PR, not on anything measured here. Needs you: watch that run.
+
+## Phase 5: AWS infrastructure in Terraform (foundation layer only -- in progress)
+
+**2026-12-22.** This run installed `terraform` (1.9.8), `tflint`
+(0.53.0) and `checkov` (3.4.15) directly into the sandbox -- all three
+binaries/packages were reachable (PyPI for checkov; `releases.hashicorp.com`
+and `github.com/terraform-linters/tflint`'s release assets both answered
+through the agent proxy, unlike most non-package-registry hosts), so
+unlike Phase 4's `kind`, these actually ran for real here, not just as
+static YAML.
+
+```
+cd infra/terraform && terraform fmt -recursive -check
+```
+
+- Clean, after one real reformat (`modules/ecr/main.tf`'s `jsonencode`
+  block had misaligned `=` signs).
+
+```
+cd infra/terraform && for d in bootstrap modules/network modules/ecr environments/staging; do (cd "$d" && tflint); done
+```
+
+- Clean on all four, after adding each reusable module's own
+  `required_version`/`required_providers` block (tflint's
+  `terraform_required_providers`/`terraform_required_version` rules
+  want that on every module, not just the root).
+
+```
+cd infra/terraform && checkov -d . --framework terraform --compact --quiet
+```
+
+- **58 passed, 0 failed, 14 skipped.** Every skip has an inline
+  `# checkov:skip=<ID>:<reason>` comment in the resource it applies to
+  (checkov only honors one placed *inside* the resource block, not
+  above it -- found that the hard way, verified in checkov's own
+  `base_parser.py`, after an initial round of above-the-block comments
+  didn't suppress anything). The skips are all one of two shapes: AWS
+  managed (AES256/AWS-owned-key) encryption instead of a customer-managed
+  KMS CMK (DynamoDB, the 3 ECR repos, the S3 state bucket, the flow-log
+  CloudWatch log group) -- extra cost and rotation overhead for data that
+  isn't itself a secret -- or a deliberate, budget-project-sized choice
+  BUILD_PLAN.md itself calls for (no cross-region replication/access
+  logging/event notifications/lifecycle rule on a bucket that only ever
+  holds Terraform state; public IP on the public subnets, which is what
+  lets Fargate tasks skip a NAT Gateway).
+
+```
+cd infra/terraform/modules/network && terraform init -backend=false
+```
+
+- **Not run for real, and why:** `registry.terraform.io` isn't on this
+  sandbox's network allow-list (`Forbidden (agent proxy: no rule or
+  network setting allows this host)`), so the AWS provider plugin can't
+  be downloaded here and `terraform validate` can't run -- confirmed by
+  trying it, not assumed. GitHub Actions runners have no such
+  restriction, so `terraform.yml` (not yet written -- see TASKS.md #91)
+  should validate there without issue. Needs you: watch that CI run once
+  the workflow exists.
+
+```
+cd backend && pytest
+```
+
+- 252 passed, 0 failed -- unchanged from Phase 4 (`git diff backend/` on
+  this branch is empty; this phase is infra-only). Needed a fresh
+  `fairfax_app` Postgres role and `fairfax_ridesharing`/
+  `fairfax_ridesharing_test` databases in this sandbox before the suite
+  would even connect -- a clean sandbox each run, not a regression.
+
+```
+cd backend && ruff check .
+```
+
+- Clean.
+
+```
+cd frontend && npm run lint && npm run typecheck && npm run test -- --run && npm run build
+```
+
+- All pass -- `oxlint` clean (same one pre-existing warning as every
+  prior phase), 33 Vitest tests, `tsc -b` clean, `vite build` succeeded.
+  Unchanged from Phase 4: this phase adds no frontend code either.
+
+**What's genuinely not done yet, not just unverified:** `modules/iam`,
+`modules/rds`, `modules/alb`, `modules/ecs`, `modules/frontend`,
+`modules/observability`, and the `terraform.yml` CI workflow itself
+(`fmt`/`validate`/`tflint`/`checkov`/plan-comment) -- this phase's actual
+acceptance criterion ("the plan is clean in CI") can't be claimed until
+that workflow exists and runs green. See TASKS.md #91 for the rest of
+what's pending and the manual/hosting-decision steps that are mine.

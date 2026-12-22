@@ -70,6 +70,30 @@ Kubernetes, AWS, and a deploy pipeline.
   MFA, set the billing alarm, run the bootstrap, run the first
   `terraform apply`, and validate the certificate and domain. I also still
   have to pick hosting Option A or B before this phase starts.
+- **In progress (2026-12-22):** going with Option A (BUILD_PLAN.md's own
+  default) since it's the stronger resume piece and I haven't said
+  otherwise. Foundation layer only so far, on `feat/phase-5-aws-terraform`
+  (branched from `feat/phase-4-kubernetes`'s tip -- that PR isn't merged
+  to `main` yet): `infra/terraform/bootstrap/` (S3 state bucket +
+  DynamoDB lock table, applied by hand, once -- see its own README),
+  `infra/terraform/modules/network` (VPC, 2 AZs, public subnets for the
+  ALB/Fargate tasks, private for RDS only, no NAT Gateway per
+  BUILD_PLAN.md's own cost note, plus VPC Flow Logs and a locked-down
+  default security group), and `infra/terraform/modules/ecr` (api/
+  matcher/web repos, scan-on-push, a 7-day-untagged/keep-last-10-tagged
+  lifecycle policy), wired into `infra/terraform/environments/staging/`.
+  `terraform fmt`/`tflint`/`checkov` all clean (checkov: 58 passed, 0
+  failed, 14 skipped, every skip with an inline reason -- see
+  `docs/RESULTS.md`'s Phase 5 entry for the exact counts and why each one
+  is skipped, not fixed). `terraform validate` could not run here --
+  `registry.terraform.io` isn't on this sandbox's network allow-list, so
+  the AWS provider plugin can't download; confirmed by trying it, not
+  assumed. Still not written: `modules/iam` (GitHub OIDC role), `rds`,
+  `alb`, `ecs`, `frontend` (S3/CloudFront), `observability`, and the
+  `terraform.yml` CI workflow itself -- this task's actual acceptance
+  criterion depends on that workflow existing and running green, so this
+  stays in "Up next," not "Done," until it does. No decision needed from
+  you yet; just more modules to write across more runs.
 
 ### 92. Phase 6: CI/CD pipeline
 - Do the Phase 6 section of `docs/BUILD_PLAN.md`: `ci.yml`, `deploy.yml`,

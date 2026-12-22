@@ -217,3 +217,36 @@ for the full resource list, and their own file comments for why the
 Secret is deliberately not defined in `base/` (ConfigMap/Secret split,
 `k8s/base/configmap.yaml`'s comment) and why `secret.env.example` lives in
 the overlay rather than next to it.
+
+## AWS (Phase 5): the real staging environment -- in progress
+
+`infra/terraform/` is where Kubernetes's `local`/kind overlay above gets
+a real counterpart: `aws_ecs_fargate` services instead of Pods,
+`aws_rds_instance` instead of the kind-only Postgres `StatefulSet`, an
+ALB instead of ingress-nginx. TASKS.md #91 tracks this phase; as of this
+run, only the foundation layer exists -- `infra/terraform/bootstrap/`
+(the S3 bucket + DynamoDB table every environment's own state locks
+against) and two modules wired into `infra/terraform/environments/staging/`:
+
+- **`modules/network`**: a VPC across 2 AZs. Public subnets hold the ALB
+  and the Fargate tasks; private subnets hold only RDS. No NAT
+  Gateway -- `docs/BUILD_PLAN.md` explicitly asks to avoid that cost, so
+  Fargate tasks get a public IP instead and reach ECR/CloudWatch over the
+  internet directly, same tradeoff the plan calls for. VPC Flow Logs
+  (14-day retention, short on purpose -- debugging, not an audit trail)
+  and a locked-down default security group are the two pieces of
+  "turned on even though nothing asked for them yet" hardening in this
+  module.
+- **`modules/ecr`**: one repository each for `api`, `matcher` and `web`
+  (mirrors `docker-compose.yml`'s three `build:` services), `IMMUTABLE`
+  tags, scan-on-push, and a lifecycle policy that expires untagged images
+  after 7 days and keeps only the most recent 10 tagged ones per repo.
+
+Still to come (not yet written): `modules/iam` (the GitHub Actions OIDC
+role Phase 6's `deploy.yml` needs -- no long-lived AWS keys), `modules/rds`,
+`modules/alb`, `modules/ecs`, `modules/frontend` (S3 + CloudFront), the
+CloudWatch alarms/budget piece of `modules/observability`, and the
+`terraform.yml` CI workflow (`fmt`/`validate`/`tflint`/`checkov`/plan
+comment) that's this phase's actual acceptance criterion. See TASKS.md
+#91 for exactly what's done, what's pending, and the hosting-option/manual
+steps that are mine, not a run's, to do.

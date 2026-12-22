@@ -1,0 +1,8 @@
+# .terraform.lock.hcl is NOT ignored -- commit it per-environment so CI
+# and I resolve the same provider versions (HashiCorp's own guidance).
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+backend.hcl
+*.auto.tfvars
