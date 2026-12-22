@@ -19,3 +19,8 @@ variable "terraform_lock_table_name" {
   type        = string
   default     = "fairfax-ridesharing-terraform-locks"
 }
+
+variable "certificate_arn" {
+  description = "ACM certificate ARN for the ALB's HTTPS listener. No default -- validating a cert means owning a domain and proving it in DNS, which is the manual step docs/BUILD_PLAN.md Phase 5 lists under MANUAL. Set this once that cert exists."
+  type        = string
+}

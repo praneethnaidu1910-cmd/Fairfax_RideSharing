@@ -224,9 +224,9 @@ the overlay rather than next to it.
 a real counterpart: `aws_ecs_fargate` services instead of Pods,
 `aws_rds_instance` instead of the kind-only Postgres `StatefulSet`, an
 ALB instead of ingress-nginx. TASKS.md #91 tracks this phase; as of this
-run, four modules exist -- `infra/terraform/bootstrap/` (the S3 bucket +
+run, five modules exist -- `infra/terraform/bootstrap/` (the S3 bucket +
 DynamoDB table every environment's own state locks against, applied by
-hand once) and four wired into `infra/terraform/environments/staging/`:
+hand once) and five wired into `infra/terraform/environments/staging/`:
 
 - **`modules/network`**: a VPC across 2 AZs. Public subnets hold the ALB
   and the Fargate tasks; private subnets hold only RDS. No NAT
@@ -262,8 +262,24 @@ hand once) and four wired into `infra/terraform/environments/staging/`:
   full query logging and requires SSL (`rds.force_ssl`); Performance
   Insights is on, Multi-AZ is off (doubling RDS cost isn't worth it for
   a staging instance BUILD_PLAN.md doesn't ask to be HA).
+- **`modules/alb`**: one internet-facing ALB with an HTTP listener that
+  only ever redirects to HTTPS, and an HTTPS listener (TLS 1.3 policy,
+  `var.certificate_arn` from the manual ACM step) forwarding to a
+  single `api` target group. Only one target group, not one per
+  role -- unlike `docker-compose.yml`/`k8s/base/ingress.yaml`, there's
+  no `web` nginx proxy in front of `api` here, since the React build
+  goes straight to `modules/frontend`'s S3/CloudFront instead; and
+  `matcher` never takes inbound traffic in any environment
+  (`docs/ARCHITECTURE.md`'s Phase 3 section -- it only does Postgres
+  LISTEN/NOTIFY). `idle_timeout` is raised to 3600s so the long-lived
+  `/matches` WebSocket survives, matching the ingress annotations'
+  intent one layer further out. `deregistration_delay` is cut from
+  AWS's 300s default to 30s so an ECS rolling deploy doesn't sit idle
+  draining connections for 5 minutes per task. Exposes its target
+  group's ARN as an output for `modules/ecs`'s `api` service, once that
+  module exists.
 
-Still to come (not yet written): `modules/alb`, `modules/ecs`,
+Still to come (not yet written): `modules/ecs`,
 `modules/frontend` (S3 + CloudFront), the CloudWatch alarms/budget piece
 of `modules/observability`, the Phase 6 deploy role, and the
 `terraform.yml` CI workflow (`fmt`/`validate`/`tflint`/`checkov`/plan

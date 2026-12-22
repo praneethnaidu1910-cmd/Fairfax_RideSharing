@@ -5,3 +5,8 @@
 
 terraform_state_bucket_name = "fairfax-ridesharing-tfstate-REPLACE_ME"
 terraform_lock_table_name   = "fairfax-ridesharing-terraform-locks"
+
+# ACM certificate for the ALB's HTTPS listener -- validate it in the
+# console or with an aws_acm_certificate_validation resource once a
+# domain is picked (docs/BUILD_PLAN.md Phase 5's manual step).
+certificate_arn = "arn:aws:acm:us-east-1:REPLACE_ME:certificate/REPLACE_ME"

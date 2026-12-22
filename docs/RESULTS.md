@@ -366,3 +366,63 @@ cd frontend && npm run lint && npm run typecheck && npm run test -- --run && npm
 **Still genuinely not done:** `modules/alb`, `modules/ecs`,
 `modules/frontend`, `modules/observability`, the Phase 6 deploy role,
 and `terraform.yml` itself. See TASKS.md #91.
+
+### Same day, evening run, third commit: `modules/alb`
+
+```
+cd infra/terraform && terraform fmt -recursive -check -diff
+```
+
+- Clean on the first try this time -- no reformat needed.
+
+```
+cd infra/terraform && for d in bootstrap modules/network modules/ecr modules/iam modules/rds modules/alb environments/staging; do (cd "$d" && tflint); done
+```
+
+- Clean on all seven.
+
+```
+cd infra/terraform && checkov -d . --framework terraform --compact --quiet
+```
+
+- **142 passed, 0 failed, 22 skipped** (up from 110/0/20). The 2 new
+  skips are both on `aws_lb.main`/`aws_vpc_security_group_ingress_rule.http`:
+  `CKV_AWS_260` (port 80 open to the internet -- that's the point of an
+  ALB's HTTP listener; it only ever redirects to 443, nothing is served
+  over it) and `CKV2_AWS_28` (no WAF ACL -- extra monthly cost
+  BUILD_PLAN.md doesn't ask for at this app's scale; rate limiting is a
+  Phase 7 app-layer job instead). Checked this run, re-learned the same
+  lesson the first commit already found the hard way: a
+  `# checkov:skip=...` comment placed *above* a `resource` block is
+  silently ignored -- it has to sit on a line *inside* the block. Wrote
+  it above the block first, saw `CKV_AWS_260` still fail, moved the
+  comment inside, reran, it skipped clean. Also: `CKV_AWS_91` (ALB
+  access logging) and `CKV_AWS_150` (deletion protection) both already
+  **pass** without any skip -- deletion protection defaults to on, and
+  checkov's static analysis accepts the module's conditional
+  `access_logs` block as satisfying the logging check even though no
+  bucket is wired up by default. Left a plain comment explaining that
+  instead of a `checkov:skip` directive, since skipping a check that
+  isn't actually failing would misstate what's really going on.
+
+```
+cd infra/terraform/environments/staging && terraform init -backend=false
+```
+
+- Still refused for the same reason as both earlier commits today
+  (`registry.terraform.io` not on this sandbox's allow-list) --
+  re-confirmed, not assumed.
+
+```
+cd backend && pytest
+cd backend && ruff check .
+cd frontend && npm run lint && npm run typecheck && npm run test -- --run && npm run build
+```
+
+- Same results as both earlier commits today: 252 backend tests, clean
+  `ruff`, 33 Vitest tests, clean `oxlint`/`tsc -b`/`vite build`. This
+  commit is also infra-only.
+
+**Still genuinely not done:** `modules/ecs`, `modules/frontend`,
+`modules/observability`, the Phase 6 deploy role, and `terraform.yml`
+itself. See TASKS.md #91.

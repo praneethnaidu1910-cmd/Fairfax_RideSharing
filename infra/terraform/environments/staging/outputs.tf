@@ -25,3 +25,12 @@ output "rds_endpoint" {
 output "rds_master_user_secret_arn" {
   value = module.rds.master_user_secret_arn
 }
+
+output "alb_dns_name" {
+  value = module.alb.alb_dns_name
+}
+
+output "alb_api_target_group_arn" {
+  description = "For modules/ecs's api aws_ecs_service load_balancer block, once that module exists."
+  value       = module.alb.api_target_group_arn
+}

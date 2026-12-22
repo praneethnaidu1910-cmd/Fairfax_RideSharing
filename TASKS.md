@@ -107,6 +107,45 @@ Kubernetes, AWS, and a deploy pipeline.
   that workflow existing and running green, so this stays in "Up next,"
   not "Done," until it does. No decision needed from you yet; just more
   modules to write across more runs.
+- **Evening run, same day, third commit:** `infra/terraform/modules/alb`
+  -- one internet-facing ALB, HTTP listener that only redirects to
+  HTTPS, HTTPS listener (TLS 1.3 policy, `var.certificate_arn` from the
+  manual ACM step) forwarding to one `api` target group (`target_type =
+  "ip"` for Fargate's awsvpc networking, health check on `/healthz`,
+  `deregistration_delay` cut to 30s from AWS's 300s default so ECS
+  rolling deploys don't sit idle draining connections). Only one target
+  group, not a `web`/`api` split like Compose or k8s's Ingress -- the
+  React build goes to `modules/frontend` (S3/CloudFront) instead of
+  through an nginx proxy on AWS, and `matcher` never takes inbound
+  traffic in any environment. `idle_timeout` raised to 3600s so the
+  long-lived `/matches` WebSocket survives, same intent as
+  `k8s/base/ingress.yaml`'s proxy-read/send-timeout annotations one hop
+  further out. Wired into `environments/staging/` with a new
+  `certificate_arn` variable (no default -- it only exists once the
+  manual ACM step happens). `terraform fmt`/`tflint` clean; `checkov`:
+  142 passed, 0 failed, 22 skipped (up from 110/0/20 -- the 2 new skips
+  are `CKV_AWS_260` on the HTTP-redirect listener's security group rule
+  and `CKV2_AWS_28`, no WAF ACL, both with inline reasons in
+  `modules/alb/main.tf`). Re-confirmed the same checkov quirk the first
+  commit found: a `checkov:skip` comment only works placed *inside* the
+  resource block, not above it -- caught it by actually seeing
+  `CKV_AWS_260` fail first, not by assuming the placement was fine. Also
+  found, while checking that: `CKV_AWS_91` (access logging) and
+  `CKV_AWS_150` (deletion protection) both already pass without any
+  skip needed, so I left plain comments instead of `checkov:skip`
+  directives for those -- a skip on a check that isn't failing would
+  misstate what's actually going on. `terraform validate` still blocked
+  by `registry.terraform.io` not being on this sandbox's allow-list,
+  same as both earlier commits today -- re-confirmed, not assumed.
+  Backend (252 tests) and frontend (33 Vitest tests, lint/typecheck/build)
+  all still green, unchanged -- this commit is infra-only. Full detail
+  in `docs/RESULTS.md`'s Phase 5 entry. Evening run's 1-commit cap is
+  now spent. Still not written: `ecs`, `frontend` (S3/CloudFront),
+  `observability`, the Phase 6 deploy role, and `terraform.yml` itself.
+  No decision needed from you yet -- `modules/ecs` is the natural next
+  piece (it's what finally lets `modules/rds`'s and this module's
+  "scope this to the real security group once ecs exists" notes get
+  resolved instead of using the VPC CIDR as an interim stand-in).
 
 ### 92. Phase 6: CI/CD pipeline
 - Do the Phase 6 section of `docs/BUILD_PLAN.md`: `ci.yml`, `deploy.yml`,
