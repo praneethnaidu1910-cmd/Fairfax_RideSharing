@@ -9,3 +9,20 @@ module "ecr" {
 
   name_prefix = var.name_prefix
 }
+
+module "iam" {
+  source = "../../modules/iam"
+
+  name_prefix                 = var.name_prefix
+  terraform_state_bucket_name = var.terraform_state_bucket_name
+  terraform_lock_table_name   = var.terraform_lock_table_name
+}
+
+module "rds" {
+  source = "../../modules/rds"
+
+  name_prefix        = var.name_prefix
+  vpc_id             = module.network.vpc_id
+  private_subnet_ids = module.network.private_subnet_ids
+  allowed_cidr_block = module.network.vpc_cidr_block
+}

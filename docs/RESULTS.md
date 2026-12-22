@@ -314,3 +314,55 @@ cd frontend && npm run lint && npm run typecheck && npm run test -- --run && npm
 acceptance criterion ("the plan is clean in CI") can't be claimed until
 that workflow exists and runs green. See TASKS.md #91 for the rest of
 what's pending and the manual/hosting-decision steps that are mine.
+
+### Same day, second commit: `modules/iam` and `modules/rds`
+
+```
+cd infra/terraform && terraform fmt -recursive -check
+```
+
+- Clean, after one real reformat (`modules/rds/main.tf`'s new resources
+  had misaligned `=` signs, same kind of fix as `modules/ecr` above).
+
+```
+cd infra/terraform && for d in modules/iam modules/rds environments/staging; do (cd "$d" && tflint); done
+```
+
+- Clean on all three (plus the four from the first commit, re-checked).
+
+```
+cd infra/terraform && checkov -d . --framework terraform --compact --quiet
+```
+
+- **110 passed, 0 failed, 20 skipped** (up from 58/0/14 -- every new
+  skip has its own inline reason, same two shapes as before: AWS-managed
+  encryption instead of a KMS CMK on things that aren't secrets
+  (Performance Insights), or a deliberate budget-sized choice
+  (Multi-AZ off; IAM database auth skipped in favor of the simpler
+  Secrets-Manager-password design BUILD_PLAN.md actually asks for). Two
+  checks were worth actually fixing instead of skipping, since they
+  were cheap and real: `CKV2_AWS_30` (query logging) got a parameter
+  group with `log_statement=all`, and `CKV2_AWS_69` (encryption in
+  transit) got that same parameter group's `rds.force_ssl=1`.
+
+```
+cd infra/terraform/modules/network && terraform init -backend=false
+```
+
+- Still refused for the same reason as the first commit
+  (`registry.terraform.io` not on this sandbox's allow-list) --
+  re-confirmed rather than assumed to still be true.
+
+```
+cd backend && pytest
+cd backend && ruff check .
+cd frontend && npm run lint && npm run typecheck && npm run test -- --run && npm run build
+```
+
+- Same results as the first commit today: 252 backend tests, clean
+  `ruff`, 33 Vitest tests, clean `oxlint`/`tsc -b`/`vite build`. This
+  commit is also infra-only.
+
+**Still genuinely not done:** `modules/alb`, `modules/ecs`,
+`modules/frontend`, `modules/observability`, the Phase 6 deploy role,
+and `terraform.yml` itself. See TASKS.md #91.

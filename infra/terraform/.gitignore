@@ -5,4 +5,5 @@
 *.tfstate.*
 *.tfplan
 backend.hcl
+terraform.tfvars
 *.auto.tfvars

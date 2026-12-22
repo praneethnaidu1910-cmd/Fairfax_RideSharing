@@ -224,9 +224,9 @@ the overlay rather than next to it.
 a real counterpart: `aws_ecs_fargate` services instead of Pods,
 `aws_rds_instance` instead of the kind-only Postgres `StatefulSet`, an
 ALB instead of ingress-nginx. TASKS.md #91 tracks this phase; as of this
-run, only the foundation layer exists -- `infra/terraform/bootstrap/`
-(the S3 bucket + DynamoDB table every environment's own state locks
-against) and two modules wired into `infra/terraform/environments/staging/`:
+run, four modules exist -- `infra/terraform/bootstrap/` (the S3 bucket +
+DynamoDB table every environment's own state locks against, applied by
+hand once) and four wired into `infra/terraform/environments/staging/`:
 
 - **`modules/network`**: a VPC across 2 AZs. Public subnets hold the ALB
   and the Fargate tasks; private subnets hold only RDS. No NAT
@@ -241,11 +241,31 @@ against) and two modules wired into `infra/terraform/environments/staging/`:
   (mirrors `docker-compose.yml`'s three `build:` services), `IMMUTABLE`
   tags, scan-on-push, and a lifecycle policy that expires untagged images
   after 7 days and keeps only the most recent 10 tagged ones per repo.
+- **`modules/iam`**: a GitHub Actions OIDC provider plus one read-only
+  "plan" role, trust-scoped to `repo:praneethnaidu1910-cmd/Fairfax_RideSharing:*`
+  so no other repository can assume it. Its policy is Describe/List/Get
+  only, across exactly the services the modules above use, plus read
+  access scoped to just the state bucket and lock table (not every S3
+  bucket/DynamoDB table in the account). The write-capable "deploy" role
+  Phase 6's `deploy.yml` needs is deliberately not here -- scoping it
+  tightly means knowing which ECS services/ECR repos/S3 bucket it needs
+  to touch, and `ecs`/`alb`/`frontend` don't exist yet.
+- **`modules/rds`**: Postgres 16 on `db.t4g.micro`, private subnets
+  only, a security group that only opens 5432 (currently scoped to the
+  whole VPC CIDR as an interim choice -- the real intent is the
+  `ecs` module's own task security group once that exists, not every
+  subnet). `manage_master_user_password = true` means AWS creates and
+  owns the Secrets Manager secret directly, rather than this module
+  generating a password and writing it there itself -- less code, and
+  it's the same "password in Secrets Manager" destination
+  `docs/BUILD_PLAN.md` asks for either way. A parameter group turns on
+  full query logging and requires SSL (`rds.force_ssl`); Performance
+  Insights is on, Multi-AZ is off (doubling RDS cost isn't worth it for
+  a staging instance BUILD_PLAN.md doesn't ask to be HA).
 
-Still to come (not yet written): `modules/iam` (the GitHub Actions OIDC
-role Phase 6's `deploy.yml` needs -- no long-lived AWS keys), `modules/rds`,
-`modules/alb`, `modules/ecs`, `modules/frontend` (S3 + CloudFront), the
-CloudWatch alarms/budget piece of `modules/observability`, and the
+Still to come (not yet written): `modules/alb`, `modules/ecs`,
+`modules/frontend` (S3 + CloudFront), the CloudWatch alarms/budget piece
+of `modules/observability`, the Phase 6 deploy role, and the
 `terraform.yml` CI workflow (`fmt`/`validate`/`tflint`/`checkov`/plan
 comment) that's this phase's actual acceptance criterion. See TASKS.md
 #91 for exactly what's done, what's pending, and the hosting-option/manual

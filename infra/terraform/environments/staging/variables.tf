@@ -8,3 +8,14 @@ variable "name_prefix" {
   type    = string
   default = "fairfax-staging"
 }
+
+variable "terraform_state_bucket_name" {
+  description = "Must match bootstrap/'s state_bucket_name and this environment's own backend.hcl -- the iam module's plan role needs the bucket's ARN to scope read access to Terraform state."
+  type        = string
+}
+
+variable "terraform_lock_table_name" {
+  description = "Must match bootstrap/'s lock_table_name and backend.hcl's dynamodb_table."
+  type        = string
+  default     = "fairfax-ridesharing-terraform-locks"
+}

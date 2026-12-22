@@ -72,28 +72,41 @@ Kubernetes, AWS, and a deploy pipeline.
   have to pick hosting Option A or B before this phase starts.
 - **In progress (2026-12-22):** going with Option A (BUILD_PLAN.md's own
   default) since it's the stronger resume piece and I haven't said
-  otherwise. Foundation layer only so far, on `feat/phase-5-aws-terraform`
-  (branched from `feat/phase-4-kubernetes`'s tip -- that PR isn't merged
-  to `main` yet): `infra/terraform/bootstrap/` (S3 state bucket +
-  DynamoDB lock table, applied by hand, once -- see its own README),
-  `infra/terraform/modules/network` (VPC, 2 AZs, public subnets for the
-  ALB/Fargate tasks, private for RDS only, no NAT Gateway per
-  BUILD_PLAN.md's own cost note, plus VPC Flow Logs and a locked-down
-  default security group), and `infra/terraform/modules/ecr` (api/
-  matcher/web repos, scan-on-push, a 7-day-untagged/keep-last-10-tagged
-  lifecycle policy), wired into `infra/terraform/environments/staging/`.
-  `terraform fmt`/`tflint`/`checkov` all clean (checkov: 58 passed, 0
-  failed, 14 skipped, every skip with an inline reason -- see
-  `docs/RESULTS.md`'s Phase 5 entry for the exact counts and why each one
-  is skipped, not fixed). `terraform validate` could not run here --
+  otherwise. On `feat/phase-5-aws-terraform` (branched from
+  `feat/phase-4-kubernetes`'s tip -- that PR isn't merged to `main` yet).
+  Two commits this run:
+  1. `infra/terraform/bootstrap/` (S3 state bucket + DynamoDB lock
+     table, applied by hand, once -- see its own README),
+     `infra/terraform/modules/network` (VPC, 2 AZs, public subnets for
+     the ALB/Fargate tasks, private for RDS only, no NAT Gateway per
+     BUILD_PLAN.md's own cost note, plus VPC Flow Logs and a
+     locked-down default security group), and `infra/terraform/modules/ecr`
+     (api/matcher/web repos, scan-on-push, a
+     7-day-untagged/keep-last-10-tagged lifecycle policy).
+  2. `infra/terraform/modules/iam` (a GitHub Actions OIDC provider + one
+     read-only "plan" role -- scoped to this repo's `repo:owner/name:*`
+     subject claim, Describe/List/Get on the services the modules so
+     far use, plus read access to just the state bucket and lock table;
+     the write-capable "deploy" role Phase 6 needs is deliberately not
+     here yet -- least-privilege for resources that don't exist yet
+     would just mean "*") and `infra/terraform/modules/rds` (Postgres
+     16, `db.t4g.micro`, private subnets only, `manage_master_user_password`
+     so AWS owns the Secrets Manager secret instead of this module
+     generating one, 7-day backups, SSL required via a parameter group,
+     query logging on, Performance Insights on, Multi-AZ off for cost).
+  Both wired into `infra/terraform/environments/staging/`.
+  `terraform fmt`/`tflint`/`checkov` all clean across every module
+  (checkov: 110 passed, 0 failed, 20 skipped, every skip with an inline
+  reason -- see `docs/RESULTS.md`'s Phase 5 entry for why each one is
+  skipped, not fixed). `terraform validate` still can't run here --
   `registry.terraform.io` isn't on this sandbox's network allow-list, so
   the AWS provider plugin can't download; confirmed by trying it, not
-  assumed. Still not written: `modules/iam` (GitHub OIDC role), `rds`,
-  `alb`, `ecs`, `frontend` (S3/CloudFront), `observability`, and the
-  `terraform.yml` CI workflow itself -- this task's actual acceptance
-  criterion depends on that workflow existing and running green, so this
-  stays in "Up next," not "Done," until it does. No decision needed from
-  you yet; just more modules to write across more runs.
+  assumed. Still not written: `alb`, `ecs`, `frontend` (S3/CloudFront),
+  `observability`, the Phase 6 deploy role, and the `terraform.yml` CI
+  workflow itself -- this task's actual acceptance criterion depends on
+  that workflow existing and running green, so this stays in "Up next,"
+  not "Done," until it does. No decision needed from you yet; just more
+  modules to write across more runs.
 
 ### 92. Phase 6: CI/CD pipeline
 - Do the Phase 6 section of `docs/BUILD_PLAN.md`: `ci.yml`, `deploy.yml`,

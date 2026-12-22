@@ -1,0 +1,7 @@
+# Copy to terraform.tfvars (gitignored via *.auto.tfvars -- rename to
+# terraform.auto.tfvars, or pass -var-file=terraform.tfvars explicitly).
+# Must match what bootstrap/ actually created -- `cd ../../bootstrap &&
+# terraform output`.
+
+terraform_state_bucket_name = "fairfax-ridesharing-tfstate-REPLACE_ME"
+terraform_lock_table_name   = "fairfax-ridesharing-terraform-locks"
