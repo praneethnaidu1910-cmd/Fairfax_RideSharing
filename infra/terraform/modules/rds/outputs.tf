@@ -2,8 +2,21 @@ output "endpoint" {
   value = aws_db_instance.main.endpoint
 }
 
+output "address" {
+  description = "Hostname only (endpoint without the :port suffix) -- for modules/ecs's DB_HOST, since its entrypoint template builds DATABASE_URL from separate pieces rather than parsing endpoint itself."
+  value       = aws_db_instance.main.address
+}
+
+output "port" {
+  value = aws_db_instance.main.port
+}
+
 output "db_name" {
   value = aws_db_instance.main.db_name
+}
+
+output "master_username" {
+  value = aws_db_instance.main.username
 }
 
 output "master_user_secret_arn" {

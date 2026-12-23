@@ -24,3 +24,15 @@ variable "certificate_arn" {
   description = "ACM certificate ARN for the ALB's HTTPS listener. No default -- validating a cert means owning a domain and proving it in DNS, which is the manual step docs/BUILD_PLAN.md Phase 5 lists under MANUAL. Set this once that cert exists."
   type        = string
 }
+
+variable "image_tag" {
+  description = "Image tag for the api/matcher ECS tasks -- see modules/ecs's own image_tag variable for why \"latest\" is only a placeholder until Phase 6's deploy.yml exists."
+  type        = string
+  default     = "latest"
+}
+
+variable "allowed_origins" {
+  description = "ALLOWED_ORIGINS for the api container -- see modules/ecs's own variable for why this is empty until there's a real domain."
+  type        = string
+  default     = ""
+}

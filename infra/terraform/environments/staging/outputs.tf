@@ -31,6 +31,14 @@ output "alb_dns_name" {
 }
 
 output "alb_api_target_group_arn" {
-  description = "For modules/ecs's api aws_ecs_service load_balancer block, once that module exists."
-  value       = module.alb.api_target_group_arn
+  value = module.alb.api_target_group_arn
+}
+
+output "ecs_cluster_name" {
+  value = module.ecs.cluster_name
+}
+
+output "ecs_migrate_task_definition_arn" {
+  description = "For Phase 6's deploy.yml to `aws ecs run-task` with, before rolling api/matcher."
+  value       = module.ecs.migrate_task_definition_arn
 }

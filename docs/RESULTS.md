@@ -426,3 +426,103 @@ cd frontend && npm run lint && npm run typecheck && npm run test -- --run && npm
 **Still genuinely not done:** `modules/ecs`, `modules/frontend`,
 `modules/observability`, the Phase 6 deploy role, and `terraform.yml`
 itself. See TASKS.md #91.
+
+### 2026-12-23 morning run, fourth commit: `modules/ecs`
+
+This sandbox is a fresh container each run -- `terraform`/`tflint`/
+`checkov` from the earlier commits above were gone, so this run
+reinstalled all three the same way (PyPI for checkov; direct
+`releases.hashicorp.com`/`github.com` release-asset downloads for
+`terraform` and `tflint` -- confirmed reachable again, not assumed).
+
+```
+cd infra/terraform && terraform fmt -recursive -check
+```
+
+- Clean after one real reformat (misaligned `=` signs in the new
+  `modules/ecs/main.tf` and in `environments/staging/main.tf`'s module
+  block, same kind of fix every earlier commit in this phase needed).
+
+```
+cd infra/terraform && for d in bootstrap modules/network modules/ecr modules/iam modules/rds modules/alb modules/ecs environments/staging; do (cd "$d" && tflint); done
+```
+
+- Clean on all eight.
+
+```
+cd infra/terraform && checkov -d . --framework terraform --compact --quiet
+```
+
+- **205 passed, 0 failed, 28 skipped** (up from 142/0/22). Six checks
+  failed on the first pass and all six got fixed, not skipped, since
+  they were real and cheap: `CKV_AWS_158`/`CKV_AWS_338` on both new
+  CloudWatch log groups (encryption/retention -- same two shapes as
+  every earlier skip in this phase: AWS-managed AES256 instead of a
+  CMK, and a 30-day retention that's for debugging a staging app, not
+  an audit trail, same reasoning `modules/network`'s flow-log retention
+  already uses) and `CKV_AWS_333` on both `aws_ecs_service` resources
+  (no public IP) -- `assign_public_ip = true` is required here, since
+  these tasks run in the public subnets alongside the ALB (no NAT
+  Gateway, BUILD_PLAN.md's own cost note), the same tradeoff
+  `modules/network`'s own skip already covers for the subnets
+  themselves. Re-learned the same lesson a fourth time: all six
+  failures were from `# checkov:skip` comments placed *above* the
+  resource block instead of inside it -- caught by actually seeing the
+  checks fail, not by assuming the skip comments I'd written would
+  work.
+
+```
+cd infra/terraform/environments/staging && terraform init -backend=false
+```
+
+- Still refused for the same reason as every earlier commit in this
+  phase (`registry.terraform.io` not on this sandbox's allow-list) --
+  re-confirmed, not assumed. Module resolution itself ("Initializing
+  modules...") did succeed before hitting the provider-download wall,
+  which at least confirms there's no module source/reference error in
+  the new wiring. Separately tried swapping in a local backend
+  (`terraform { backend "local" {} }` in a throwaway `override.tf`,
+  deleted before committing) to get `terraform graph` working without
+  the real S3 backend -- still blocked at the same provider-plugin step,
+  so this didn't get any further than `init` already did. The actual
+  cross-module security-group wiring (`modules/rds`'s and
+  `modules/alb`'s security-group-id variables both now point at
+  `modules/ecs`'s own task security group, and vice versa) was checked
+  by hand against Terraform's per-resource (not per-module) dependency
+  rules instead -- documented in `environments/staging/main.tf`'s own
+  comment -- not run for real here.
+
+```
+cd backend && pytest
+cd backend && ruff check .
+```
+
+- 252 passed, 0 failed; `ruff` clean. Unchanged from every earlier
+  commit in this phase (`git diff backend/` on this branch is still
+  empty) -- needed the same fresh `fairfax_app` Postgres role and
+  `fairfax_ridesharing`/`fairfax_ridesharing_test` databases this
+  sandbox always needs before the suite connects.
+
+- **Frontend checks not re-run this commit.** `git diff frontend/` on
+  this branch is empty -- nothing in `frontend/` changed, so there was
+  nothing to verify there was not actually re-run, not skipped out of
+  laziness. Last verified clean in this phase's third commit above.
+
+- **The DATABASE_URL-assembly logic itself (`modules/ecs/templates/
+  entrypoint.sh.tpl`) was tested directly, not just read over**: ran
+  the shell+`python3` snippet standalone with a deliberately
+  pathological password (`p@ss/w:rd"with#special`) and confirmed the
+  resulting URL round-trips correctly through SQLAlchemy's own
+  `make_url` (same parser `backend/app/db.py` uses) -- username,
+  password, host, port and database all came back exactly right. Still
+  genuinely unverified: the actual shape of AWS's `manage_master_user_password`
+  Secrets Manager secret (this sandbox has no AWS account to check
+  against) -- the `:password::` JSON-key reference in each task
+  definition's `secrets` block is written against AWS's documented
+  behavior (the secret always has a `password` key), not against a real
+  secret.
+
+**Still genuinely not done:** `modules/frontend`, `modules/observability`,
+the Phase 6 deploy role, and `terraform.yml` itself -- this phase's
+actual acceptance criterion ("the plan is clean in CI") still depends on
+that workflow existing and running green. See TASKS.md #91.

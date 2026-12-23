@@ -224,9 +224,9 @@ the overlay rather than next to it.
 a real counterpart: `aws_ecs_fargate` services instead of Pods,
 `aws_rds_instance` instead of the kind-only Postgres `StatefulSet`, an
 ALB instead of ingress-nginx. TASKS.md #91 tracks this phase; as of this
-run, five modules exist -- `infra/terraform/bootstrap/` (the S3 bucket +
-DynamoDB table every environment's own state locks against, applied by
-hand once) and five wired into `infra/terraform/environments/staging/`:
+run, `infra/terraform/bootstrap/` (the S3 bucket + DynamoDB table every
+environment's own state locks against, applied by hand once) plus six
+modules are wired into `infra/terraform/environments/staging/`:
 
 - **`modules/network`**: a VPC across 2 AZs. Public subnets hold the ALB
   and the Fargate tasks; private subnets hold only RDS. No NAT
@@ -248,13 +248,13 @@ hand once) and five wired into `infra/terraform/environments/staging/`:
   access scoped to just the state bucket and lock table (not every S3
   bucket/DynamoDB table in the account). The write-capable "deploy" role
   Phase 6's `deploy.yml` needs is deliberately not here -- scoping it
-  tightly means knowing which ECS services/ECR repos/S3 bucket it needs
-  to touch, and `ecs`/`alb`/`frontend` don't exist yet.
+  tightly means knowing which S3 bucket (`modules/frontend`, not yet
+  written) it needs to touch too, on top of the ECS services/ECR repos
+  that do exist now.
 - **`modules/rds`**: Postgres 16 on `db.t4g.micro`, private subnets
-  only, a security group that only opens 5432 (currently scoped to the
-  whole VPC CIDR as an interim choice -- the real intent is the
-  `ecs` module's own task security group once that exists, not every
-  subnet). `manage_master_user_password = true` means AWS creates and
+  only, a security group that only opens 5432 to `modules/ecs`'s own
+  task security group -- nothing else in the VPC can reach it.
+  `manage_master_user_password = true` means AWS creates and
   owns the Secrets Manager secret directly, rather than this module
   generating a password and writing it there itself -- less code, and
   it's the same "password in Secrets Manager" destination
@@ -275,14 +275,34 @@ hand once) and five wired into `infra/terraform/environments/staging/`:
   `/matches` WebSocket survives, matching the ingress annotations'
   intent one layer further out. `deregistration_delay` is cut from
   AWS's 300s default to 30s so an ECS rolling deploy doesn't sit idle
-  draining connections for 5 minutes per task. Exposes its target
-  group's ARN as an output for `modules/ecs`'s `api` service, once that
-  module exists.
+  draining connections for 5 minutes per task. Its egress rule, and
+  `modules/rds`'s ingress rule above, both point at `modules/ecs`'s own
+  task security group now, not a CIDR -- see
+  `environments/staging/main.tf`'s own comment on why that isn't a
+  circular module dependency.
+- **`modules/ecs`**: a Fargate cluster, one `api` service (2 tasks,
+  behind `modules/alb`'s target group) and one `matcher` service
+  (pinned to 1 task, stop-then-start deploys -- same reasoning as
+  `k8s/base/matcher-deployment.yaml`'s `Recreate` strategy, since two
+  matcher processes would race each other against the same pool), both
+  with the ECS deployment circuit breaker and automatic rollback on,
+  plus a `migrate` task definition (not a service -- Phase 6's
+  `deploy.yml` runs it once per deploy via `aws ecs run-task`, the same
+  "migrate, then roll the services" order `k8s.yml`'s CI already
+  follows for the Kubernetes Job). Tasks run in the public subnets
+  (no NAT Gateway, same as the ALB) with a security group that only
+  accepts inbound from the ALB. `manage_master_user_password`'s secret
+  holds only a username/password, not a full connection string, so each
+  container's entrypoint builds `DATABASE_URL` itself at start, from
+  plain `DB_HOST`/`DB_PORT`/`DB_NAME`/`DB_USER` env vars plus a
+  `DB_PASSWORD` injected straight from that secret -- URL-encoding both
+  pieces since nothing guarantees the generated password avoids
+  characters that are special inside a URL.
 
-Still to come (not yet written): `modules/ecs`,
-`modules/frontend` (S3 + CloudFront), the CloudWatch alarms/budget piece
-of `modules/observability`, the Phase 6 deploy role, and the
-`terraform.yml` CI workflow (`fmt`/`validate`/`tflint`/`checkov`/plan
-comment) that's this phase's actual acceptance criterion. See TASKS.md
-#91 for exactly what's done, what's pending, and the hosting-option/manual
-steps that are mine, not a run's, to do.
+Still to come (not yet written): `modules/frontend` (S3 + CloudFront),
+the CloudWatch alarms/budget piece of `modules/observability`, the
+Phase 6 deploy role, and the `terraform.yml` CI workflow
+(`fmt`/`validate`/`tflint`/`checkov`/plan comment) that's this phase's
+actual acceptance criterion. See TASKS.md #91 for exactly what's done,
+what's pending, and the hosting-option/manual steps that are mine, not a
+run's, to do.

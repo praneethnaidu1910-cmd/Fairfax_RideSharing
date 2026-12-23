@@ -36,15 +36,15 @@ resource "aws_security_group" "rds" {
 
 # checkov:skip=CKV_AWS_260: this is port 5432 (Postgres), not 80/443 --
 # the rule this check actually guards against (a world-open web port)
-# doesn't apply; see the CIDR scoping note below for why this is still
-# tightly scoped.
+# doesn't apply; see allowed_security_group_id's own description for
+# why this is scoped to exactly one security group, not a CIDR.
 resource "aws_vpc_security_group_ingress_rule" "postgres" {
-  security_group_id = aws_security_group.rds.id
-  description       = "Postgres from inside the VPC only -- see allowed_cidr_blocks"
-  from_port         = 5432
-  to_port           = 5432
-  ip_protocol       = "tcp"
-  cidr_ipv4         = var.allowed_cidr_block
+  security_group_id            = aws_security_group.rds.id
+  description                  = "Postgres from the ecs module's own tasks' security group only"
+  from_port                    = 5432
+  to_port                      = 5432
+  ip_protocol                  = "tcp"
+  referenced_security_group_id = var.allowed_security_group_id
 }
 
 # Logging-only parameter group (CKV2_AWS_30 wants query logging on) --

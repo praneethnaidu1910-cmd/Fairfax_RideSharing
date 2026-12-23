@@ -44,12 +44,12 @@ resource "aws_vpc_security_group_ingress_rule" "https" {
 }
 
 resource "aws_vpc_security_group_egress_rule" "to_api_tasks" {
-  security_group_id = aws_security_group.alb.id
-  description       = "To the api tasks' container port only -- see allowed_egress_cidr_block"
-  from_port         = var.api_container_port
-  to_port           = var.api_container_port
-  ip_protocol       = "tcp"
-  cidr_ipv4         = var.allowed_egress_cidr_block
+  security_group_id            = aws_security_group.alb.id
+  description                  = "To the api tasks' container port only, on the ecs module's own tasks security group"
+  from_port                    = var.api_container_port
+  to_port                      = var.api_container_port
+  ip_protocol                  = "tcp"
+  referenced_security_group_id = var.ecs_tasks_security_group_id
 }
 
 # No checkov:skip needed below -- CKV_AWS_91 (access logging) and

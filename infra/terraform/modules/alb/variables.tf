@@ -16,8 +16,8 @@ variable "certificate_arn" {
   type        = string
 }
 
-variable "allowed_egress_cidr_block" {
-  description = "Where the ALB may send traffic toward the api tasks. Scoped to the VPC for now, same interim choice modules/rds's allowed_cidr_block makes -- the real intent is the ecs module's own task security group once that exists, not every subnet in the VPC."
+variable "ecs_tasks_security_group_id" {
+  description = "Where the ALB may send traffic toward the api tasks -- modules/ecs's own tasks security group, not a CIDR."
   type        = string
 }
 

@@ -10,3 +10,7 @@ terraform_lock_table_name   = "fairfax-ridesharing-terraform-locks"
 # console or with an aws_acm_certificate_validation resource once a
 # domain is picked (docs/BUILD_PLAN.md Phase 5's manual step).
 certificate_arn = "arn:aws:acm:us-east-1:REPLACE_ME:certificate/REPLACE_ME"
+
+# Both optional -- see their own variable descriptions in variables.tf.
+# image_tag       = "latest"
+# allowed_origins = "https://REPLACE_ME.example.com"

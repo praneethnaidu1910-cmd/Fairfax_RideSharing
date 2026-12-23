@@ -11,8 +11,8 @@ variable "private_subnet_ids" {
   type        = list(string)
 }
 
-variable "allowed_cidr_block" {
-  description = "Who may reach Postgres. Defaults to the whole VPC CIDR as an interim scope -- modules/ecs doesn't exist yet to scope this down to just the api/matcher tasks' own security group, which is the real intent once it does."
+variable "allowed_security_group_id" {
+  description = "Who may reach Postgres -- modules/ecs's own tasks security group, so only the api/matcher tasks (never the ALB, never anything else in the VPC) can ever open a connection."
   type        = string
 }
 

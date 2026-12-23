@@ -37,8 +37,9 @@ which an automated run has or creates.
 
 ## What's here vs. not yet
 
-Done: `bootstrap/`, `modules/network`, `modules/ecr`, wired into
-`environments/staging/`. Not yet written: `modules/iam`, `modules/rds`,
-`modules/alb`, `modules/ecs`, `modules/frontend`, `modules/observability`,
-and the `terraform.yml` CI workflow. See TASKS.md #91 and
+Done: `bootstrap/`, `modules/network`, `modules/ecr`, `modules/iam`,
+`modules/rds`, `modules/alb`, `modules/ecs`, all wired into
+`environments/staging/`. Not yet written: `modules/frontend`,
+`modules/observability`, the Phase 6 deploy role, and the
+`terraform.yml` CI workflow. See TASKS.md #91 and
 `docs/ARCHITECTURE.md`'s "AWS (Phase 5)" section.

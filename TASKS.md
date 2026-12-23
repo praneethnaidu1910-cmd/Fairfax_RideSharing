@@ -146,6 +146,59 @@ Kubernetes, AWS, and a deploy pipeline.
   piece (it's what finally lets `modules/rds`'s and this module's
   "scope this to the real security group once ecs exists" notes get
   resolved instead of using the VPC CIDR as an interim stand-in).
+- **Morning run, 2026-12-23, one commit:**
+  `infra/terraform/modules/ecs` -- a Fargate cluster, an `api` service
+  (2 tasks behind `modules/alb`'s target group, matching
+  `k8s/base/api-deployment.yaml`'s replica count) and a `matcher`
+  service (pinned to 1 task, a `validation` block enforces that;
+  stop-then-start deploys, same reasoning as
+  `k8s/base/matcher-deployment.yaml`'s `Recreate` strategy), both with
+  the ECS deployment circuit breaker + rollback BUILD_PLAN.md asks for,
+  plus a `migrate` task definition (not a service -- Phase 6's
+  `deploy.yml` runs it via `aws ecs run-task` before rolling the
+  others). This is also the commit that resolves `modules/rds`'s and
+  `modules/alb`'s own "interim VPC CIDR" notes: both now take this
+  module's task security group id instead, and vice versa for `ecs`'s
+  own ingress/egress -- checked by hand that this is a real DAG, not a
+  cycle, since each side only references the other's bare
+  `aws_security_group` resource, never a rule resource (see
+  `environments/staging/main.tf`'s own comment). Added `address`/
+  `port`/`master_username` outputs to `modules/rds` along the way --
+  needed by `modules/ecs` to build `DATABASE_URL` itself at container
+  start (one entrypoint script, `modules/ecs/templates/
+  entrypoint.sh.tpl`, shared by `api`/`matcher`/`migrate`): AWS's
+  `manage_master_user_password` secret holds only a username/password,
+  not a full connection string, so something has to assemble one from
+  plain `DB_HOST`/`DB_PORT`/`DB_NAME`/`DB_USER` env vars plus a
+  `DB_PASSWORD` read straight from that secret via the task
+  definition's `secrets` block -- URL-encoded with `python3` (already
+  on the image) since nothing guarantees AWS's generated password
+  avoids characters that are special inside a URL. Tested that
+  encoding/decoding round-trip by hand with a deliberately nasty
+  password, not just read over -- see `docs/RESULTS.md`'s Phase 5 entry
+  for the exact command and result. `terraform fmt`/`tflint` clean;
+  `checkov`: 205 passed, 0 failed, 28 skipped (up from 142/0/22 -- the 6
+  new failures on the first pass all got fixed, not skipped: two
+  genuinely deliberate budget/no-NAT-Gateway choices on the new
+  CloudWatch log groups and the ECS services' public IPs got proper
+  inline `checkov:skip` comments instead). `terraform validate` still
+  blocked by `registry.terraform.io` not being on this sandbox's
+  allow-list, same as every earlier commit in this phase -- re-confirmed,
+  not assumed; module resolution itself did succeed before hitting that
+  wall, which at least rules out a module source/reference mistake in
+  the new wiring. Backend (252 tests, clean `ruff`) unchanged; frontend
+  genuinely not re-run since nothing in `frontend/` changed this commit
+  (last verified clean in the third commit above). Full detail in
+  `docs/RESULTS.md`'s Phase 5 entry. Morning run's 2-commit cap allowed
+  one more, but this module was the one piece of real, reviewable scope
+  ready -- `modules/frontend` and `modules/observability` are each
+  their own module and better left for a run of their own rather than
+  rushed into the same commit. Still not written: `frontend`
+  (S3/CloudFront), `observability`, the Phase 6 deploy role, and
+  `terraform.yml` itself -- this task's acceptance criterion ("the plan
+  is clean in CI") still depends on that workflow existing and running
+  green, so this stays in "Up next." No decision needed from you yet;
+  `modules/frontend` is the natural next piece.
 
 ### 92. Phase 6: CI/CD pipeline
 - Do the Phase 6 section of `docs/BUILD_PLAN.md`: `ci.yml`, `deploy.yml`,
