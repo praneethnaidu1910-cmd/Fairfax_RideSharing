@@ -199,6 +199,43 @@ Kubernetes, AWS, and a deploy pipeline.
   is clean in CI") still depends on that workflow existing and running
   green, so this stays in "Up next." No decision needed from you yet;
   `modules/frontend` is the natural next piece.
+- **Same morning run, second commit:** `infra/terraform/modules/frontend`
+  -- a private S3 bucket (no website hosting, no public ACL) behind a
+  CloudFront distribution reading it through Origin Access Control, not
+  the older OAI. SPA fallback is a pair of `custom_error_response`
+  blocks (403 and 404, both rewritten to `/index.html` at 200) instead
+  of a server doing it, since there's no server left in this request
+  path -- same intent as `frontend/nginx.conf`'s `try_files` and
+  `k8s/base/ingress.yaml`'s single-backend routing. Geo-restricted to
+  the US -- a real fit for SCOPE.md's one Fairfax/Northern Virginia
+  audience, not just a checkov box to tick (that's what actually fixed
+  `CKV_AWS_374`, not a skip). Unlike `modules/alb`, this one doesn't
+  block on the manual domain/ACM step: `domain_name`/`certificate_arn`
+  are both optional, and without them the distribution still serves
+  over its own `*.cloudfront.net` domain with CloudFront's default
+  certificate -- reachable right after a real `apply`, which is new for
+  this phase (everything else so far needs the manual cert/domain step
+  first). Uploading the actual build and invalidating the
+  distribution's cache stays Phase 6's `deploy.yml` job, not this
+  module. `terraform fmt`/`tflint` clean; `checkov`: 235 passed, 0
+  failed, 39 skipped (up from 205/0/28) -- 3 real failures on the first
+  pass: `CKV_AWS_68` (WAF, skipped, same reasoning as `modules/alb`'s
+  own WAF skip), `CKV_AWS_310` (origin failover, skipped -- one S3
+  origin, no second region to fail over to), and `CKV_AWS_374` (geo
+  restriction), which I fixed for real instead of skipping since a
+  US-only whitelist is the actual right answer here, not a workaround.
+  `terraform validate`/`init` still blocked by `registry.terraform.io`
+  not being on this sandbox's allow-list, same as every commit in this
+  phase so far -- re-confirmed, not assumed; module resolution itself
+  still succeeds before hitting that wall. Backend (252 tests, clean
+  `ruff`) unchanged; frontend/ again genuinely not touched this commit.
+  Full detail in `docs/RESULTS.md`'s Phase 5 entry. Morning run's
+  2-commit cap is now spent. Still not written: `observability`, the
+  Phase 6 deploy role, and `terraform.yml` itself -- this task's
+  acceptance criterion still depends on that workflow existing and
+  running green. No decision needed from you yet; `modules/observability`
+  (CloudWatch alarms, the AWS Budgets alarm) is the natural next piece,
+  though the budget *amount* is a real number only you can pick.
 
 ### 92. Phase 6: CI/CD pipeline
 - Do the Phase 6 section of `docs/BUILD_PLAN.md`: `ci.yml`, `deploy.yml`,

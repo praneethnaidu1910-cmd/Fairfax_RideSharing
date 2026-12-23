@@ -526,3 +526,59 @@ cd backend && ruff check .
 the Phase 6 deploy role, and `terraform.yml` itself -- this phase's
 actual acceptance criterion ("the plan is clean in CI") still depends on
 that workflow existing and running green. See TASKS.md #91.
+
+### Same morning run, fifth commit: `modules/frontend`
+
+```
+cd infra/terraform && terraform fmt -recursive -check
+```
+
+- Clean after one real reformat (same kind of misaligned `=` signs as
+  every earlier commit in this phase).
+
+```
+cd infra/terraform && for d in bootstrap modules/network modules/ecr modules/iam modules/rds modules/alb modules/ecs modules/frontend environments/staging; do (cd "$d" && tflint); done
+```
+
+- Clean on all nine.
+
+```
+cd infra/terraform && checkov -d . --framework terraform --compact --quiet
+```
+
+- **235 passed, 0 failed, 39 skipped** (up from 205/0/28). 3 real
+  failures on the first pass: `CKV_AWS_68` (WAF) and `CKV_AWS_310`
+  (origin failover) got the same kind of inline skip every earlier
+  commit in this phase uses (WAF is extra cost BUILD_PLAN.md doesn't
+  ask for; a failover origin group needs a second origin, and this
+  distribution only has the one S3 bucket). `CKV_AWS_374` (geo
+  restriction) I fixed for real instead -- `docs/SCOPE.md`'s whole
+  audience is one Fairfax/Northern Virginia WhatsApp community, so a
+  US-only `geo_restriction` whitelist is an actual correct choice here,
+  not a box to tick.
+
+```
+cd infra/terraform/environments/staging && terraform init -backend=false
+```
+
+- Still refused for the same reason as every earlier commit in this
+  phase (`registry.terraform.io` not on this sandbox's allow-list) --
+  re-confirmed, not assumed. "Initializing modules..." still succeeds
+  before hitting the provider-download wall, same as the fourth
+  commit's check.
+
+```
+cd backend && pytest
+cd backend && ruff check .
+```
+
+- 252 passed, 0 failed; `ruff` clean. Unchanged (`git diff backend/` on
+  this branch is still empty).
+
+- **Frontend checks not re-run this commit either** -- `git diff
+  frontend/` is still empty; nothing in `frontend/` changed.
+
+**Still genuinely not done:** `modules/observability`, the Phase 6
+deploy role, and `terraform.yml` itself -- this phase's acceptance
+criterion still depends on that workflow existing and running green.
+Morning run's 2-commit cap is now spent for today. See TASKS.md #91.

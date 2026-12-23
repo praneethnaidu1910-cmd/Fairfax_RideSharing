@@ -42,3 +42,18 @@ output "ecs_migrate_task_definition_arn" {
   description = "For Phase 6's deploy.yml to `aws ecs run-task` with, before rolling api/matcher."
   value       = module.ecs.migrate_task_definition_arn
 }
+
+output "frontend_bucket_name" {
+  description = "For Phase 6's deploy.yml to `aws s3 sync` the build to."
+  value       = module.frontend.bucket_name
+}
+
+output "frontend_distribution_id" {
+  description = "For Phase 6's deploy.yml to invalidate after every deploy."
+  value       = module.frontend.distribution_id
+}
+
+output "frontend_url" {
+  description = "Reachable right after apply, even before a custom domain exists."
+  value       = "https://${module.frontend.distribution_domain_name}"
+}

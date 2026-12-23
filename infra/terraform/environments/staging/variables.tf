@@ -36,3 +36,15 @@ variable "allowed_origins" {
   type        = string
   default     = ""
 }
+
+variable "frontend_domain_name" {
+  description = "Custom domain for the CloudFront distribution -- see modules/frontend's own domain_name variable for why this can stay null until the manual domain/ACM step."
+  type        = string
+  default     = null
+}
+
+variable "frontend_certificate_arn" {
+  description = "ACM certificate for frontend_domain_name -- must be issued in us-east-1 (a CloudFront requirement), which happens to already be this environment's own region."
+  type        = string
+  default     = null
+}

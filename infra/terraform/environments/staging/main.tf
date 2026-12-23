@@ -63,3 +63,11 @@ module "ecs" {
   image_tag                  = var.image_tag
   allowed_origins            = var.allowed_origins
 }
+
+module "frontend" {
+  source = "../../modules/frontend"
+
+  name_prefix     = var.name_prefix
+  domain_name     = var.frontend_domain_name
+  certificate_arn = var.frontend_certificate_arn
+}

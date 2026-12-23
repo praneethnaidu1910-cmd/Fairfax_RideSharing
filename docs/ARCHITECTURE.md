@@ -299,10 +299,25 @@ modules are wired into `infra/terraform/environments/staging/`:
   pieces since nothing guarantees the generated password avoids
   characters that are special inside a URL.
 
-Still to come (not yet written): `modules/frontend` (S3 + CloudFront),
-the CloudWatch alarms/budget piece of `modules/observability`, the
-Phase 6 deploy role, and the `terraform.yml` CI workflow
-(`fmt`/`validate`/`tflint`/`checkov`/plan comment) that's this phase's
-actual acceptance criterion. See TASKS.md #91 for exactly what's done,
-what's pending, and the hosting-option/manual steps that are mine, not a
-run's, to do.
+- **`modules/frontend`**: a private S3 bucket (no website hosting, no
+  public ACL -- CloudFront is the only reader, via Origin Access
+  Control) behind a CloudFront distribution. SPA fallback is a pair of
+  `custom_error_response` blocks (403 and 404, both rewritten to
+  `/index.html` at 200) rather than a server doing it, since there's no
+  server left in this request path -- same intent as
+  `frontend/nginx.conf`'s `try_files` and `k8s/base/ingress.yaml`'s
+  single-backend routing. Geo-restricted to the US (a real fit for
+  `docs/SCOPE.md`'s one Fairfax/Northern Virginia audience, not just a
+  checkov box to tick). Works over its own `*.cloudfront.net` domain
+  with CloudFront's default certificate the moment it's applied --
+  unlike `modules/alb`, it doesn't block on the manual domain/ACM step;
+  `domain_name`/`certificate_arn` are both optional, for once that step
+  happens. Uploading the actual build and invalidating the
+  distribution's cache is Phase 6's `deploy.yml` job, not this module.
+
+Still to come (not yet written): the CloudWatch alarms/budget piece of
+`modules/observability`, the Phase 6 deploy role, and the
+`terraform.yml` CI workflow (`fmt`/`validate`/`tflint`/`checkov`/plan
+comment) that's this phase's actual acceptance criterion. See TASKS.md
+#91 for exactly what's done, what's pending, and the hosting-option/manual
+steps that are mine, not a run's, to do.
