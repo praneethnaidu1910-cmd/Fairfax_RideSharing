@@ -11,8 +11,14 @@ terraform_lock_table_name   = "fairfax-ridesharing-terraform-locks"
 # domain is picked (docs/BUILD_PLAN.md Phase 5's manual step).
 certificate_arn = "arn:aws:acm:us-east-1:REPLACE_ME:certificate/REPLACE_ME"
 
+# No default -- see modules/observability's own budget_amount_usd
+# variable for why this has to be a real number picked by hand.
+budget_amount_usd = "REPLACE_ME"
+
 # All optional -- see their own variable descriptions in variables.tf.
-# image_tag                = "latest"
-# allowed_origins          = "https://REPLACE_ME.example.com"
-# frontend_domain_name     = "REPLACE_ME.example.com"
-# frontend_certificate_arn = "arn:aws:acm:us-east-1:REPLACE_ME:certificate/REPLACE_ME"
+# image_tag                           = "latest"
+# allowed_origins                     = "https://REPLACE_ME.example.com"
+# frontend_domain_name                = "REPLACE_ME.example.com"
+# frontend_certificate_arn            = "arn:aws:acm:us-east-1:REPLACE_ME:certificate/REPLACE_ME"
+# alarm_email                         = "REPLACE_ME@example.com"
+# budget_actual_threshold_percentages = [80, 100]

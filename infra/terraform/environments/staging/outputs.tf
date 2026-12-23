@@ -57,3 +57,8 @@ output "frontend_url" {
   description = "Reachable right after apply, even before a custom domain exists."
   value       = "https://${module.frontend.distribution_domain_name}"
 }
+
+output "alerts_sns_topic_arn" {
+  description = "Where the ALB 5xx, unhealthy-hosts, RDS CPU and budget-threshold alarms all notify. Subscribe a phone number or another email here with an aws_sns_topic_subscription if alarm_email isn't enough."
+  value       = module.observability.sns_topic_arn
+}

@@ -315,8 +315,31 @@ modules are wired into `infra/terraform/environments/staging/`:
   happens. Uploading the actual build and invalidating the
   distribution's cache is Phase 6's `deploy.yml` job, not this module.
 
-Still to come (not yet written): the CloudWatch alarms/budget piece of
-`modules/observability`, the Phase 6 deploy role, and the
+- **`modules/observability`**: one SNS topic (`alerts`), encrypted with
+  the AWS-managed SNS key, that three CloudWatch alarms and an AWS
+  Budgets budget all notify -- one topic, not one per signal, since this
+  is a one-person staging environment, not a team with per-signal
+  on-call routing to build. The alarms: ALB target-generated 5xx count
+  (`HTTPCode_Target_5XX_Count`, not the ELB's own `HTTPCode_ELB_5XX_Count`,
+  so a bad response from the app itself is what trips it, not something
+  like an oversized header the ALB rejects before `api` ever sees it),
+  target-group `UnHealthyHostCount` (3 straight 1-minute checks, so a
+  rolling deploy's brief draining window through `modules/alb`'s
+  `deregistration_delay_seconds` doesn't trip it), and RDS
+  `CPUUtilization`. The budget's dollar amount
+  (`budget_amount_usd`) has no default, same as `modules/alb`'s
+  `certificate_arn` -- a real spending limit is a decision only I get
+  to make, not one a run should guess at. A Budgets-to-SNS notification
+  needs an SNS topic policy granting `budgets.amazonaws.com` publish
+  rights (confirmed against AWS's own docs, not assumed -- this sandbox
+  can't apply either resource to check against a real account), which
+  this module also writes. `alarm_email` is optional and defaults to
+  null: Terraform can create an `aws_sns_topic_subscription`, but only a
+  person clicking AWS's confirmation email can actually confirm it, so
+  alarms exist and show in the CloudWatch console either way, they just
+  don't reach an inbox until that's set and confirmed.
+
+Still to come (not yet written): the Phase 6 deploy role, and the
 `terraform.yml` CI workflow (`fmt`/`validate`/`tflint`/`checkov`/plan
 comment) that's this phase's actual acceptance criterion. See TASKS.md
 #91 for exactly what's done, what's pending, and the hosting-option/manual

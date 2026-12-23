@@ -48,3 +48,20 @@ variable "frontend_certificate_arn" {
   type        = string
   default     = null
 }
+
+variable "alarm_email" {
+  description = "Email to subscribe to the alerts SNS topic -- see modules/observability's own alarm_email variable for why there's no default and why a null value here doesn't stop the alarms from existing."
+  type        = string
+  default     = null
+}
+
+variable "budget_amount_usd" {
+  description = "Monthly AWS Budgets limit in USD. No default -- see modules/observability's own budget_amount_usd variable for why this is a real number only to be picked by hand, not guessed by a run."
+  type        = string
+}
+
+variable "budget_actual_threshold_percentages" {
+  description = "See modules/observability's own budget_actual_threshold_percentages variable."
+  type        = list(number)
+  default     = [80, 100]
+}

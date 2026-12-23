@@ -582,3 +582,77 @@ cd backend && ruff check .
 deploy role, and `terraform.yml` itself -- this phase's acceptance
 criterion still depends on that workflow existing and running green.
 Morning run's 2-commit cap is now spent for today. See TASKS.md #91.
+
+### Evening run, 2026-12-23, one commit: `modules/observability`
+
+This sandbox came up fresh for this run with none of `terraform`,
+`tflint` or `checkov` installed, same as every commit in this phase so
+far -- reinstalled all three the same way (PyPI for checkov; direct
+release downloads for `terraform` 1.9.8 and `tflint` 0.53.0, both
+reachable again). Unlike prior commits in this phase, this sandbox also
+had no `fairfax_app` Postgres role or `fairfax_ridesharing_test`
+database at all -- created both by hand (`CREATE ROLE fairfax_app LOGIN
+PASSWORD 'fairfax_app' SUPERUSER`, `CREATE DATABASE
+fairfax_ridesharing_test OWNER fairfax_app`) before backend tests could
+even connect; `tests/conftest.py`'s own default `DATABASE_URL` is what
+those match.
+
+```
+cd infra/terraform && terraform fmt -recursive -check -diff
+```
+
+- Clean, no reformat needed.
+
+```
+cd infra/terraform && for d in bootstrap modules/network modules/ecr modules/iam modules/rds modules/alb modules/ecs modules/frontend modules/observability environments/staging; do (cd "$d" && tflint); done
+```
+
+- Clean on all ten (up from nine).
+
+```
+cd infra/terraform && checkov -d . --framework terraform --compact --quiet
+```
+
+- **250 passed, 0 failed, 39 skipped** (up from 235/0/39). One real
+  finding on the first pass: `CKV_AWS_26` (SNS topic encryption) on the
+  new `aws_sns_topic.alerts` -- fixed for real by setting
+  `kms_master_key_id = "alias/aws/sns"` (the free AWS-managed key is
+  enough for a topic that only ever carries alarm state changes and
+  budget thresholds, not secrets) rather than adding a `checkov:skip`.
+  Actually wrote the skip comment first, out of habit from this phase's
+  earlier commits, then noticed it was documenting a fix already made,
+  not an actual skip -- removed the comment and re-ran checkov to
+  confirm the check passes for real (249 -> 250 passed, 40 -> 39
+  skipped between those two runs), the same "a skip on a check that
+  isn't failing would misstate what's going on" reasoning
+  `modules/alb/main.tf` already uses.
+
+```
+cd infra/terraform/environments/staging && terraform init -backend=false
+```
+
+- Still refused for the same reason as every earlier commit in this
+  phase (`registry.terraform.io` not on this sandbox's allow-list) --
+  re-confirmed, not assumed. "Initializing modules..." lists all eight
+  modules, the new `observability` one included, and still succeeds
+  before hitting the provider-download wall.
+
+```
+cd backend && pytest
+cd backend && ruff check .
+```
+
+- 252 passed, 0 failed; `ruff` clean. `git diff backend/` on this
+  branch is still empty -- this run's backend-test setup work (the
+  Postgres role/database above) was sandbox environment, not a code
+  change.
+
+- **Frontend checks not re-run this commit** -- `git diff frontend/` is
+  still empty; nothing in `frontend/` changed.
+
+**Still genuinely not done:** the Phase 6 deploy role and
+`terraform.yml` itself -- this phase's acceptance criterion ("the plan
+is clean in CI") still depends on that workflow existing and running
+green. Evening run's 1-commit cap is now spent. See TASKS.md #91's
+"Needs you" note for the budget dollar amount this phase still needs
+picked by hand.

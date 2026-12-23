@@ -236,6 +236,64 @@ Kubernetes, AWS, and a deploy pipeline.
   running green. No decision needed from you yet; `modules/observability`
   (CloudWatch alarms, the AWS Budgets alarm) is the natural next piece,
   though the budget *amount* is a real number only you can pick.
+- **Evening run, 2026-12-23, one commit:** `infra/terraform/modules/observability`
+  -- one SNS topic (`alerts`, encrypted with the AWS-managed SNS key)
+  that three CloudWatch alarms and an AWS Budgets budget all notify:
+  ALB target-generated 5xx count (`HTTPCode_Target_5XX_Count`, the
+  app's own 5xxs, not the ELB's `HTTPCode_ELB_5XX_Count`), target-group
+  `UnHealthyHostCount` (3 straight checks so a routine rolling deploy's
+  drain window doesn't trip it), and RDS `CPUUtilization`. One topic,
+  not one per signal -- this is a one-person staging environment, not a
+  team with per-signal on-call routing to build. `budget_amount_usd`
+  has **no default**, same reasoning as `modules/alb`'s
+  `certificate_arn`: a real spending limit is yours to pick, not a
+  number for a run to guess at -- see "Needs you" below.
+  AWS Budgets needs an SNS topic policy granting `budgets.amazonaws.com`
+  publish rights before its notifications will actually arrive (checked
+  against AWS's own Budgets-to-SNS docs, not assumed -- this sandbox has
+  no AWS account to apply either resource against and confirm for
+  real); wrote that policy too. `alarm_email` is optional and defaults
+  to null since Terraform can create the subscription but only you
+  clicking AWS's confirmation email can confirm it -- alarms still
+  exist and show in the CloudWatch console either way. Added the two
+  outputs this module needed from existing modules: `modules/alb`'s
+  `alb_arn_suffix`/`api_target_group_arn_suffix` (the short form
+  CloudWatch's dimensions key on, not the full ARN) and `modules/rds`'s
+  `identifier`. `terraform fmt`/`tflint` clean across all ten
+  directories now (up from nine); `checkov`: **250 passed, 0 failed, 39
+  skipped** (up from 235/0/39) -- one real finding on the first pass,
+  `CKV_AWS_26` (SNS topic encryption), fixed for real by setting
+  `kms_master_key_id = "alias/aws/sns"` rather than skipped -- the free
+  AWS-managed key is enough for an alert topic that only carries alarm
+  state changes and budget thresholds, not secrets, and a
+  customer-managed CMK would just add cost/rotation this doesn't need.
+  First wrote a `checkov:skip` comment for it out of habit from earlier
+  commits in this phase, then caught that it was describing a fix I'd
+  already made, not an actual skip -- removed the comment and re-ran to
+  confirm the check now passes for real, same "a skip on a check that
+  isn't failing would misstate what's going on" reasoning `modules/alb`
+  already documents. `terraform init -backend=false` still resolves all
+  eight modules (the new `observability` one included) before hitting
+  the same `registry.terraform.io` wall as every earlier commit in this
+  phase -- re-confirmed, not assumed. This sandbox came up fresh with no
+  `fairfax_app` Postgres role/test database at all this run (not just
+  missing `terraform`/`tflint`/`checkov` like prior runs) -- created
+  both by hand before backend tests would even connect; once that was
+  in place, backend (252 tests, clean `ruff`) came back unchanged, and
+  `git diff backend/`/`git diff frontend/` on this branch are both still
+  empty, confirming it. Full detail in `docs/RESULTS.md`'s Phase 5 entry.
+  Evening run's 1-commit cap is now spent. Still not written: the Phase
+  6 deploy role and `terraform.yml` itself -- this task's acceptance
+  criterion ("the plan is clean in CI") still depends on that workflow
+  existing and running green, so this stays in "Up next." No decision
+  needed from you yet beyond the budget amount below;
+  `terraform.yml` (the actual CI workflow this phase's acceptance check
+  needs) is the natural next piece.
+  - **Needs you:** pick the real monthly AWS Budgets dollar amount for
+    `budget_amount_usd` (no default is set, by design) and, optionally,
+    an email for `alarm_email` -- plus everything already listed above
+    under this task (AWS account, MFA, billing alarm, bootstrap,
+    first `apply`, certificate/domain).
 
 ### 92. Phase 6: CI/CD pipeline
 - Do the Phase 6 section of `docs/BUILD_PLAN.md`: `ci.yml`, `deploy.yml`,

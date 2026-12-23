@@ -71,3 +71,15 @@ module "frontend" {
   domain_name     = var.frontend_domain_name
   certificate_arn = var.frontend_certificate_arn
 }
+
+module "observability" {
+  source = "../../modules/observability"
+
+  name_prefix                         = var.name_prefix
+  alb_arn_suffix                      = module.alb.alb_arn_suffix
+  target_group_arn_suffix             = module.alb.api_target_group_arn_suffix
+  rds_instance_id                     = module.rds.identifier
+  alarm_email                         = var.alarm_email
+  budget_amount_usd                   = var.budget_amount_usd
+  budget_actual_threshold_percentages = var.budget_actual_threshold_percentages
+}
