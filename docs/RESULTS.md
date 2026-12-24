@@ -656,3 +656,109 @@ is clean in CI") still depends on that workflow existing and running
 green. Evening run's 1-commit cap is now spent. See TASKS.md #91's
 "Needs you" note for the budget dollar amount this phase still needs
 picked by hand.
+
+### 2026-12-24, morning run: `.github/workflows/terraform.yml`
+
+This run installed `terraform` (1.9.8, from
+`releases.hashicorp.com`), `tflint` (built via `go install
+github.com/terraform-linters/tflint@latest` -- 0.66.0) and `checkov`
+(3.4.16, from PyPI) fresh into the sandbox, same as every earlier
+commit in this phase (none of it persists between runs).
+
+```
+cd infra/terraform && terraform fmt -recursive -check -diff
+```
+
+- Clean.
+
+```
+cd infra/terraform && for d in bootstrap modules/network modules/ecr modules/iam modules/rds modules/alb modules/ecs modules/frontend modules/observability environments/staging; do (cd "$d" && tflint); done
+```
+
+- Clean on all ten.
+
+```
+cd infra/terraform && checkov -d . --framework terraform --compact --quiet
+```
+
+- **250 passed, 0 failed, 39 skipped** -- unchanged from the last
+  commit; this one only adds a CI workflow file, no module content.
+
+```
+cd infra/terraform/modules/network && terraform init -backend=false
+```
+
+- Still refused for the same reason as every earlier commit in this
+  phase (`registry.terraform.io` not on this sandbox's network
+  allow-list) -- re-confirmed by trying it again this run, not assumed.
+
+**Verifying the new workflow file itself**, since none of its own
+steps can run end-to-end here (no GitHub Actions runner in this
+sandbox):
+
+```
+python3 -c "import yaml; yaml.safe_load(open('.github/workflows/terraform.yml'))"
+```
+
+- Parses clean.
+
+```
+go install github.com/rhysd/actionlint/cmd/actionlint@latest
+actionlint .github/workflows/terraform.yml
+```
+
+- Clean, zero findings (`actionlint` 1.7.12, built from source --
+  not available via `pip`/`npm`). `actionlint` shells out to
+  `shellcheck` for the embedded `run:` blocks when it's present; it
+  isn't installable in this sandbox (`apt-get install shellcheck` has
+  no matching package on this mirror), so the embedded shell only got
+  actionlint's own non-shellcheck checks plus a manual read, not a
+  real `shellcheck` pass. Needs you (or CI's own future run) to be the
+  first real check of that.
+
+**Why no marketplace actions for terraform/tflint/checkov:** tried to
+pin `hashicorp/setup-terraform`, `terraform-linters/setup-tflint` and
+`bridgecrewio/checkov-action` to a specific version tag first, same as
+most real-world Terraform CI. Couldn't confirm any of the three tags
+actually exist from in here -- `gh api repos/<owner>/<name>/tags`
+answers "GitHub access to this repository is not enabled for this
+session" for any repo but this one (this sandbox's GitHub access is
+scoped to just this repo), and `api.github.com` direct gets the same
+403 through the agent proxy. Rather than guess a tag and have the
+workflow fail on an unpinned/nonexistent action the first time it
+actually runs, used direct installs instead and verified each by hand
+in this sandbox before writing it into the workflow:
+`curl -sSL releases.hashicorp.com/.../terraform_1.9.8_linux_amd64.zip`
++ `unzip` for terraform, `go install
+github.com/terraform-linters/tflint@latest` for tflint (its own
+documented `install_linux.sh` one-liner 404s from
+`raw.githubusercontent.com` on its current `master` branch -- a wrong
+path, not a blocked host, checked by trying it), and `pip install
+checkov` for checkov. All three are exactly the commands this run (and
+every earlier one in this phase) already used directly in the
+sandbox above, so this isn't new surface, just the same installs moved
+into CI.
+
+```
+cd backend && pytest
+cd backend && ruff check .
+```
+
+- 252 passed, 0 failed; `ruff` clean. This sandbox came up with no
+  `fairfax_app` Postgres role or `fairfax_ridesharing`/
+  `fairfax_ridesharing_test` databases at all -- created all three by
+  hand before the suite would connect, same situation as several
+  earlier commits in this phase (a clean sandbox each run, not a
+  regression).
+
+- **Frontend checks not re-run this commit** -- `git diff frontend/`
+  on this branch is empty; nothing in `frontend/` changed.
+
+**Still genuinely not done:** the Phase 6 deploy role. The `checks`
+job (fmt/validate/tflint/checkov) now exists and is this task's actual
+acceptance-line candidate, but `terraform validate` can only be
+confirmed clean on a real GitHub-hosted runner, which this sandbox
+cannot be -- see TASKS.md #91's "Needs you" note to watch the first
+real PR run. The `plan` job stays a deliberate no-op until the AWS
+account exists and its secrets/variables are set, also under "Needs
+you." Morning run's 1-commit cap is now spent.

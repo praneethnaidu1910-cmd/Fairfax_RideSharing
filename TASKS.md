@@ -294,6 +294,81 @@ Kubernetes, AWS, and a deploy pipeline.
     an email for `alarm_email` -- plus everything already listed above
     under this task (AWS account, MFA, billing alarm, bootstrap,
     first `apply`, certificate/domain).
+- **Morning run, 2026-12-24, one commit:** `.github/workflows/terraform.yml`
+  -- a `checks` job (`terraform fmt -recursive -check -diff`,
+  `terraform validate` per directory, `tflint` per directory, `checkov`)
+  on every push/PR touching `infra/terraform/**`, plus a `plan` job,
+  PR-only, that assumes `modules/iam`'s `github_actions_plan` role over
+  OIDC (no long-lived AWS keys in a repo secret) and posts the plan as a
+  single, updated-in-place PR comment via `actions/github-script`
+  rather than a fresh comment every push. Installed terraform straight
+  from `releases.hashicorp.com`, tflint via `go install
+  github.com/terraform-linters/tflint@latest`, and checkov via `pip`
+  inside the workflow itself instead of pinning a marketplace action
+  (`hashicorp/setup-terraform`, `terraform-linters/setup-tflint`,
+  `bridgecrewio/checkov-action`) at a version tag I have no way to
+  confirm actually exists from in here -- this sandbox's GitHub API
+  access is scoped to this one repo only, so `gh api
+  repos/<owner>/<name>/tags` on any of those three 403s with "GitHub
+  access to this repository is not enabled for this session," and
+  `api.github.com` direct is blocked the same way, checked by trying
+  both, not assumed. Ran the exact install commands by hand in this
+  sandbox first (`curl .../terraform_1.9.8_linux_amd64.zip` + `unzip`,
+  `go install .../tflint@latest`, `pip install checkov`) and confirmed
+  each produces a working binary before writing them into the workflow
+  -- tflint's own documented `install_linux.sh` one-liner 404s from
+  `raw.githubusercontent.com` (wrong path on its current `master`, not
+  a blocked host), so `go install` was the fallback, also verified by
+  hand. Checked the whole YAML file two ways: `python3 -c "import
+  yaml; yaml.safe_load(...)"` (parses) and `actionlint` v1.7.12, built
+  from source via `go install
+  github.com/rhysd/actionlint/cmd/actionlint@latest` since it isn't
+  packaged for pip/npm (clean, zero findings) -- `shellcheck`, which
+  actionlint shells out to for the embedded `run:` blocks, isn't
+  installable here (`apt-get install shellcheck` has no such package
+  on this sandbox's mirror), so the embedded shell itself only got
+  actionlint's own non-shellcheck checks plus my own manual read, not
+  a real shellcheck pass -- noted, not hidden.
+  The `plan` job is a deliberate no-op (an `::notice::` and a clean
+  exit) until `AWS_PLAN_ROLE_ARN` (secret) and
+  `TERRAFORM_STATE_BUCKET_NAME`/`CERTIFICATE_ARN`/`BUDGET_AMOUNT_USD`
+  (repo variables) are all set, so merging this doesn't turn CI red the
+  day it lands just because the AWS account doesn't exist yet --
+  `checks` runs unconditionally either way and is the part this task's
+  acceptance line can actually point to today.
+  `terraform fmt -recursive -check -diff`: clean. `tflint` across all
+  ten directories: clean. `checkov -d infra/terraform`: **250 passed, 0
+  failed, 39 skipped**, unchanged from the last commit -- this one adds
+  only the workflow file, no module content. `terraform init
+  -backend=false`/`validate` still can't run for real in this sandbox
+  (`registry.terraform.io` not on its allow-list, re-confirmed by
+  trying it again this run, not assumed) -- GitHub-hosted runners carry
+  no such restriction, so `checks` should validate for real there; I
+  can't confirm that from here, only from watching the first actual PR
+  run. Backend: 252 passed, clean `ruff` (created a fresh `fairfax_app`
+  role and both databases by hand first -- this sandbox came up with
+  neither). `git diff frontend/` on this branch is empty, so the
+  frontend suite wasn't re-run -- nothing in `frontend/` changed.
+  Full detail in `docs/RESULTS.md`'s Phase 5 entry. Morning run's
+  1-commit cap is now spent (this was the one piece ready; the IAM
+  module's own deploy-role scoping now has everything it needs to
+  reference, but that's its own coherent change, not one to rush into
+  this commit). Still not written: the Phase 6 deploy role. This task
+  stays in "Up next" -- its acceptance line needs a real green run on a
+  real PR, which needs you.
+  - **Needs you:** watch the `terraform` workflow's `checks` job on the
+    next PR against this branch and confirm it actually goes green on a
+    real GitHub-hosted runner (`terraform validate` in particular,
+    which this sandbox cannot test). Separately, once the AWS account
+    and bootstrap exist: create this repo's `AWS_PLAN_ROLE_ARN` secret
+    from `modules/iam`'s `github_actions_plan` role ARN, and its
+    `TERRAFORM_STATE_BUCKET_NAME`, `TERRAFORM_LOCK_TABLE_NAME`,
+    `CERTIFICATE_ARN`, `BUDGET_AMOUNT_USD`, and optionally
+    `ALARM_EMAIL`/`FRONTEND_DOMAIN_NAME`/`FRONTEND_CERTIFICATE_ARN`
+    repo variables, so the `plan` job stops no-op'ing and actually
+    plans. Everything already listed above under this task (AWS
+    account, MFA, billing alarm, bootstrap, first `apply`,
+    certificate/domain, budget amount) still applies.
 
 ### 92. Phase 6: CI/CD pipeline
 - Do the Phase 6 section of `docs/BUILD_PLAN.md`: `ci.yml`, `deploy.yml`,
