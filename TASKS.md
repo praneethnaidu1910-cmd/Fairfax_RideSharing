@@ -369,6 +369,25 @@ Kubernetes, AWS, and a deploy pipeline.
     plans. Everything already listed above under this task (AWS
     account, MFA, billing alarm, bootstrap, first `apply`,
     certificate/domain, budget amount) still applies.
+- **Evening run, 2026-12-24, one commit (docs only):** noticed
+  `infra/terraform/README.md`'s "What's here vs. not yet" section and
+  `docs/ARCHITECTURE.md`'s closing paragraph on this phase still said
+  `modules/observability` and `.github/workflows/terraform.yml` were
+  "not yet written" -- both landed in the morning run and the one
+  before it, so that was just stale from not being updated alongside
+  those commits, not a real gap. Fixed both to say what's actually done
+  (everything except the Phase 6 deploy role) and reworded
+  ARCHITECTURE.md's note on `terraform.yml` to describe what the
+  workflow does instead of saying it doesn't exist. No `.tf`, backend,
+  or frontend files touched, so no infra tooling needed re-running --
+  confirmed by `git diff --stat` showing only these two docs. Ran
+  backend anyway since this sandbox came up fresh with no `fairfax_app`
+  role/databases again: created both by hand, then `cd backend &&
+  pytest` (252 passed) and `ruff check .` (clean), both unchanged.
+  Evening run's 1-commit cap is now spent on this small fix rather than
+  new infra, since nothing else in this phase is actually unblocked
+  without a real PR/AWS account -- this task's only remaining gap is
+  the "Needs you" list above. No decision needed from you yet.
 
 ### 92. Phase 6: CI/CD pipeline
 - Do the Phase 6 section of `docs/BUILD_PLAN.md`: `ci.yml`, `deploy.yml`,

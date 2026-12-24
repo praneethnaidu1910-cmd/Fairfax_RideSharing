@@ -339,8 +339,14 @@ modules are wired into `infra/terraform/environments/staging/`:
   alarms exist and show in the CloudWatch console either way, they just
   don't reach an inbox until that's set and confirmed.
 
-Still to come (not yet written): the Phase 6 deploy role, and the
-`terraform.yml` CI workflow (`fmt`/`validate`/`tflint`/`checkov`/plan
-comment) that's this phase's actual acceptance criterion. See TASKS.md
-#91 for exactly what's done, what's pending, and the hosting-option/manual
-steps that are mine, not a run's, to do.
+`.github/workflows/terraform.yml` now runs `fmt`/`validate`/`tflint`/
+`checkov` on every push/PR touching `infra/terraform/**`, plus a
+PR-only `plan` job (assumes `modules/iam`'s `github_actions_plan` role
+over OIDC, posts the plan as an updated-in-place PR comment) that
+deliberately no-ops until the AWS account exists and its secrets/
+variables are set. Still to come (not yet written): the Phase 6 deploy
+role -- `deploy.yml`'s own scope, not this phase's. This phase's actual
+acceptance criterion ("the plan is clean in CI") still needs a real
+green run on an actual PR against a real AWS account, which needs me.
+See TASKS.md #91 for exactly what's done, what's pending, and the
+hosting-option/manual steps that are mine, not a run's, to do.

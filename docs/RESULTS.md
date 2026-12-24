@@ -762,3 +762,28 @@ cannot be -- see TASKS.md #91's "Needs you" note to watch the first
 real PR run. The `plan` job stays a deliberate no-op until the AWS
 account exists and its secrets/variables are set, also under "Needs
 you." Morning run's 1-commit cap is now spent.
+
+### 2026-12-24, evening run: docs-only fix, no infra/backend/frontend changes
+
+`infra/terraform/README.md` and `docs/ARCHITECTURE.md` both still said
+`modules/observability` and `.github/workflows/terraform.yml` were
+"not yet written," left over from before those two actually landed
+(the previous evening run and this morning's run, respectively).
+Fixed both to describe what's actually built. No `.tf`, backend, or
+frontend file changed, so no new measurement to report here beyond
+re-confirming the backend suite:
+
+```
+cd backend && pytest
+cd backend && ruff check .
+```
+
+- 252 passed, 0 failed; `ruff` clean -- unchanged, same fresh-sandbox
+  `fairfax_app` role/database creation as every prior run in this
+  phase. `git diff --stat` for this commit touches only the two docs
+  files plus this entry and TASKS.md's own note; frontend and
+  `infra/terraform/**` are untouched, so neither was re-run.
+
+Evening run's 1-commit cap is now spent on this fix. Still genuinely
+not done: the Phase 6 deploy role, and a real green CI run on an
+actual PR -- both under TASKS.md #91's "Needs you" note.

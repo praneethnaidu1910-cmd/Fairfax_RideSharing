@@ -38,8 +38,10 @@ which an automated run has or creates.
 ## What's here vs. not yet
 
 Done: `bootstrap/`, `modules/network`, `modules/ecr`, `modules/iam`,
-`modules/rds`, `modules/alb`, `modules/ecs`, `modules/frontend`, all
-wired into `environments/staging/`. Not yet written:
-`modules/observability`, the Phase 6 deploy role, and the
-`terraform.yml` CI workflow. See TASKS.md #91 and
+`modules/rds`, `modules/alb`, `modules/ecs`, `modules/frontend`,
+`modules/observability`, all wired into `environments/staging/`, plus
+`.github/workflows/terraform.yml` (`fmt`/`validate`/`tflint`/`checkov`
+on every push/PR, and a PR-only `plan` job that no-ops until the AWS
+account exists). Not yet written: the Phase 6 deploy role -- that's
+Phase 6's `deploy.yml` scope, not this phase's. See TASKS.md #91 and
 `docs/ARCHITECTURE.md`'s "AWS (Phase 5)" section.
