@@ -18,6 +18,11 @@ output "github_actions_plan_role_arn" {
   value = module.iam.github_actions_plan_role_arn
 }
 
+output "github_actions_deploy_role_arn" {
+  description = "Set this repo's AWS_DEPLOY_ROLE_ARN secret to this, for Phase 6's deploy.yml -- only assumable from a push to main."
+  value       = module.iam.github_actions_deploy_role_arn
+}
+
 output "rds_endpoint" {
   value = module.rds.endpoint
 }

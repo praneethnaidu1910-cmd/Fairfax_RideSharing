@@ -10,14 +10,6 @@ module "ecr" {
   name_prefix = var.name_prefix
 }
 
-module "iam" {
-  source = "../../modules/iam"
-
-  name_prefix                 = var.name_prefix
-  terraform_state_bucket_name = var.terraform_state_bucket_name
-  terraform_lock_table_name   = var.terraform_lock_table_name
-}
-
 # rds, alb and ecs reference each other's security groups (rds's
 # ingress and alb's egress both point at ecs's tasks security group;
 # ecs's ingress/egress point back at alb's and rds's). That's not
@@ -82,4 +74,24 @@ module "observability" {
   alarm_email                         = var.alarm_email
   budget_amount_usd                   = var.budget_amount_usd
   budget_actual_threshold_percentages = var.budget_actual_threshold_percentages
+}
+
+# Comes after ecr/ecs/frontend, not before like the other modules --
+# its deploy role is scoped against their outputs, so it genuinely
+# depends on them (Terraform's graph doesn't care about file order, but
+# a reader scanning top to bottom does).
+module "iam" {
+  source = "../../modules/iam"
+
+  name_prefix                 = var.name_prefix
+  terraform_state_bucket_name = var.terraform_state_bucket_name
+  terraform_lock_table_name   = var.terraform_lock_table_name
+  ecr_repository_arns         = module.ecr.repository_arns
+  ecs_cluster_arn             = module.ecs.cluster_arn
+  ecs_cluster_name            = module.ecs.cluster_name
+  ecs_api_service_name        = module.ecs.api_service_name
+  ecs_matcher_service_name    = module.ecs.matcher_service_name
+  ecs_execution_role_arn      = module.ecs.execution_role_arn
+  frontend_bucket_arn         = module.frontend.bucket_arn
+  frontend_distribution_arn   = module.frontend.distribution_arn
 }

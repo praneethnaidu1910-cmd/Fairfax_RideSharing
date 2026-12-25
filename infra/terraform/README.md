@@ -37,11 +37,13 @@ which an automated run has or creates.
 
 ## What's here vs. not yet
 
-Done: `bootstrap/`, `modules/network`, `modules/ecr`, `modules/iam`,
-`modules/rds`, `modules/alb`, `modules/ecs`, `modules/frontend`,
-`modules/observability`, all wired into `environments/staging/`, plus
-`.github/workflows/terraform.yml` (`fmt`/`validate`/`tflint`/`checkov`
-on every push/PR, and a PR-only `plan` job that no-ops until the AWS
-account exists). Not yet written: the Phase 6 deploy role -- that's
-Phase 6's `deploy.yml` scope, not this phase's. See TASKS.md #91 and
-`docs/ARCHITECTURE.md`'s "AWS (Phase 5)" section.
+Done: `bootstrap/`, `modules/network`, `modules/ecr`, `modules/iam`
+(both the read-only plan role and the write-capable deploy role Phase
+6's `deploy.yml` will assume), `modules/rds`, `modules/alb`,
+`modules/ecs`, `modules/frontend`, `modules/observability`, all wired
+into `environments/staging/`, plus `.github/workflows/terraform.yml`
+(`fmt`/`validate`/`tflint`/`checkov` on every push/PR, and a PR-only
+`plan` job that no-ops until the AWS account exists). Not yet written:
+`deploy.yml` itself -- writing the IAM role it needs was this phase's
+job, writing the workflow that assumes it is Phase 6's. See TASKS.md
+#91 and `docs/ARCHITECTURE.md`'s "AWS (Phase 5)" section.

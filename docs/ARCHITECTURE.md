@@ -241,16 +241,27 @@ modules are wired into `infra/terraform/environments/staging/`:
   (mirrors `docker-compose.yml`'s three `build:` services), `IMMUTABLE`
   tags, scan-on-push, and a lifecycle policy that expires untagged images
   after 7 days and keeps only the most recent 10 tagged ones per repo.
-- **`modules/iam`**: a GitHub Actions OIDC provider plus one read-only
-  "plan" role, trust-scoped to `repo:praneethnaidu1910-cmd/Fairfax_RideSharing:*`
-  so no other repository can assume it. Its policy is Describe/List/Get
-  only, across exactly the services the modules above use, plus read
-  access scoped to just the state bucket and lock table (not every S3
-  bucket/DynamoDB table in the account). The write-capable "deploy" role
-  Phase 6's `deploy.yml` needs is deliberately not here -- scoping it
-  tightly means knowing which S3 bucket (`modules/frontend`, not yet
-  written) it needs to touch too, on top of the ECS services/ECR repos
-  that do exist now.
+- **`modules/iam`**: a GitHub Actions OIDC provider plus two roles. The
+  read-only "plan" role is trust-scoped to
+  `repo:praneethnaidu1910-cmd/Fairfax_RideSharing:*` (any ref in this
+  repo, since it never changes anything) and its policy is
+  Describe/List/Get only, across exactly the services the modules above
+  use, plus read access scoped to just the state bucket and lock table
+  (not every S3 bucket/DynamoDB table in the account). The write-capable
+  "deploy" role Phase 6's `deploy.yml` will assume is trust-scoped
+  tighter still, to `ref:refs/heads/main` only -- no PR branch can ever
+  pick it up. Its policy is scoped to exactly the ECR repos, the ECS
+  cluster's `migrate` task family and the `api`/`matcher` services, the
+  one ECS execution role (via a `PassRole` with an
+  `iam:PassedToService` condition so it's only usable by ECS), and the
+  frontend S3 bucket/CloudFront distribution -- `RegisterTaskDefinition`
+  and `DescribeTaskDefinition` are the only two actions on it scoped to
+  `"*"`, because AWS's own IAM model has no resource-level permission
+  for either. This role calls the AWS CLI directly to push images, roll
+  the two services onto a new task definition revision, run the migrate
+  task and sync/invalidate the frontend -- it never runs
+  `terraform apply`, so unlike the plan role it carries no Terraform
+  state permissions at all.
 - **`modules/rds`**: Postgres 16 on `db.t4g.micro`, private subnets
   only, a security group that only opens 5432 to `modules/ecs`'s own
   task security group -- nothing else in the VPC can reach it.
@@ -344,9 +355,11 @@ modules are wired into `infra/terraform/environments/staging/`:
 PR-only `plan` job (assumes `modules/iam`'s `github_actions_plan` role
 over OIDC, posts the plan as an updated-in-place PR comment) that
 deliberately no-ops until the AWS account exists and its secrets/
-variables are set. Still to come (not yet written): the Phase 6 deploy
-role -- `deploy.yml`'s own scope, not this phase's. This phase's actual
-acceptance criterion ("the plan is clean in CI") still needs a real
-green run on an actual PR against a real AWS account, which needs me.
+variables are set. Still to come (not yet written): `deploy.yml`
+itself -- `modules/iam`'s `github_actions_deploy` role it will assume
+is already written, but the workflow file is Phase 6's own scope, not
+this phase's. This phase's actual acceptance criterion ("the plan is
+clean in CI") still needs a real green run on an actual PR against a
+real AWS account, which needs me.
 See TASKS.md #91 for exactly what's done, what's pending, and the
 hosting-option/manual steps that are mine, not a run's, to do.

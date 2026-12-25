@@ -225,7 +225,7 @@ them for real). This task's own acceptance criterion ("the kind job is
 green in CI") genuinely depends on the first real `k8s` GitHub Actions
 run on this PR, not on anything measured here. Needs you: watch that run.
 
-## Phase 5: AWS infrastructure in Terraform (foundation layer only -- in progress)
+## Phase 5: AWS infrastructure in Terraform (modules + CI done -- in progress)
 
 **2026-12-22.** This run installed `terraform` (1.9.8), `tflint`
 (0.53.0) and `checkov` (3.4.15) directly into the sandbox -- all three
@@ -787,3 +787,90 @@ cd backend && ruff check .
 Evening run's 1-commit cap is now spent on this fix. Still genuinely
 not done: the Phase 6 deploy role, and a real green CI run on an
 actual PR -- both under TASKS.md #91's "Needs you" note.
+
+### 2026-12-25, morning run: `modules/iam`'s write-capable deploy role
+
+Installed `terraform` (1.9.8), `tflint` (0.66.0) and `checkov` (3.4.17)
+fresh into this sandbox (same commands as every earlier commit in this
+phase). Added `aws_iam_role.github_actions_deploy` to `modules/iam`,
+scoped to exactly what Phase 6's `deploy.yml` will need per
+`docs/BUILD_PLAN.md`'s own Phase 6 bullet list: push images to the
+three `modules/ecr` repos, read/re-register the `api`/`matcher`/
+`migrate` task definitions with a new image (the only two actions with
+no resource-level permission in AWS's IAM model, so `"*"`, not a
+mistake), run the `migrate` task and roll the two services (both
+scoped to their real ARNs, with an `ecs:cluster` condition), a scoped
+`iam:PassRole` for `modules/ecs`'s one execution role (with an
+`iam:PassedToService` condition so it can't be handed to anything but
+an ECS task), and S3 sync/CloudFront invalidate against `modules/frontend`'s
+bucket and distribution. Its OIDC trust condition is `ref:refs/heads/main`
+only, narrower than the plan role's `repo:...:*` -- no PR branch can
+ever assume it, which the plan role's own comment already flagged as
+a thing the deploy role would do differently. This role calls the AWS
+CLI directly rather than running `terraform apply`, so it carries no
+Terraform state permissions at all.
+
+```
+cd infra/terraform && terraform fmt -recursive -check -diff
+```
+
+- Clean, no reformat needed.
+
+```
+cd infra/terraform && for d in bootstrap modules/network modules/ecr modules/iam modules/rds modules/alb modules/ecs modules/frontend modules/observability environments/staging; do (cd "$d" && tflint); done
+```
+
+- Clean on all ten directories.
+
+```
+cd infra/terraform && checkov -d . --framework terraform --compact --quiet
+```
+
+- **275 passed, 0 failed, 41 skipped** (up from 250/0/39). Also ran
+  `checkov -d modules/iam --framework terraform --compact` alone to
+  confirm the new role itself: 52 passed, 0 failed, 4 skipped --
+  `CKV_AWS_110` (privilege escalation), `CKV_AWS_108` (data
+  exfiltration), `CKV_AWS_109` (permissions management without
+  constraints) and `CKV2_AWS_40` (full IAM privileges) all pass for
+  real on the new policy, not skipped. The 2 new skips above
+  `CKV_AWS_111`/`CKV_AWS_356` on `EcrAuth` and `EcsTaskDefinitions` are
+  both for actions AWS's own IAM reference documents as having no
+  resource-level permission at all (`ecr:GetAuthorizationToken`,
+  `ecs:DescribeTaskDefinition`, `ecs:RegisterTaskDefinition`) -- same
+  reasoning the plan role's own `ReadOnlyDescribeAndList` statement
+  already uses, re-confirmed here, not assumed.
+- `terraform init -backend=false` on `modules/iam` and
+  `environments/staging` both still hit the same `registry.terraform.io`
+  wall as every earlier commit in this phase -- re-confirmed by trying
+  it, not assumed. `environments/staging`'s init did get far enough to
+  resolve every local module source, including `iam`, before hitting
+  that wall, which at least rules out a broken module reference in the
+  new wiring (`environments/staging/main.tf` now passes `modules/ecr`,
+  `modules/ecs` and `modules/frontend`'s own outputs into `modules/iam`,
+  so that module's block moved after those three in the file -- a
+  readability choice, not a requirement; Terraform's own dependency
+  graph doesn't care about file order).
+
+```
+cd backend && pytest
+cd backend && ruff check .
+```
+
+- 252 passed, 0 failed; `ruff` clean -- unchanged, this is an infra-only
+  commit. Sandbox came up fresh with no `fairfax_app` role or
+  `fairfax_ridesharing`/`fairfax_ridesharing_test` databases again;
+  created all three by hand first, same as every prior run in this
+  phase. `git diff frontend/` is empty, so the frontend suite wasn't
+  re-run.
+
+Updated `infra/terraform/README.md`'s "What's here vs. not yet" and
+`docs/ARCHITECTURE.md`'s `modules/iam` writeup and closing paragraph to
+describe the deploy role instead of calling it not-yet-written.
+
+**Still genuinely not done:** `deploy.yml` itself (Phase 6's own task,
+#92) and a real green `terraform.yml` run on an actual PR -- both still
+under TASKS.md #91's "Needs you" note. Morning run's 1-commit cap is
+now spent (one coherent module change; the second commit this run's
+2-commit ceiling would allow wasn't safely ready as its own unit,
+since the natural next piece, Phase 6's own `ci.yml`/`deploy.yml`, is
+a bigger, separate task, not a few more lines on this one).
