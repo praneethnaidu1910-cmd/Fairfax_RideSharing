@@ -3,7 +3,8 @@ output "vpc_id" {
 }
 
 output "public_subnet_ids" {
-  value = module.network.public_subnet_ids
+  description = "Set this repo's PUBLIC_SUBNET_IDS variable to this (comma-separated), for Phase 6's deploy.yml's `aws ecs run-task --network-configuration` -- the same subnets the api/matcher services themselves run in (no NAT Gateway, see modules/ecs)."
+  value       = module.network.public_subnet_ids
 }
 
 output "private_subnet_ids" {
@@ -32,7 +33,8 @@ output "rds_master_user_secret_arn" {
 }
 
 output "alb_dns_name" {
-  value = module.alb.alb_dns_name
+  description = "Set this repo's ALB_DNS_NAME variable to this, for Phase 6's deploy.yml's post-deploy smoke test against the api's `/healthz`."
+  value       = module.alb.alb_dns_name
 }
 
 output "alb_api_target_group_arn" {
@@ -43,23 +45,48 @@ output "ecs_cluster_name" {
   value = module.ecs.cluster_name
 }
 
-output "ecs_migrate_task_definition_arn" {
-  description = "For Phase 6's deploy.yml to `aws ecs run-task` with, before rolling api/matcher."
-  value       = module.ecs.migrate_task_definition_arn
+output "ecs_api_service_name" {
+  description = "Set this repo's ECS_API_SERVICE_NAME variable to this, for Phase 6's deploy.yml."
+  value       = module.ecs.api_service_name
+}
+
+output "ecs_matcher_service_name" {
+  description = "Set this repo's ECS_MATCHER_SERVICE_NAME variable to this, for Phase 6's deploy.yml."
+  value       = module.ecs.matcher_service_name
+}
+
+output "ecs_api_task_definition_family" {
+  description = "Set this repo's ECS_API_TASK_FAMILY variable to this, for Phase 6's deploy.yml."
+  value       = module.ecs.api_task_definition_family
+}
+
+output "ecs_matcher_task_definition_family" {
+  description = "Set this repo's ECS_MATCHER_TASK_FAMILY variable to this, for Phase 6's deploy.yml."
+  value       = module.ecs.matcher_task_definition_family
+}
+
+output "ecs_migrate_task_definition_family" {
+  description = "Set this repo's ECS_MIGRATE_TASK_FAMILY variable to this, for Phase 6's deploy.yml to `aws ecs run-task` with, before rolling api/matcher."
+  value       = module.ecs.migrate_task_definition_family
+}
+
+output "ecs_tasks_security_group_id" {
+  description = "Set this repo's ECS_TASKS_SECURITY_GROUP_ID variable to this, for Phase 6's deploy.yml's `aws ecs run-task --network-configuration` (the migrate task runs with the same network wiring as the api/matcher services)."
+  value       = module.ecs.tasks_security_group_id
 }
 
 output "frontend_bucket_name" {
-  description = "For Phase 6's deploy.yml to `aws s3 sync` the build to."
+  description = "Set this repo's FRONTEND_BUCKET_NAME variable to this, for Phase 6's deploy.yml to `aws s3 sync` the build to."
   value       = module.frontend.bucket_name
 }
 
 output "frontend_distribution_id" {
-  description = "For Phase 6's deploy.yml to invalidate after every deploy."
+  description = "Set this repo's FRONTEND_DISTRIBUTION_ID variable to this, for Phase 6's deploy.yml to invalidate after every deploy."
   value       = module.frontend.distribution_id
 }
 
 output "frontend_url" {
-  description = "Reachable right after apply, even before a custom domain exists."
+  description = "Reachable right after apply, even before a custom domain exists. Set this repo's FRONTEND_URL variable to this, for Phase 6's deploy.yml's post-deploy smoke test."
   value       = "https://${module.frontend.distribution_domain_name}"
 }
 

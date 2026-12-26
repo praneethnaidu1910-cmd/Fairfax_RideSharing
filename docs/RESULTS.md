@@ -874,3 +874,126 @@ now spent (one coherent module change; the second commit this run's
 2-commit ceiling would allow wasn't safely ready as its own unit,
 since the natural next piece, Phase 6's own `ci.yml`/`deploy.yml`, is
 a bigger, separate task, not a few more lines on this one).
+
+## Phase 6: CI/CD pipeline (in progress)
+
+**2026-12-26, morning run, one commit: `.github/workflows/deploy.yml`.**
+Branched from `feat/phase-5-aws-terraform`'s tip (not merged to `main`
+yet) onto `feat/phase-6-ci-cd-pipeline`.
+
+```
+python3 -c "import yaml; yaml.safe_load(open('.github/workflows/deploy.yml'))"
+```
+
+- Parses; prints the six job names (`gate`, `build-and-push`, `migrate`,
+  `deploy-services`, `deploy-frontend`, `smoke-test`).
+
+```
+go install github.com/rhysd/actionlint/cmd/actionlint@latest
+actionlint
+```
+
+- Clean, zero findings, across every workflow in the repo (not just the
+  new file) -- installed the same way Phase 5's `terraform.yml` commit
+  already did, since actionlint isn't packaged for pip/npm.
+  `shellcheck`, which actionlint shells out to for embedded `run:`
+  blocks, still isn't installable here (`apt-get install shellcheck`
+  has no such package on this sandbox's mirror, same gap Phase 5's
+  `terraform.yml` commit hit) -- `.github/workflows/scripts/roll-ecs-service.sh`
+  only got actionlint's own non-shellcheck checks plus a manual read,
+  not a real shellcheck pass.
+
+```
+jq --arg image <new> --arg container api '
+  .containerDefinitions |= map(if .name == $container then .image = $image else . end)
+  | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy, .tags)
+' <hand-built mock `aws ecs describe-task-definition` output>
+```
+
+- Hand-built a realistic mock response (the shape AWS actually returns --
+  `taskDefinitionArn`, `revision`, `status`, `requiresAttributes`,
+  `compatibilities`, `registeredAt`, `registeredBy`, `tags`, all fields
+  `register-task-definition` rejects as input, included) and ran the
+  exact `jq` filter both `deploy.yml`'s `migrate` job and
+  `roll-ecs-service.sh` use against it. Output swaps only the named
+  container's `image` and keeps `family`/`containerDefinitions`/
+  `taskRoleArn`/`executionRoleArn`/`networkMode`/`placementConstraints`/
+  `requiresCompatibilities`/`cpu`/`memory` -- a valid
+  `register-task-definition` input shape, checked by hand against
+  AWS's own documented required/rejected fields, not assumed.
+
+```
+cd infra/terraform && terraform fmt -recursive -check -diff
+```
+
+- Clean -- the only `.tf` change this commit makes is new outputs
+  (`modules/ecs/outputs.tf`: `api_task_definition_family`,
+  `matcher_task_definition_family`, `migrate_task_definition_family`;
+  `environments/staging/outputs.tf`: those three plus
+  `ecs_tasks_security_group_id`, `ecs_api_service_name`,
+  `ecs_matcher_service_name`, wired through with descriptions naming
+  the exact repo variable each becomes), no new resources.
+
+```
+cd infra/terraform && for d in modules/ecs environments/staging; do (cd "$d" && tflint); done
+```
+
+- Clean on both.
+
+```
+cd infra/terraform && checkov -d . --framework terraform --compact --quiet
+```
+
+- **275 passed, 0 failed, 41 skipped** -- identical to Phase 5's last
+  commit's count, which is what an outputs-only change should produce
+  (no new resources, no new or removed checks).
+
+```
+cd infra/terraform/modules/ecs && terraform init -backend=false
+cd infra/terraform/environments/staging && terraform init -backend=false
+```
+
+- **Not run for real, and why:** same `registry.terraform.io` wall
+  every commit in this repo's Terraform work has hit -- re-confirmed by
+  trying it again this run, not assumed. `environments/staging`'s init
+  did resolve every local module source before hitting that wall, which
+  rules out a broken reference in the new output wiring.
+
+```
+service postgresql start   # sandbox came up with no fairfax_app role/databases
+cd backend && pytest -q
+cd backend && ruff check .
+```
+
+- **252 passed, 0 failed; `ruff` clean.** Unchanged from Phase 5 --
+  `git diff origin/feat/phase-5-aws-terraform -- backend/` is empty, so
+  this commit touches no backend code; re-ran anyway to be sure the new
+  sandbox's fresh Postgres didn't hide anything.
+
+```
+git diff origin/feat/phase-5-aws-terraform -- frontend/
+```
+
+- Empty -- this commit touches no frontend code, so the frontend suite
+  (lint/typecheck/Vitest/build) wasn't re-run, same "nothing changed,
+  nothing to re-verify" reasoning every prior infra-only commit in this
+  project has used. Last verified clean on Phase 5's `alb` commit.
+
+**Not run here, and who has to run it:** the workflow itself. There's
+no AWS account to assume `AWS_DEPLOY_ROLE_ARN` against, and this
+sandbox's Docker has a client binary but no running daemon
+(`docker info` shows no `Server:` section; confirmed by running
+`docker ps` and getting "no such file or directory" on the daemon
+socket, not assumed), so even the `docker build` steps are untested
+beyond the Dockerfiles themselves already being exercised by
+`docker.yml`/`k8s.yml`. The first real test of this workflow is a real
+push to `main` once TASKS.md #92's "Needs you" list is done -- that's
+mine to watch, not something a sandbox run can simulate.
+
+**What's genuinely not done yet:** a dedicated `ci.yml` (most of what
+BUILD_PLAN.md's bullet describes already exists across `backend.yml`/
+`frontend.yml`/`docker.yml` from earlier phases -- the real gap is
+Playwright's full suite, including the two-browser-context WebSocket
+specs, against `docker-compose.yml`, not yet run anywhere except
+`k8s.yml`'s one-spec subset against `kind`), Dependabot, and the
+branch-protection docs. See TASKS.md #92 for the rest.

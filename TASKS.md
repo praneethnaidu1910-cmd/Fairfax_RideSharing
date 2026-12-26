@@ -444,6 +444,109 @@ Kubernetes, AWS, and a deploy pipeline.
   linked in `docs/RESULTS.md`.
 - Needs you: create the GitHub Environment with my approval, add the AWS
   role, and turn on branch protection.
+- **Morning run, 2026-12-26, one commit:** `.github/workflows/deploy.yml` --
+  BUILD_PLAN.md's Phase 6 `deploy.yml` bullets, in order: build
+  `api`/`matcher` (one shared image, same as `docker-compose.yml`'s own
+  `api`/`matcher` services -- just a different command, so one `docker
+  build` pushed under both ECR repo names instead of building twice) and
+  `web`, every tag the git SHA (`modules/ecr`'s repositories are
+  IMMUTABLE, so re-pushing `latest` on every deploy was never an
+  option); register the `migrate` task definition with the new image
+  and `run-task` it, waiting on `tasks-stopped` and failing the job if
+  its container's exit code isn't 0 (so a bad migration never reaches
+  `api`/`matcher`); register and roll `api` and `matcher` (one shared
+  `.github/workflows/scripts/roll-ecs-service.sh`, since both are the
+  "describe, swap the image, register, update-service, wait
+  services-stable" pattern with only the family/service/container name
+  different) -- `modules/ecs`'s own deployment circuit breaker +
+  rollback is what actually undoes a bad deploy if the new tasks never
+  reach steady state, this script's job is just to kick it off and
+  watch; `npm run build` the frontend, `aws s3 sync --delete` it to the
+  frontend bucket, invalidate CloudFront; smoke-test both the ALB
+  `/healthz` and the CloudFront URL. Every job but the no-op `gate`
+  job needs the `production` GitHub Environment (manual approval -- see
+  "Needs you" below) and is gated the same way `terraform.yml`'s `plan`
+  job already is: a `gate` job checks that `AWS_DEPLOY_ROLE_ARN` and
+  ten repo variables are all set, and the rest of the workflow is
+  skipped with an `::notice::` on every push to `main` until they are,
+  so this doesn't turn the default branch red the day it merges just
+  because the AWS account doesn't exist yet.
+  Needed four new outputs `modules/ecs` didn't have yet
+  (`api_task_definition_family`, `matcher_task_definition_family`,
+  `migrate_task_definition_family`, already had
+  `migrate_task_definition_arn` but not the other two families) plus
+  `tasks_security_group_id` wasn't wired up to `environments/staging/`
+  at all -- added all of those (outputs only, no resource changes) and
+  wired them into `environments/staging/outputs.tf` with descriptions
+  naming the exact repo variable each one becomes, same pattern
+  `github_actions_deploy_role_arn`'s own output already used. Hand-built
+  a fake `aws ecs describe-task-definition` response and ran the
+  `jq` transform both scripts use against it to confirm it produces a
+  valid `register-task-definition` input (strips `taskDefinitionArn`/
+  `revision`/`status`/`requiresAttributes`/`compatibilities`/
+  `registeredAt`/`registeredBy`/`tags`, swaps only the named
+  container's `image`) -- checked by hand, not assumed. Validated the
+  whole workflow two ways: `python3 -c "import yaml; yaml.safe_load(...)"`
+  (parses) and `actionlint` v1.7.12, built from source via `go install`
+  same as Phase 5's `terraform.yml` commit did (clean, zero findings on
+  this file and on every other workflow in the repo) -- `shellcheck`
+  still isn't installable here (same `apt-get install shellcheck` gap
+  Phase 5 already hit), so `roll-ecs-service.sh` only got actionlint's
+  own checks plus a manual read, not a real shellcheck pass. Can't
+  actually run this workflow here -- no AWS account, and this sandbox's
+  Docker has a client but no running daemon (`docker info` shows no
+  `Server:` section; confirmed by trying `docker ps`, not assumed), so
+  the image builds themselves are untested beyond the Dockerfiles
+  already being used by the existing `docker.yml`/`k8s.yml` workflows.
+  `terraform fmt -recursive -check -diff`: clean. `tflint` on
+  `modules/ecs` and `environments/staging`: clean. `checkov -d
+  infra/terraform`: **275 passed, 0 failed, 41 skipped**, unchanged from
+  Phase 5's last commit -- this one only adds outputs, no new resources.
+  `terraform init -backend=false` on both directories still hits the
+  same `registry.terraform.io` wall as every earlier commit in this
+  repo (re-confirmed, not assumed); module resolution itself still
+  succeeds first, which rules out a reference mistake in the new
+  outputs. Backend (252 tests, clean `ruff`) and frontend (33 Vitest
+  tests, lint/typecheck/build) both unchanged -- created a fresh
+  `fairfax_app` role/databases by hand first since this sandbox came up
+  with neither, same as every Phase 5 run; `git diff backend/
+  frontend/` both empty either way. Updated `infra/terraform/README.md`
+  and `docs/ARCHITECTURE.md` to describe `deploy.yml` instead of calling
+  it not-yet-written. Full detail in `docs/RESULTS.md`'s Phase 6 entry.
+  Morning run's 2-commit cap allowed one more, but `ci.yml` (see below)
+  and Dependabot/branch-protection docs are each their own coherent
+  piece better left for their own commit.
+  Still not written: a dedicated `ci.yml`. Looking at BUILD_PLAN.md's
+  bullet again, most of what it describes already exists, just spread
+  across three workflows from earlier phases instead of one new file:
+  `backend.yml` (lint, tests, coverage), `frontend.yml` (lint,
+  typecheck, tests, build), `docker.yml` (image builds + Trivy scans).
+  The one real gap is "Playwright against Docker Compose" -- `k8s.yml`
+  already runs one Playwright spec against a `kind` cluster, but
+  nothing yet runs the full suite (including `match-and-reveal.spec.ts`/
+  `cancel.spec.ts`, the two-browser-context WebSocket specs) against the
+  actual `docker-compose.yml` stack this project ships for local/VM use.
+  That's the next piece, not a brand-new `ci.yml` that duplicates
+  `backend.yml`/`frontend.yml`/`docker.yml`. Also still not done:
+  Dependabot and the branch-protection docs. No decision needed from
+  you yet on any of this.
+  - **Needs you:** approve the `production` GitHub Environment the
+    first time `deploy.yml` runs (or set it up with required reviewers
+    first). Create this repo's `AWS_DEPLOY_ROLE_ARN` secret from
+    `environments/staging`'s `github_actions_deploy_role_arn` output.
+    Create these repo variables from that same `terraform output`, once
+    a real `apply` exists (every description below is in
+    `environments/staging/outputs.tf` itself, next to each value):
+    `ECS_CLUSTER_NAME`, `ECS_API_SERVICE_NAME`, `ECS_MATCHER_SERVICE_NAME`,
+    `ECS_API_TASK_FAMILY`, `ECS_MATCHER_TASK_FAMILY`,
+    `ECS_MIGRATE_TASK_FAMILY`, `ECS_TASKS_SECURITY_GROUP_ID`,
+    `PUBLIC_SUBNET_IDS` (comma-separated, no spaces),
+    `FRONTEND_BUCKET_NAME`, `FRONTEND_DISTRIBUTION_ID`, and optionally
+    `ALB_DNS_NAME`/`FRONTEND_URL` (the smoke-test steps just skip
+    themselves if either is unset). Everything already listed under
+    task 91 (AWS account, MFA, billing alarm, bootstrap, first `apply`,
+    certificate/domain, budget amount) still applies -- `deploy.yml`
+    needs the same real AWS account task 91 does.
 
 ### 93. Phase 7: production hardening and a load test
 - Do the Phase 7 section of `docs/BUILD_PLAN.md` (settings, JSON logs,

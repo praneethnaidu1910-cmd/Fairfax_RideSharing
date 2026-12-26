@@ -1,0 +1,253 @@
+name: deploy
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Only one deploy to staging at a time, and never cancel one that's
+# already rolling -- a cancelled mid-flight deploy could leave ECS
+# mid-rollout with no workflow left watching it.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+
+jobs:
+  # Gated on the AWS account and its ECS/S3/CloudFront resources actually
+  # existing: TASKS.md #92's "Needs you" list (the AWS account, the first
+  # terraform apply, the AWS_DEPLOY_ROLE_ARN secret and the repo variables
+  # below) is all manual, so there's nothing to deploy onto until it's
+  # done. Until then this workflow no-ops on every push to main instead of
+  # turning the default branch red for something no automated run can fix.
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.gate.outputs.ready }}
+    steps:
+      - name: Check whether the AWS deploy target is set up yet
+        id: gate
+        run: |
+          if [ -n "${{ secrets.AWS_DEPLOY_ROLE_ARN }}" ] \
+            && [ -n "${{ vars.ECS_CLUSTER_NAME }}" ] \
+            && [ -n "${{ vars.ECS_API_SERVICE_NAME }}" ] \
+            && [ -n "${{ vars.ECS_MATCHER_SERVICE_NAME }}" ] \
+            && [ -n "${{ vars.ECS_API_TASK_FAMILY }}" ] \
+            && [ -n "${{ vars.ECS_MATCHER_TASK_FAMILY }}" ] \
+            && [ -n "${{ vars.ECS_MIGRATE_TASK_FAMILY }}" ] \
+            && [ -n "${{ vars.ECS_TASKS_SECURITY_GROUP_ID }}" ] \
+            && [ -n "${{ vars.PUBLIC_SUBNET_IDS }}" ] \
+            && [ -n "${{ vars.FRONTEND_BUCKET_NAME }}" ] \
+            && [ -n "${{ vars.FRONTEND_DISTRIBUTION_ID }}" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Not set up yet
+        if: steps.gate.outputs.ready != 'true'
+        run: echo "::notice::Skipping deploy -- AWS_DEPLOY_ROLE_ARN secret and/or the ECS_*/FRONTEND_*/PUBLIC_SUBNET_IDS repo variables aren't set yet. See TASKS.md #92's 'Needs you' list."
+
+  # Builds api/matcher (one shared image, two ECR repos -- same as
+  # docker-compose.yml's own api/matcher services) and web, tags every
+  # one with the commit SHA (modules/ecr's repositories are IMMUTABLE,
+  # so re-pushing "latest" isn't an option), and pushes all three.
+  build-and-push:
+    needs: gate
+    if: needs.gate.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      api-image: ${{ steps.images.outputs.api-image }}
+      web-image: ${{ steps.images.outputs.web-image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC, no long-lived keys)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push images
+        id: images
+        env:
+          REGISTRY: ${{ steps.ecr-login.outputs.registry }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          # api and matcher are the same image (backend/Dockerfile) --
+          # docker-compose.yml's own api/matcher services already share
+          # it, just with a different command -- so build it once and
+          # push it under both ECR repo names instead of building twice.
+          docker build -t "backend:$SHA" backend
+          docker tag "backend:$SHA" "$REGISTRY/api:$SHA"
+          docker tag "backend:$SHA" "$REGISTRY/matcher:$SHA"
+          docker push "$REGISTRY/api:$SHA"
+          docker push "$REGISTRY/matcher:$SHA"
+
+          docker build -t "$REGISTRY/web:$SHA" frontend
+          docker push "$REGISTRY/web:$SHA"
+
+          echo "api-image=$REGISTRY/api:$SHA" >> "$GITHUB_OUTPUT"
+          echo "web-image=$REGISTRY/web:$SHA" >> "$GITHUB_OUTPUT"
+
+  # Runs the migration once, before either service sees the new image --
+  # same "migrate, then roll" order k8s/base/migration-job.yaml and
+  # docker-compose.yml's own `migrate`/`depends_on: service_completed_successfully`
+  # wiring already use, just scripted here instead of enforced by the
+  # orchestrator, since a one-off ECS task isn't a Job/Deployment the way
+  # Kubernetes has one.
+  migrate:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Configure AWS credentials (OIDC, no long-lived keys)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Register the migrate task definition with the new image
+        id: register
+        env:
+          FAMILY: ${{ vars.ECS_MIGRATE_TASK_FAMILY }}
+          IMAGE: ${{ needs.build-and-push.outputs.api-image }}
+        run: |
+          set -euo pipefail
+          aws ecs describe-task-definition --task-definition "$FAMILY" --query 'taskDefinition' \
+            | jq --arg image "$IMAGE" \
+                '.containerDefinitions |= map(if .name == "migrate" then .image = $image else . end)
+                 | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy, .tags)' \
+            > /tmp/migrate-taskdef.json
+          arn=$(aws ecs register-task-definition --cli-input-json file:///tmp/migrate-taskdef.json --query 'taskDefinition.taskDefinitionArn' --output text)
+          echo "arn=$arn" >> "$GITHUB_OUTPUT"
+
+      - name: Run the migration and wait for it to stop
+        id: run
+        env:
+          CLUSTER: ${{ vars.ECS_CLUSTER_NAME }}
+          SUBNETS: ${{ vars.PUBLIC_SUBNET_IDS }}
+          SECURITY_GROUP: ${{ vars.ECS_TASKS_SECURITY_GROUP_ID }}
+          TASKDEF_ARN: ${{ steps.register.outputs.arn }}
+        run: |
+          set -euo pipefail
+          task_arn=$(aws ecs run-task \
+            --cluster "$CLUSTER" \
+            --task-definition "$TASKDEF_ARN" \
+            --launch-type FARGATE \
+            --network-configuration "awsvpcConfiguration={subnets=[$SUBNETS],securityGroups=[$SECURITY_GROUP],assignPublicIp=ENABLED}" \
+            --query 'tasks[0].taskArn' --output text)
+          echo "Waiting for migrate task $task_arn to stop..."
+          aws ecs wait tasks-stopped --cluster "$CLUSTER" --tasks "$task_arn"
+          exit_code=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$task_arn" \
+            --query 'tasks[0].containers[0].exitCode' --output text)
+          echo "migrate container exit code: $exit_code"
+          if [ "$exit_code" != "0" ]; then
+            echo "::error::Migration task failed (exit code $exit_code) -- not rolling api/matcher onto the new image."
+            exit 1
+          fi
+
+  # Rolls api and matcher onto the new image, one `register` + `update-service`
+  # per service -- the ECS deployment circuit breaker (modules/ecs's own
+  # `deployment_circuit_breaker` block, same as k8s/base's own rollout
+  # story) rolls each service back on its own if the new tasks never
+  # reach steady state, so this step's only job is to ask for the new
+  # revision and then watch it settle.
+  deploy-services:
+    needs: [build-and-push, migrate]
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Configure AWS credentials (OIDC, no long-lived keys)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Roll api
+        env:
+          CLUSTER: ${{ vars.ECS_CLUSTER_NAME }}
+          SERVICE: ${{ vars.ECS_API_SERVICE_NAME }}
+          FAMILY: ${{ vars.ECS_API_TASK_FAMILY }}
+          CONTAINER: api
+          IMAGE: ${{ needs.build-and-push.outputs.api-image }}
+        run: .github/workflows/scripts/roll-ecs-service.sh
+
+      - name: Roll matcher
+        env:
+          CLUSTER: ${{ vars.ECS_CLUSTER_NAME }}
+          SERVICE: ${{ vars.ECS_MATCHER_SERVICE_NAME }}
+          FAMILY: ${{ vars.ECS_MATCHER_TASK_FAMILY }}
+          CONTAINER: matcher
+          IMAGE: ${{ needs.build-and-push.outputs.api-image }}
+        run: .github/workflows/scripts/roll-ecs-service.sh
+
+  deploy-frontend:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build the frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Configure AWS credentials (OIDC, no long-lived keys)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Upload the build to S3
+        env:
+          BUCKET: ${{ vars.FRONTEND_BUCKET_NAME }}
+        run: aws s3 sync frontend/dist "s3://$BUCKET" --delete
+
+      - name: Invalidate CloudFront
+        env:
+          DISTRIBUTION_ID: ${{ vars.FRONTEND_DISTRIBUTION_ID }}
+        run: aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/*"
+
+  smoke-test:
+    needs: [deploy-services, deploy-frontend]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Smoke-test the API through the ALB
+        if: vars.ALB_DNS_NAME != ''
+        run: curl -sSf "http://${{ vars.ALB_DNS_NAME }}/healthz"
+
+      - name: Smoke-test the frontend through CloudFront
+        if: vars.FRONTEND_URL != ''
+        run: curl -sSf "${{ vars.FRONTEND_URL }}/" -o /dev/null

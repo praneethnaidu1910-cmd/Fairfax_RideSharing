@@ -355,11 +355,10 @@ modules are wired into `infra/terraform/environments/staging/`:
 PR-only `plan` job (assumes `modules/iam`'s `github_actions_plan` role
 over OIDC, posts the plan as an updated-in-place PR comment) that
 deliberately no-ops until the AWS account exists and its secrets/
-variables are set. Still to come (not yet written): `deploy.yml`
-itself -- `modules/iam`'s `github_actions_deploy` role it will assume
-is already written, but the workflow file is Phase 6's own scope, not
-this phase's. This phase's actual acceptance criterion ("the plan is
-clean in CI") still needs a real green run on an actual PR against a
-real AWS account, which needs me.
+variables are set. This phase's actual acceptance criterion ("the plan
+is clean in CI") still needs a real green run on an actual PR against a
+real AWS account, which needs me. Phase 6's `.github/workflows/deploy.yml`
+(assumes `modules/iam`'s `github_actions_deploy` role) now exists too --
+see TASKS.md #92 for what it does and what's still manual there.
 See TASKS.md #91 for exactly what's done, what's pending, and the
 hosting-option/manual steps that are mine, not a run's, to do.
