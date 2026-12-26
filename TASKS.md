@@ -574,6 +574,68 @@ Kubernetes, AWS, and a deploy pipeline.
   Docker-Compose gap the first commit's note above already describes.
   That's the natural next piece for a future run. No decision needed
   from you yet.
+- **Evening run, 2026-12-26, one commit:** closed the Playwright-against-
+  Docker-Compose gap -- `.github/workflows/compose-e2e.yml`, a new job
+  that builds the real `docker-compose.yml` stack and runs the **full**
+  Playwright suite against it, both viewport projects
+  (`mobile-360`/`desktop-1280`), not `k8s.yml`'s one-spec subset through
+  the kind cluster: `match-and-reveal.spec.ts` and `cancel.spec.ts` (the
+  two-browser-context races over the live `/matches` WebSocket) finally
+  get a real pass against the actual stack this project ships for
+  local/VM use. Kept it as its own workflow rather than a new `ci.yml`
+  that would just duplicate `backend.yml`/`frontend.yml`/`docker.yml` --
+  same reasoning the morning run's note above already landed on; BUILD_PLAN.md's
+  `ci.yml` bullet describes a set of checks, not literally one file, and
+  this repo already spreads that set across workflows named for what
+  each one does.
+  Waits on two conditions explicitly (`docker compose ps migrate`'s exit
+  code, then a `curl` retry loop against the `web` service), the same
+  "migrate, then check the app answers" sequencing `k8s.yml` already
+  scripts with `kubectl wait` -- deliberately not `docker compose up
+  --wait`, since this sandbox has no Docker daemon to confirm that flag
+  actually treats a one-shot container that exits 0 (not "running") as
+  healthy rather than failing the wait, and guessing at that felt worse
+  than writing the two explicit checks. Playwright's `PLAYWRIGHT_BASE_URL`
+  points at the compose `web` service on a plain `WEB_PORT=8080` (not
+  `.env.example`'s default 80, a privileged port); `playwright.config.ts`
+  itself didn't need any change -- same trick `k8s.yml` already relies on,
+  where the unused `webServer` dev-server command binds its own default
+  port (5173) while the actual tests run against `PLAYWRIGHT_BASE_URL`.
+  Verified what this sandbox can verify: `python3 -c "import yaml;
+  yaml.safe_load(...)"` parses the new file; `actionlint` v1.7.12 (built
+  from source via `go install`, same as every earlier CI commit) is
+  clean across every workflow in the repo, this one included; and
+  `docker compose config --quiet` on the untouched `docker-compose.yml`
+  exits 0 without needing a running daemon, which is a real check of the
+  compose file itself, not a guess. Couldn't go further than that --
+  `docker info` still shows no `Server:` section here (client only, no
+  daemon), same gap every earlier Phase 5/6 commit already hit, so the
+  actual build-up-wait-Playwright-teardown sequence is untested beyond
+  that config check and a careful hand-read; `shellcheck` is still not
+  installable here either (`apt-get install shellcheck` still has no
+  such package on this mirror -- tried again this run, not assumed), so
+  the embedded `run:` blocks only got actionlint's own checks plus a
+  manual read, same as `roll-ecs-service.sh`. Also updated README's
+  "CI/CD and branch protection" section: added `compose-e2e` to the list
+  of what every push/PR runs and `compose-e2e / playwright` to the
+  required-status-checks list.
+  No `.tf`, backend, or frontend source touched -- confirmed by `git diff
+  --stat` showing only the new workflow file and `README.md` -- so
+  backend/frontend suites weren't re-run; nothing here could have
+  changed their result.
+  Evening run's 1-commit cap is now spent.
+  Still not written: a dedicated `ci.yml` doesn't exist and, per the
+  reasoning above, isn't planned to -- the actual gap it would have
+  closed is closed now. What's left in this task is everything
+  `deploy.yml`'s own "Needs you" list already names (the AWS account,
+  the `production` Environment approval, the deploy role secret, the
+  repo variables) plus, new from this commit: once branch protection is
+  turned on, `compose-e2e / playwright` needs to be one of the required
+  checks (listed in README's branch-protection section above) -- and
+  whoever reviews the first PR against this branch should watch this
+  job actually go green on a real GitHub-hosted runner, since that's the
+  one thing about it this sandbox could not confirm. No decision needed
+  from you otherwise.
 
 ### 93. Phase 7: production hardening and a load test
 - Do the Phase 7 section of `docs/BUILD_PLAN.md` (settings, JSON logs,

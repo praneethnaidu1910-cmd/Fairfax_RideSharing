@@ -1037,3 +1037,73 @@ up to date, and block force-pushes and branch deletion.
 **Still genuinely not done:** a dedicated `ci.yml` -- the Playwright-
 against-Docker-Compose gap this run's first commit already identified.
 Morning run's 2-commit cap is now spent. See TASKS.md #92 for the rest.
+
+**Evening run, 2026-12-26, one commit: `.github/workflows/compose-e2e.yml`.**
+Closes the Playwright-against-Docker-Compose gap named above -- kept as
+its own workflow rather than a new `ci.yml`, same reasoning as the
+morning run's notes.
+
+```
+python3 -c "import yaml; yaml.safe_load(open('.github/workflows/compose-e2e.yml'))"
+```
+
+- Parses.
+
+```
+go install github.com/rhysd/actionlint/cmd/actionlint@latest
+actionlint
+```
+
+- Clean, zero findings, across every workflow in the repo including the
+  new file. `shellcheck` still isn't installable here -- tried
+  `apt-get install shellcheck` again this run (not assumed): "E: Unable
+  to locate package shellcheck", same as every earlier Phase 5/6 commit.
+  The two `run:` blocks that poll `docker compose ps`/`curl` only got
+  actionlint's own non-shellcheck checks plus a manual read.
+
+```
+cd /home/user/Fairfax_RideSharing && docker compose config --quiet; echo "exit: $?"
+```
+
+- **exit: 0.** This validates the real, untouched `docker-compose.yml`
+  itself (the file the new workflow builds) without needing a running
+  daemon -- a real check, not a guess.
+
+```
+docker info
+docker compose ps --format '{{.Service}} {{.State}} {{.ExitCode}}' migrate
+```
+
+- `docker info` still shows no `Server:` section (client binary, no
+  daemon), same gap Phase 6's `deploy.yml` commit already hit, so the
+  actual `docker compose up --build -d`, the migrate-then-web wait
+  loop, and the Playwright run against the compose stack are untested
+  beyond the config check above and a careful hand-read of the workflow.
+  The `docker compose ps` call above failed only on the daemon
+  connection, not on argument parsing, which at least confirms the
+  `--format ... migrate` invocation the wait loop uses is syntactically
+  accepted by this Compose version (v5.8.1).
+
+```
+git diff origin/feat/phase-6-ci-cd-pipeline -- backend/ frontend/
+```
+
+- Empty -- this commit touches neither, so backend (last verified 252
+  passed, clean `ruff`) and frontend (last verified 33 Vitest tests,
+  clean lint/typecheck/build) weren't re-run; nothing here could have
+  changed their result.
+
+**Not run here, and who has to run it:** the workflow itself, for the
+same Docker-daemon reason as `deploy.yml` above. The first real test is
+a real PR against this branch on a GitHub-hosted runner -- that's mine
+to watch, not something this sandbox can simulate.
+
+Also updated README's "CI/CD and branch protection" section: added
+`compose-e2e` to the per-push/PR list and `compose-e2e / playwright` to
+the required-status-checks list.
+
+**What's genuinely left in this task:** everything `deploy.yml`'s own
+"Needs you" list already named (AWS account, `production` Environment
+approval, deploy-role secret, repo variables), plus watching
+`compose-e2e / playwright` go green on the first real PR and then
+turning on branch protection with it included. See TASKS.md #92.
