@@ -547,6 +547,33 @@ Kubernetes, AWS, and a deploy pipeline.
     task 91 (AWS account, MFA, billing alarm, bootstrap, first `apply`,
     certificate/domain, budget amount) still applies -- `deploy.yml`
     needs the same real AWS account task 91 does.
+- **Same morning run, second commit:** `.github/dependabot.yml` (one
+  entry each for `pip` (`/backend`), `npm` (`/frontend`),
+  `github-actions` (`/`), and `terraform` for every one of the ten
+  directories `terraform.yml`'s own `$TF_DIRS` already lists --
+  Dependabot's `terraform` ecosystem only looks at the one directory
+  it's given, not subdirectories, same reason that workflow doesn't
+  use a single glob either). Also documented the branch-protection
+  settings BUILD_PLAN.md's Phase 6 bullet asks for, in a new "CI/CD and
+  branch protection" section in the root `README.md`: require a PR
+  before merging `main`, require `backend`/`frontend`/`docker`/`k8s`/
+  `terraform`'s own `checks` job (not `plan`, which is PR-only and
+  conditional, or `deploy`, which only runs after a merge and so can't
+  gate one), require branches up to date, and block force-pushes and
+  branch deletion. Validated `.github/dependabot.yml` with `python3 -c
+  "import yaml; yaml.safe_load(...)"` (parses, 13 `updates` entries) --
+  couldn't validate it any further than that; Dependabot itself only
+  runs on GitHub's own schedule against the real repo, so whether it
+  actually finds something to update for each ecosystem is only
+  checkable once this is merged, same as `terraform.yml`'s `plan` job.
+  No `.tf`, backend, or frontend files touched, so no infra tooling or
+  test suite needed re-running -- confirmed by `git diff --stat` showing
+  only `.github/dependabot.yml` and `README.md`. Morning run's 2-commit
+  cap is now spent.
+  Still not written: a dedicated `ci.yml` -- same Playwright-against-
+  Docker-Compose gap the first commit's note above already describes.
+  That's the natural next piece for a future run. No decision needed
+  from you yet.
 
 ### 93. Phase 7: production hardening and a load test
 - Do the Phase 7 section of `docs/BUILD_PLAN.md` (settings, JSON logs,

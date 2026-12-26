@@ -997,3 +997,43 @@ Playwright's full suite, including the two-browser-context WebSocket
 specs, against `docker-compose.yml`, not yet run anywhere except
 `k8s.yml`'s one-spec subset against `kind`), Dependabot, and the
 branch-protection docs. See TASKS.md #92 for the rest.
+
+**Same morning run, second commit: `.github/dependabot.yml` and
+branch-protection docs.**
+
+```
+python3 -c "import yaml; d = yaml.safe_load(open('.github/dependabot.yml')); print(len(d['updates']))"
+```
+
+- Parses; 13 `updates` entries (`pip`/`backend`, `npm`/`frontend`,
+  `github-actions`/root, and one `terraform` entry per directory in
+  `terraform.yml`'s own `$TF_DIRS` list -- Dependabot's `terraform`
+  ecosystem only scans the one directory it's given, not
+  subdirectories).
+
+- Can't validate any further than that from this sandbox: Dependabot
+  itself runs on GitHub's own schedule against the real repository, so
+  whether each ecosystem entry actually finds an update is only
+  checkable once this is merged -- same limitation `terraform.yml`'s
+  `plan` job already has (needs you to watch the first real run).
+
+```
+git diff --stat 795fd6c
+```
+
+- Only `.github/dependabot.yml` and `README.md` changed -- no `.tf`,
+  backend, or frontend files touched, so no test suite or infra tooling
+  needed re-running this commit.
+
+Documented the branch-protection settings BUILD_PLAN.md's Phase 6
+bullet asks for in a new "CI/CD and branch protection" section in the
+root `README.md`, rather than inventing a new doc file for it: require
+a PR before merging into `main`, require the `backend`/`frontend`/
+`docker`/`k8s`/`terraform` workflows' own test/scan/`checks` jobs (not
+`terraform`'s PR-only, conditional `plan` job, and not `deploy`, which
+only runs after a merge and so can't gate one), require branches to be
+up to date, and block force-pushes and branch deletion.
+
+**Still genuinely not done:** a dedicated `ci.yml` -- the Playwright-
+against-Docker-Compose gap this run's first commit already identified.
+Morning run's 2-commit cap is now spent. See TASKS.md #92 for the rest.

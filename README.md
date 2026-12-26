@@ -359,3 +359,35 @@ export ALLOWED_ORIGINS="https://your-frontend-domain.example"
 nothing in `app/main.py` turns it on, so there's no production/dev config
 split to get wrong here -- noting it since task 18 asked for this to be a
 documented, deliberate choice rather than an unexamined default.
+
+## CI/CD and branch protection
+
+Every push/PR runs `backend` (lint, tests, coverage, a `gitleaks` scan),
+`frontend` (lint, typecheck, tests, build), `docker` (image builds +
+Trivy scans on `backend`/`frontend`), `k8s` (a `kind` cluster + a
+Playwright subset through its Ingress) and `terraform` (`fmt`/`validate`/
+`tflint`/`checkov`, plus a PR-only plan comment) -- see
+`.github/workflows/`. `.github/workflows/deploy.yml` runs on every push
+to `main`: it builds and pushes images, runs the database migration,
+rolls `api`/`matcher` on ECS, uploads the frontend to S3, invalidates
+CloudFront, and smoke-tests the result; it no-ops with a `::notice::`
+until the AWS account and its repo secret/variables exist (TASKS.md
+#92's "Needs you"). `.github/dependabot.yml` keeps `pip`, `npm`,
+`github-actions` and every `terraform` directory's dependencies on a
+weekly update schedule.
+
+**Branch protection (do by hand, in GitHub's Settings -> Branches, for
+`main`) -- not something an automated run can turn on for itself:**
+
+- Require a pull request before merging (no direct pushes to `main`).
+- Require these status checks to pass before merging: `backend / test`,
+  `backend / gitleaks`, `frontend / test`, both of `docker`'s
+  `build-and-scan` matrix checks (one per image, `backend` and
+  `frontend`), `k8s / kind`, and `terraform / checks`. GitHub's branch
+  protection UI lists the exact check names to pick from once each
+  workflow has run at least once -- pick the `test`/`checks`/`kind`/
+  `build-and-scan` jobs, not `terraform / plan` (PR-only, and only when
+  `infra/terraform/**` changed) or `deploy` (runs after a merge, so it
+  can't gate one).
+- Require branches to be up to date before merging.
+- Do not allow force pushes, and do not allow deletion of `main`.
