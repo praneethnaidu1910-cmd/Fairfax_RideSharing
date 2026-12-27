@@ -643,6 +643,60 @@ Kubernetes, AWS, and a deploy pipeline.
   a k6 or Locust load test, `docs/RUNBOOK.md`).
 - **Acceptance**: the load-test numbers are in `docs/RESULTS.md` and no
   endpoint returns 5xx at the tested load.
+- **Decision I'm flagging, not guessing at:** I started this phase's own
+  branch (`feat/phase-7-production-hardening`, off
+  `feat/phase-6-ci-cd-pipeline`'s tip) even though tasks 91 and 92 are
+  still in "Up next," not "Done." Both are code-complete -- every
+  remaining line under them is a "Needs you" item (an AWS account, PR
+  review, watching a real CI/CD run) that only I can do, not something
+  an automated run can push further by writing more code. Rather than
+  make a third run in a row add nothing because the top of the backlog
+  is blocked on me, I moved to the next unblocked piece, per this run's
+  own instructions ("leave a note... then move to the next unblocked
+  piece if your budget allows"). If this isn't the sequencing I want --
+  e.g. I'd rather automated runs sit idle until I've opened and merged
+  the Phase 5/6 PRs -- say so and I'll go back to strictly one phase
+  branch at a time. Nothing about this phase's actual Terraform/k8s/CI
+  work depends on 91/92 being merged first; it builds on their tip the
+  same way every earlier phase already branches from its unmerged
+  predecessor's tip.
+- **Morning run, 2026-12-27, one commit:** split `backend/app/main.py`'s
+  single DB-aware `/healthz` into a DB-free `/healthz` (liveness) and a
+  new DB-aware `/readyz` (readiness) -- exactly the gap
+  `k8s/base/api-deployment.yaml`'s own comment already flagged as
+  deferred to this phase. Retargeted every caller that actually wanted
+  readiness semantics at `/readyz`: that manifest's `readinessProbe`
+  (`livenessProbe` stays on `/healthz`), `docker-compose.yml`'s `api`
+  healthcheck (what `web`'s `depends_on: condition: service_healthy`
+  waits on), `infra/terraform/modules/alb/variables.tf`'s
+  `health_check_path` default (the ALB target group's own health check,
+  which decides whether traffic actually gets routed to a task), and
+  `.github/workflows/deploy.yml`'s post-deploy smoke test. Updated two
+  plain descriptions (`modules/ecs/variables.tf`,
+  `environments/staging/outputs.tf`) that only named `/healthz` in
+  prose, no resource change. Updated `README.md`'s API list and "Health
+  check" section. Backend: 253 passed (was 252), clean `ruff`. Terraform:
+  `fmt`/`tflint` clean across all ten directories; `checkov`: 275
+  passed, 0 failed, 41 skipped, unchanged from Phase 6's last commit
+  (no new resource here). `terraform init -backend=false` still blocked
+  by `registry.terraform.io` not being on this sandbox's allow-list,
+  same as every earlier Phase 5/6 commit -- module resolution itself
+  still succeeds first. `actionlint` clean on every workflow.
+  `docker compose config --quiet` exits 0 on the edited
+  `docker-compose.yml`. Frontend untouched (`git diff --stat --
+  frontend/` empty), so its suite wasn't re-run. Full detail in
+  `docs/RESULTS.md`'s new Phase 7 entry. Morning run's 2-commit cap
+  allowed one more, but `pydantic-settings`/structured logging and
+  per-IP rate limiting are each their own coherent piece, better left
+  for their own commit than rushed into this one.
+  Still not written: `pydantic-settings`, structured JSON logs with a
+  request ID, per-IP rate limiting on `POST /requests`/the report
+  endpoint, security headers, a Postgres-backed geocode cache, the
+  k6/Locust load test (needs a real reachable staging URL -- blocked on
+  Phase 5/6's "Needs you" AWS steps, not something I can fix in code),
+  and `docs/RUNBOOK.md`. No decision needed from you on any of that yet;
+  per-IP rate limiting plus security headers is the natural next piece,
+  since it's self-contained and doesn't need a staging URL.
 
 ### 94. Phase 8: portfolio polish
 - Do the Phase 8 section of `docs/BUILD_PLAN.md`.

@@ -47,7 +47,8 @@ Frontend: the React app in [frontend/](frontend/) -- Post a ride, Browse,
 My request (live status and reveal), Report a problem. API: `POST
 /requests`, `GET /requests`, `GET /requests/<id>`, `GET
 /requests/<id>/mine`, `POST /requests/<id>/cancel`, `POST
-/requests/<id>/report`, `GET /geocode`, `WS /matches`, `GET /healthz`.
+/requests/<id>/report`, `GET /geocode`, `WS /matches`, `GET /healthz`,
+`GET /readyz`.
 
 ## How matching works
 
@@ -314,11 +315,15 @@ This section is the rest of it -- the part that doesn't touch an account or
 spend money, so task 13 itself is just "sign up for hosting and point it at
 this."
 
-**Health check.** `GET /healthz` actually exercises the database connection
-(`SELECT 1`), not just "is the process running" -- it returns `200
-{"status": "ok"}` when Postgres is reachable and `503
-{"status": "error", ...}` when it isn't, which is what a hosting platform's
-health check/readiness probe should poll.
+**Health checks.** `GET /healthz` is liveness only -- is the process up and
+able to answer HTTP at all; it always returns `200 {"status": "ok"}` once
+the app has started. `GET /readyz` is readiness: it exercises the database
+connection (`SELECT 1`) and returns `200 {"status": "ok"}` when Postgres is
+reachable or `503 {"status": "error", ...}` when it isn't. A hosting
+platform's load balancer / readiness probe should poll `/readyz`; its
+liveness probe (the one that restarts a container on failure) should poll
+`/healthz`, so a Postgres blip stops traffic without restarting an
+otherwise-healthy process.
 
 **Container image.** `backend/Dockerfile` builds the app and runs
 `alembic upgrade head` on every container start (a no-op once the schema's

@@ -112,7 +112,7 @@ variable "matcher_desired_count" {
 }
 
 variable "health_check_grace_period_seconds" {
-  description = "How long the api service ignores ALB health-check failures right after a task starts, so a slow cold start doesn't get killed before it's had a chance to pass /healthz."
+  description = "How long the api service ignores ALB health-check failures right after a task starts, so a slow cold start doesn't get killed before it's had a chance to pass /readyz."
   type        = number
   default     = 30
 }

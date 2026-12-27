@@ -33,7 +33,7 @@ output "rds_master_user_secret_arn" {
 }
 
 output "alb_dns_name" {
-  description = "Set this repo's ALB_DNS_NAME variable to this, for Phase 6's deploy.yml's post-deploy smoke test against the api's `/healthz`."
+  description = "Set this repo's ALB_DNS_NAME variable to this, for Phase 6's deploy.yml's post-deploy smoke test against the api's `/readyz`."
   value       = module.alb.alb_dns_name
 }
 

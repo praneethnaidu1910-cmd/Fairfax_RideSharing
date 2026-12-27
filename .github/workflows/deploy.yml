@@ -245,8 +245,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Smoke-test the API through the ALB
+        # /readyz (TASKS.md #93), not just /healthz -- this is the same
+        # check the ALB's own target group already polls to route
+        # traffic, and the one a smoke test actually wants: can the
+        # freshly-deployed api reach Postgres, not just answer HTTP.
         if: vars.ALB_DNS_NAME != ''
-        run: curl -sSf "http://${{ vars.ALB_DNS_NAME }}/healthz"
+        run: curl -sSf "http://${{ vars.ALB_DNS_NAME }}/readyz"
 
       - name: Smoke-test the frontend through CloudFront
         if: vars.FRONTEND_URL != ''

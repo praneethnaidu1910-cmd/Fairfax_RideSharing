@@ -28,9 +28,9 @@ variable "api_container_port" {
 }
 
 variable "health_check_path" {
-  description = "backend/app/main.py's /healthz, same path k8s's own readiness/liveness probes already use."
+  description = "backend/app/main.py's /readyz (TASKS.md #93) -- this target group's health check decides whether the ALB routes real traffic here, which is readiness semantics (can this task reach Postgres right now), the same reason k8s/base/api-deployment.yaml's own readinessProbe uses /readyz rather than the liveness-only /healthz."
   type        = string
-  default     = "/healthz"
+  default     = "/readyz"
 }
 
 variable "idle_timeout_seconds" {

@@ -1107,3 +1107,119 @@ the required-status-checks list.
 approval, deploy-role secret, repo variables), plus watching
 `compose-e2e / playwright` go green on the first real PR and then
 turning on branch protection with it included. See TASKS.md #92.
+
+## Phase 7: production hardening and a load test (in progress)
+
+**2026-12-27, morning run, one commit: split `/healthz` into a
+DB-free liveness check and a DB-aware `/readyz` readiness check.**
+Branched from `feat/phase-6-ci-cd-pipeline`'s tip (not merged to `main`
+yet, and task 92 itself isn't in "Done" -- see the note on that
+decision in TASKS.md #93) onto `feat/phase-7-production-hardening`.
+`backend/app/main.py`'s old `/healthz` already ran `SELECT 1` against
+Postgres -- exactly the gap `k8s/base/api-deployment.yaml`'s own
+comment and `docs/BUILD_PLAN.md`'s Phase 7 bullet both already flagged:
+a DB blip should fail readiness (stop routing traffic here) without
+restarting an otherwise-healthy process on liveness. `/healthz` is now
+liveness-only (always `200 {"status": "ok"}` once the process is up);
+the new `/readyz` carries the DB check, same response shape as the old
+`/healthz`. Updated every caller that was pointing a readiness-shaped
+check at the old `/healthz`: `k8s/base/api-deployment.yaml`'s
+`readinessProbe` (livenessProbe stays on `/healthz`), `docker-compose.yml`'s
+`api` healthcheck (what `web`'s own `depends_on: condition:
+service_healthy` waits on), `infra/terraform/modules/alb/variables.tf`'s
+`health_check_path` default (what decides whether the ALB routes real
+traffic to a task), and `.github/workflows/deploy.yml`'s post-deploy
+smoke test. Left plain comment/description updates, no behavior change,
+on `infra/terraform/modules/ecs/variables.tf` and
+`infra/terraform/environments/staging/outputs.tf`, both of which only
+named `/healthz` in prose. Updated `README.md`'s API list and "Health
+check" section to describe both routes.
+
+```
+cd backend && python3 -m pytest -q
+```
+
+- **253 passed** (up from 252 -- one new liveness test alongside the
+  renamed/retargeted readiness tests in `tests/test_health.py`).
+
+```
+cd backend && ruff check .
+```
+
+- Clean.
+
+```
+cd infra/terraform && /tmp/terraform fmt -recursive -check -diff
+```
+
+- Clean (terraform downloaded fresh from `releases.hashicorp.com`,
+  same as Phase 5's `terraform.yml` commit; `checkpoint-api.hashicorp.com`
+  isn't on this sandbox's allow-list, confirmed by trying it, but that's
+  just the version-check telemetry call, not `fmt` itself, which ran
+  fine).
+
+```
+go install github.com/terraform-linters/tflint@latest
+cd infra/terraform && for d in bootstrap environments/staging modules/alb modules/ecr modules/ecs modules/frontend modules/iam modules/network modules/observability modules/rds; do (cd "$d" && tflint); done
+```
+
+- Clean across all ten directories.
+
+```
+pip install checkov
+checkov -d infra/terraform --compact
+```
+
+- **275 passed, 0 failed, 41 skipped** -- unchanged from Phase 6's last
+  commit, since this one only edits description strings and a default
+  value, no new resource.
+
+```
+cd infra/terraform/environments/staging && /tmp/terraform init -backend=false
+```
+
+- Still blocked by `registry.terraform.io` not being on this sandbox's
+  allow-list (re-confirmed, not assumed) -- but module resolution
+  itself succeeds first (lists every module, `iam` included), which
+  rules out a broken reference in the renamed description.
+
+```
+go install github.com/rhysd/actionlint/cmd/actionlint@latest
+actionlint
+```
+
+- Clean, zero findings, across every workflow in the repo including the
+  edited `deploy.yml`.
+
+```
+docker compose config --quiet; echo "exit: $?"
+```
+
+- **exit: 0** against the edited `docker-compose.yml`.
+
+```
+git diff --stat -- frontend/
+```
+
+- Empty -- this commit doesn't touch `frontend/`, so the frontend suite
+  (last verified 33 Vitest tests, clean lint/typecheck/build, Phase
+  6's last commit) wasn't re-run; nothing here could have changed its
+  result.
+
+**Not run here, and who has to run it:** a real `kubectl` rollout
+against the changed probes, a real ALB target-group health check, and a
+real `docker compose up` of the changed healthcheck -- this sandbox has
+no `kind`/AWS account and no running Docker daemon (`docker info` shows
+no `Server:` section, same gap every earlier Phase 4/5/6 commit already
+hit). The YAML/HCL-level checks above are real, but the first live
+confirmation that `/readyz` actually gates traffic the way it's
+supposed to is on a real PR/cluster/apply -- mine to watch.
+
+**What's left in this task:** `pydantic-settings`, structured JSON logs
+with a request ID, per-IP rate limiting on `POST /requests` and the
+report endpoint, security headers, a Postgres-backed geocode cache, the
+k6/Locust load test (needs a reachable staging URL, so it's blocked on
+Phase 5/6's "Needs you" AWS steps same as everything else in those two
+tasks), and `docs/RUNBOOK.md`. See the decision note under TASKS.md #93
+on why this phase started now instead of waiting on Phase 5/6's human
+steps.

@@ -30,17 +30,14 @@ spec:
             limits:
               cpu: 500m
               memory: 256Mi
-          # backend/app/main.py's /healthz already checks the database
-          # (SELECT 1), so for now this is both probes -- a DB blip fails
-          # readiness (correct: stop routing to this Pod) but would also
-          # restart a perfectly healthy process on liveness, which isn't
-          # quite right. docs/BUILD_PLAN.md's Phase 7 splits this into a
-          # DB-free /healthz (liveness) and a DB-aware /readyz (readiness)
-          # -- not done here, since that's a backend code change and this
-          # phase is infra-only.
+          # TASKS.md #93 (BUILD_PLAN.md Phase 7) split backend/app/main.py's
+          # single DB-aware /healthz into a DB-free /healthz (liveness) and
+          # a DB-aware /readyz (readiness) -- a Postgres blip now fails
+          # readiness (correct: stop routing to this Pod) without also
+          # restarting an otherwise-healthy process on liveness.
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: 8000
             initialDelaySeconds: 5
             periodSeconds: 10

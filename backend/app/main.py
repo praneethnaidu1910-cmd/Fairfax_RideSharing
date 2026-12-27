@@ -179,14 +179,29 @@ def create_app() -> FastAPI:
     app.include_router(requests_router)
 
     @app.get("/healthz")
-    def healthz(request: Request, response: Response) -> dict[str, str]:
-        """TASKS.md #18: a hosting platform's health check needs to know
-        the app can actually reach its database, not just that the
-        process is alive -- an app that's up but can't talk to Postgres
-        is not healthy from a deploy's point of view. Reads `request.app`
-        rather than the module-level `app` global so this keeps working
-        correctly regardless of which app instance actually served the
-        request."""
+    def healthz() -> dict[str, str]:
+        """TASKS.md #93 (BUILD_PLAN.md Phase 7): liveness only -- is this
+        process up and able to answer HTTP at all. Deliberately does not
+        touch the database: k8s/base/api-deployment.yaml's own comment
+        (and ECS's health-check grace period) already flagged that a
+        DB-aware /healthz makes a bad liveness probe, because a Postgres
+        blip would restart a perfectly healthy process instead of just
+        failing readiness. That's what /readyz below is for. This route
+        always returns 200 once the app has started -- there's nothing
+        left for it to check."""
+        return {"status": "ok"}
+
+    @app.get("/readyz")
+    def readyz(request: Request, response: Response) -> dict[str, str]:
+        """TASKS.md #93: readiness -- can this instance actually serve a
+        request right now, i.e. reach Postgres. Returns `200
+        {"status": "ok"}` when reachable and `503 {"status": "error",
+        ...}` otherwise, which is what an ALB target group / k8s
+        readiness probe should poll before routing traffic here. Reads
+        `request.app` rather than the module-level `app` global so this
+        keeps working correctly regardless of which app instance
+        actually served the request -- same reasoning the old /healthz
+        docstring gave for this, now carried over."""
         try:
             with request.app.state.session_factory() as session:
                 session.execute(text("SELECT 1"))

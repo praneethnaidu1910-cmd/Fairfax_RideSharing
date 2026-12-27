@@ -71,7 +71,10 @@ services:
       matcher:
         condition: service_started
     healthcheck:
-      test: ["CMD", "python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz').status == 200 else 1)"]
+      # /readyz (TASKS.md #93), not /healthz -- `web`'s own `depends_on`
+      # below is readiness semantics (don't start serving until this
+      # instance can actually reach Postgres), not mere liveness.
+      test: ["CMD", "python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/readyz').status == 200 else 1)"]
       interval: 10s
       timeout: 3s
       retries: 5
