@@ -694,9 +694,23 @@ Kubernetes, AWS, and a deploy pipeline.
   endpoint, security headers, a Postgres-backed geocode cache, the
   k6/Locust load test (needs a real reachable staging URL -- blocked on
   Phase 5/6's "Needs you" AWS steps, not something I can fix in code),
-  and `docs/RUNBOOK.md`. No decision needed from you on any of that yet;
-  per-IP rate limiting plus security headers is the natural next piece,
-  since it's self-contained and doesn't need a staging URL.
+  and `docs/RUNBOOK.md`. Security headers and structured JSON
+  logging/`pydantic-settings` are each self-contained and ready to pick
+  up next. Per-IP rate limiting needs one more design call first, not
+  guessed at here: `api` runs 2 Fargate tasks/k8s replicas behind one
+  ALB/Ingress (Phase 4/5), so a plain in-process counter wouldn't
+  actually rate-limit anyone -- each replica would allow its own share
+  of requests past the limit, splitting a would-be abuser's traffic
+  across tasks instead of stopping it. The real options are a shared
+  store (Postgres -- already the one stateful dependency every
+  replica shares, so no new infra -- or Redis/ElastiCache, which is new
+  infra and cost `docs/BUILD_PLAN.md` never asked for) or push it up a
+  layer (AWS WAF rate-based rules on the ALB, which is real money and
+  the same WAF `modules/alb`'s own `checkov:skip` on `CKV2_AWS_28`
+  already deliberately left out for cost). Postgres-backed is my guess
+  at the right default -- fits the existing architecture, no new
+  account -- but flagging it here instead of just building it, since
+  it is a real infra/cost tradeoff, not a pure code decision.
 
 ### 94. Phase 8: portfolio polish
 - Do the Phase 8 section of `docs/BUILD_PLAN.md`.
