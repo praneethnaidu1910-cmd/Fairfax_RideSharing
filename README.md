@@ -360,6 +360,17 @@ default, same as running locally) means no CORS middleware is added at all
 export ALLOWED_ORIGINS="https://your-frontend-domain.example"
 ```
 
+**Security headers.** Every response carries a fixed set of
+browser-hardening headers: `X-Content-Type-Options: nosniff`,
+`X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control:
+no-store` (this is a JSON API with no HTML of its own to render, and its
+bodies are the same coarse-area/fuzzed-time pre-match and exact-contact
+post-match data SCOPE.md's privacy rules cover -- nothing a cache or a
+frame should hold onto), and `Strict-Transport-Security` for deployments
+that actually terminate TLS at the edge (ALB/CloudFront). Not
+configurable by env var, unlike CORS above -- there's no legitimate
+reason for any deployment of this API to turn these off.
+
 **Debug.** FastAPI's own `debug` flag already defaults to `False` and
 nothing in `app/main.py` turns it on, so there's no production/dev config
 split to get wrong here -- noting it since task 18 asked for this to be a

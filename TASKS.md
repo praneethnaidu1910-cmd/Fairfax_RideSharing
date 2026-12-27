@@ -711,6 +711,41 @@ Kubernetes, AWS, and a deploy pipeline.
   at the right default -- fits the existing architecture, no new
   account -- but flagging it here instead of just building it, since
   it is a real infra/cost tradeoff, not a pure code decision.
+- **Evening run, 2026-12-27, one commit:** added a fixed set of
+  browser-hardening response headers to every `backend/app/main.py`
+  response -- `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer`, `Cache-Control: no-store` (this API's
+  bodies are exactly SCOPE.md's coarse-area/fuzzed-time pre-match data
+  and exact-contact post-match data -- nothing a cache should be holding
+  onto), and `Strict-Transport-Security` for the real ALB/CloudFront
+  deployment (a no-op over the plain-HTTP compose/kind setups, nothing
+  there reads it). One `@app.middleware("http")` block in `create_app()`,
+  same "explicit, not a framework default" reasoning the CORS block right
+  above it already uses -- picked up the self-contained piece the morning
+  run's note already flagged as ready, leaving per-IP rate limiting on
+  its flagged design question. New `backend/tests/test_security_headers.py`
+  checks the headers land on a plain 200, a 404, and the custom 422
+  validation-error handler (three different response paths through
+  Starlette, not just the happy path). CORS's own existing coverage
+  (`tests/test_cors.py`) is unchanged and still green.
+  Backend: **256 passed** (was 253 -- 3 new tests), clean `ruff`. Created
+  a fresh `fairfax_app` role and both databases by hand first -- this
+  sandbox came up with neither, same as every prior Phase 5/6/7 run.
+  `git diff --stat -- frontend/ infra/` is empty, so neither suite nor any
+  Terraform tooling needed re-running; nothing here could have changed
+  either result. Full detail in `docs/RESULTS.md`'s Phase 7 entry.
+  Evening run's 1-commit cap is now spent.
+  Still not written: `pydantic-settings`/structured JSON logging (the
+  other self-contained piece, still ready), per-IP rate limiting (still
+  needs the design call above), the Postgres-backed geocode cache, the
+  k6/Locust load test, and `docs/RUNBOOK.md`. Also still open: the
+  frontend's own security headers (CSP in particular matters more for
+  `frontend/nginx.conf`/CloudFront than for this JSON API, which has no
+  HTML to render) -- deliberately left for its own commit rather than
+  folded into this one, since nginx's `add_header`/CloudFront's response
+  headers policy are a different mechanism than this middleware and
+  deserve their own look rather than a rushed copy-paste. No decision
+  needed from you on this piece.
 
 ### 94. Phase 8: portfolio polish
 - Do the Phase 8 section of `docs/BUILD_PLAN.md`.

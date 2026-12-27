@@ -1215,11 +1215,68 @@ hit). The YAML/HCL-level checks above are real, but the first live
 confirmation that `/readyz` actually gates traffic the way it's
 supposed to is on a real PR/cluster/apply -- mine to watch.
 
-**What's left in this task:** `pydantic-settings`, structured JSON logs
-with a request ID, per-IP rate limiting on `POST /requests` and the
-report endpoint, security headers, a Postgres-backed geocode cache, the
-k6/Locust load test (needs a reachable staging URL, so it's blocked on
-Phase 5/6's "Needs you" AWS steps same as everything else in those two
-tasks), and `docs/RUNBOOK.md`. See the decision note under TASKS.md #93
-on why this phase started now instead of waiting on Phase 5/6's human
-steps.
+**What's left in this task (as of the morning run):** `pydantic-settings`,
+structured JSON logs with a request ID, per-IP rate limiting on
+`POST /requests` and the report endpoint, security headers, a
+Postgres-backed geocode cache, the k6/Locust load test (needs a reachable
+staging URL, so it's blocked on Phase 5/6's "Needs you" AWS steps same as
+everything else in those two tasks), and `docs/RUNBOOK.md`. See the
+decision note under TASKS.md #93 on why this phase started now instead of
+waiting on Phase 5/6's human steps.
+
+**2026-12-27, evening run, one commit: security headers on every API
+response.** Added a fixed set of browser-hardening headers --
+`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+`Referrer-Policy: no-referrer`, `Cache-Control: no-store` (this API's
+bodies are SCOPE.md's coarse-area/fuzzed-time pre-match data and
+exact-contact post-match data -- nothing a cache should hold onto), and
+`Strict-Transport-Security` (a no-op over the plain-HTTP compose/kind
+setups; meaningful once a real browser reaches this through ALB/
+CloudFront in Phase 5). One `@app.middleware("http")` block in
+`backend/app/main.py`'s `create_app()`, same "explicit, not a framework
+default" reasoning the existing CORS block already uses. Picked up the
+piece the morning run's note above flagged as self-contained and ready,
+leaving per-IP rate limiting on its flagged design question (shared
+Postgres counter vs. Redis vs. AWS WAF -- see TASKS.md #93).
+
+```
+cd backend && python3 -m pytest -q
+```
+
+- **256 passed** (up from 253 -- three new tests in the new
+  `tests/test_security_headers.py`, covering a plain 200, a 404, and the
+  custom 422 validation-error handler).
+
+```
+cd backend && ruff check .
+```
+
+- Clean.
+
+```
+git diff --stat -- frontend/ infra/
+```
+
+- Empty -- this commit only touches `backend/`, so the frontend suite
+  (last verified 33 Vitest tests, clean lint/typecheck/build, Phase 6's
+  last commit) and the Terraform tooling (last verified in the morning
+  run's entry above) weren't re-run; nothing here could have changed
+  either result.
+
+**Not run here, and who has to run it:** nothing new -- this is a
+pure-Python middleware, fully exercised by the new unit tests above with
+no external dependency (unlike `/readyz`'s Postgres check or anything in
+Terraform/Docker). The one thing this sandbox still can't confirm is
+`Strict-Transport-Security` actually reaching a real browser through a
+real ALB/CloudFront response -- that's Phase 5's "Needs you" AWS steps,
+same gap as everything else waiting on a real deployment.
+
+**What's left in this task (as of this run):** `pydantic-settings`,
+structured JSON logs with a request ID, per-IP rate limiting (still
+flagged, not guessed at), a Postgres-backed geocode cache, the k6/Locust
+load test, and `docs/RUNBOOK.md`. Also still open: the frontend's own
+security headers (CSP matters more for `frontend/nginx.conf`/CloudFront,
+which actually render HTML, than for this JSON API) -- left for its own
+commit rather than folded into this one, since nginx's `add_header`/
+CloudFront's response headers policy are a different mechanism from this
+middleware.

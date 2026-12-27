@@ -2,7 +2,7 @@ import asyncio
 import math
 import os
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
+from typing import Any, Awaitable, Callable, AsyncIterator
 
 from fastapi import FastAPI, Request, Response, status
 from fastapi.encoders import jsonable_encoder
@@ -128,6 +128,26 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
+# TASKS.md #93 (BUILD_PLAN.md Phase 7): a fixed set of browser-hardening
+# headers on every response, same "explicit, not whatever the framework
+# happens to do" reasoning parse_allowed_origins()/the CORS block below
+# already use for origins. This is a JSON API with no HTML of its own to
+# render, so there's no legitimate reason for a browser to frame, sniff,
+# or cache a response -- and SCOPE.md's privacy rules (coarse area +
+# fuzzed time pre-match, exact address/contact only to the two matched
+# parties) are exactly the kind of body that shouldn't sit in a shared or
+# browser cache either. HSTS here is for the ALB/CloudFront-terminated
+# deployment (Phase 5) where this response reaches a real browser; it's a
+# no-op for the plain-HTTP compose/kind setups nothing reads it in.
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+    "Strict-Transport-Security": "max-age=63072000; includeSubDomains",
+}
+
+
 def parse_allowed_origins(raw: str) -> list[str]:
     """`ALLOWED_ORIGINS` is a comma-separated env var, e.g.
     "https://app.example.com,https://www.example.com". Blank entries
@@ -174,6 +194,15 @@ def create_app() -> FastAPI:
             allow_methods=["GET", "POST"],
             allow_headers=["Content-Type"],
         )
+
+    @app.middleware("http")
+    async def _add_security_headers(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        response = await call_next(request)
+        for header, value in SECURITY_HEADERS.items():
+            response.headers[header] = value
+        return response
 
     app.include_router(dispatch_router)
     app.include_router(requests_router)
