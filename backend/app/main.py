@@ -1,6 +1,8 @@
 import asyncio
+import logging
 import math
-import os
+import time
+import uuid
 from contextlib import asynccontextmanager
 from typing import Any, Awaitable, Callable, AsyncIterator
 
@@ -18,10 +20,14 @@ from app.live_matching import (
     ExternalDispatcher,
     relay_matches_forever,
 )
+from app.logging_config import bind_request_id, configure_logging, reset_request_id
 from app.matching.engine import MatchingEngine
 from app.reports import ReportStore
 from app.router import router as requests_router
+from app.settings import Settings
 from app.store import RequestStore
+
+access_logger = logging.getLogger("app.access")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -39,7 +45,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # instead, so more than one API replica can share one live matching
     # pool -- see app/live_matching.py's own docstring and
     # docs/ARCHITECTURE.md for the full design.
-    matcher_mode = os.environ.get("MATCHER_MODE", "embedded")
+    settings = Settings()
+    matcher_mode = settings.matcher_mode
 
     # Fresh per app instance (not a module-level singleton) so each
     # `with TestClient(app) as client:` in tests starts from an empty,
@@ -48,7 +55,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # unlike the pool it deliberately does *not* reset per app instance --
     # that's the whole point, a request posted in one process is still
     # there in the next.
-    session_factory = make_session_factory()
+    session_factory = make_session_factory(settings.database_url)
     app.state.session_factory = session_factory
     app.state.store = RequestStore(session_factory)
     # Still constructed in both modes: even in MATCHER_MODE=external this
@@ -70,7 +77,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     if matcher_mode == "external":
         app.state.dispatcher = ExternalDispatcher(session_factory)
         background_task = asyncio.create_task(
-            relay_matches_forever(app.state.engine, os.environ["DATABASE_URL"])
+            relay_matches_forever(app.state.engine, settings.database_url)
         )
     else:
         app.state.dispatcher = EmbeddedDispatcher(app.state.engine)
@@ -172,6 +179,9 @@ def create_app() -> FastAPI:
     and every other existing test still import -- is just this function
     called once, so nothing about single-app usage changes.
     """
+    settings = Settings()
+    configure_logging(settings.log_level)
+
     app = FastAPI(title="Ride-Pooling Matching Engine (Demo)", lifespan=lifespan)
 
     @app.exception_handler(RequestValidationError)
@@ -186,7 +196,7 @@ def create_app() -> FastAPI:
     # TASKS.md #18: CORS has to be an explicit, documented choice, not
     # whatever FastAPI's defaults happen to be (which is "no CORS
     # middleware at all," i.e. browsers block every cross-origin request).
-    allowed_origins = parse_allowed_origins(os.environ.get("ALLOWED_ORIGINS", ""))
+    allowed_origins = parse_allowed_origins(settings.allowed_origins)
     if allowed_origins:
         app.add_middleware(
             CORSMiddleware,
@@ -203,6 +213,45 @@ def create_app() -> FastAPI:
         for header, value in SECURITY_HEADERS.items():
             response.headers[header] = value
         return response
+
+    # TASKS.md #93 (BUILD_PLAN.md Phase 7): a request ID, generated here
+    # (or carried over from an `X-Request-ID` a caller/load balancer
+    # already set) and bound to app/logging_config.py's contextvar for the
+    # life of this request, so every log line any module emits while
+    # handling it -- including app/matching/engine.py's own logger.info()
+    # calls, made from inside this same request for a synchronous match --
+    # carries the same ID as the access-log line below. Echoed back on the
+    # response so a caller/the browser devtools can quote it when
+    # reporting a problem. Added after _add_security_headers so it wraps
+    # the same ground that middleware already does -- a plain 200, a 404,
+    # and the custom 422 validation-error handler all still reach it,
+    # same reasoning tests/test_security_headers.py already covers for
+    # that middleware.
+    @app.middleware("http")
+    async def _add_request_id_and_log(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+        token = bind_request_id(request_id)
+        start = time.monotonic()
+        try:
+            response = await call_next(request)
+            duration_ms = (time.monotonic() - start) * 1000
+            response.headers["X-Request-ID"] = request_id
+            # Logged while request_id is still bound (not in the finally
+            # block below) so this line itself carries it -- the whole
+            # point of binding it to the contextvar before reset_request_id()
+            # below clears it again.
+            access_logger.info(
+                "%s %s -> %d (%.2fms)",
+                request.method,
+                request.url.path,
+                response.status_code,
+                duration_ms,
+            )
+            return response
+        finally:
+            reset_request_id(token)
 
     app.include_router(dispatch_router)
     app.include_router(requests_router)

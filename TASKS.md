@@ -746,6 +746,49 @@ Kubernetes, AWS, and a deploy pipeline.
   headers policy are a different mechanism than this middleware and
   deserve their own look rather than a rushed copy-paste. No decision
   needed from you on this piece.
+- **Morning run, 2026-12-28, one commit:** picked up the other
+  self-contained piece the 2026-12-27 morning run flagged as ready --
+  `pydantic-settings` and structured JSON logs with a request ID -- and
+  left per-IP rate limiting on its still-unresolved design question (see
+  above). New `backend/app/settings.py` (one `Settings` model for
+  `DATABASE_URL`/`MATCHER_MODE`/`ALLOWED_ORIGINS`/`LOG_LEVEL`, replacing
+  the scattered `os.environ` calls in `backend/app/main.py` and
+  `backend/app/matcher_main.py`) and new `backend/app/logging_config.py`
+  (a JSON formatter plus a per-request-ID contextvar). `main.py` gets a
+  second middleware, after the security-headers one, that tags each
+  request with an ID (generated, or a caller-supplied `X-Request-ID`),
+  echoes it on the response, and logs one `app.access` line; every
+  existing `logging.getLogger(__name__)` in `app/matching/engine.py`,
+  `app/live_matching.py`, `app/notify.py` and `app/matcher_main.py` now
+  actually reaches a configured handler for the first time -- none of
+  them had one on the API's request path before. Caught one real bug
+  along the way, not a guess: `tests/conftest.py` drives Alembic's
+  migrations in-process, and `migrations/env.py`'s own
+  `fileConfig(alembic.ini)` call -- correct for a real standalone
+  `alembic upgrade head` -- was silently disabling every pre-existing
+  logger (`disable_existing_loggers` defaults to `True`) and replacing
+  root's handlers, which killed this phase's whole structured-logging
+  feature inside the test process (though not in a real deployment,
+  where migrations run as their own separate step). My own new
+  `tests/test_request_logging.py` turned red on this, so `configure_logging()`
+  now also re-enables every logger `fileConfig()` disabled, and
+  `tests/conftest.py` re-runs it once right after the migration.
+  `migrations/env.py`/`alembic.ini` themselves are untouched -- that
+  interaction is this test harness's own, not a production concern.
+  Backend: **266 passed** (was 256 -- 10 new tests across
+  `tests/test_settings.py` and `tests/test_request_logging.py`), clean
+  `ruff`. `git diff --stat -- frontend/ infra/` empty, so neither suite
+  nor Terraform tooling needed re-running. Full detail in
+  `docs/RESULTS.md`'s Phase 7 entry. Morning run's 2-commit cap allowed
+  one more, but this was the last cleanly-ready self-contained piece --
+  the Postgres-backed geocode cache and the k6/Locust load test are
+  bigger, and the load test still needs a real staging URL (Phase 5/6's
+  "Needs you" steps) before it can run for real, so there's nothing left
+  to rush into a second commit.
+  Still not written: per-IP rate limiting (still needs your call above),
+  the Postgres-backed geocode cache, the k6/Locust load test, and
+  `docs/RUNBOOK.md`. Also still open: the frontend's own security
+  headers (unchanged from the note above).
 
 ### 94. Phase 8: portfolio polish
 - Do the Phase 8 section of `docs/BUILD_PLAN.md`.

@@ -1280,3 +1280,121 @@ which actually render HTML, than for this JSON API) -- left for its own
 commit rather than folded into this one, since nginx's `add_header`/
 CloudFront's response headers policy are a different mechanism from this
 middleware.
+
+**2026-12-28, morning run, one commit: `pydantic-settings` and
+structured JSON logs with a request ID.** Picked up the other
+self-contained piece the 2026-12-27 morning run's note flagged as ready,
+leaving per-IP rate limiting on its own flagged design question (still
+unresolved -- see TASKS.md #93).
+
+New `backend/app/settings.py`: one `pydantic-settings` `Settings` model
+(`database_url`, `matcher_mode`, `allowed_origins`, `log_level`)
+replacing the `os.environ.get()`/`os.environ[...]` calls that used to be
+scattered across `backend/app/main.py` and `backend/app/matcher_main.py`.
+`database_url` is required -- `backend/app/db.py`'s
+`make_session_factory()` already needed it in every mode, so this just
+checks it once at startup with a clear error instead of a bare
+`KeyError` wherever the first read happened to be. Constructed fresh at
+each call site (`lifespan()`, `create_app()`, `matcher_main.main()`),
+never once at import time, for the same reason `lifespan()`'s own
+docstring already gives for `MATCHER_MODE`: `tests/test_live_matching_replicas.py`
+builds more than one app instance in one process, and
+`tests/test_cors.py` reloads the module after monkeypatching an env var
+-- a cached singleton would freeze the first value it ever saw.
+`backend/app/main.py`'s already-tested `parse_allowed_origins()` is
+unchanged, just now fed from `settings.allowed_origins` instead of
+`os.environ.get("ALLOWED_ORIGINS", "")` directly.
+
+New `backend/app/logging_config.py`: a `JsonFormatter` (timestamp, level,
+logger name, message, `request_id`, exception text when there is one)
+and `configure_logging()`, which points the root logger at one
+JSON-to-stdout handler. Every module that already called
+`logging.getLogger(__name__)` (`app/matching/engine.py`,
+`app/live_matching.py`, `app/notify.py`, `app/matcher_main.py`) now
+actually reaches a configured handler -- none of them had one on the
+API's request path before this, so their own INFO-level calls were
+silently dropped (root's "handler of last resort" only prints WARNING
+and above). `backend/app/main.py`'s `create_app()` adds a second
+`@app.middleware("http")` (after `_add_security_headers`, same layering
+and reasoning `tests/test_security_headers.py` already covers for that
+one) that generates a request ID -- or reuses a caller-supplied
+`X-Request-ID` -- binds it to a `contextvars.ContextVar` for the life of
+the request, echoes it back on the response, and logs one
+`app.access` line (method, path, status, duration) before unbinding it.
+`backend/app/matcher_main.py`'s standalone worker now calls
+`configure_logging()` too, in place of its old
+`logging.basicConfig(level=logging.INFO)`, for the same structured
+output; it has no request to tag, so its own log lines carry
+`request_id: null`, which `_RequestIdFilter` already handles.
+
+Found, and fixed, one real interaction along the way: `tests/conftest.py`
+drives Alembic's migrations in-process (`command.upgrade()`), and
+`migrations/env.py`'s own `fileConfig(alembic.ini)` call -- correct and
+unremarkable for a real, standalone `alembic upgrade head` -- defaults to
+`disable_existing_loggers=True`, which replaces the root logger's
+handlers/level with `alembic.ini`'s own and sets `.disabled = True` on
+every logger that already existed at that point and wasn't one of
+`alembic.ini`'s (`app.access` and every `logging.getLogger(__name__)`
+above, included) -- since those get created at collection time
+(`backend/app/main.py`'s module-level `app = create_app()`, imported by
+nearly every test module), before the session-scoped migration fixture
+ever runs. My own new `tests/test_request_logging.py` caught this red,
+not a guess -- a request made through the shared test `app` produced no
+`app.access` log line at all, and `access_logger.disabled` was `True`
+when inspected directly. Fixed in `configure_logging()` itself (re-run
+once by `tests/conftest.py` right after `command.upgrade()`, so this is
+the one place "however configure_logging() left it" stays actually
+true): it now also walks `logging.root.manager.loggerDict` and clears
+`.disabled` on every real `Logger` it finds, not just the root. Left
+`migrations/env.py`/`alembic.ini` untouched -- they're correct for the
+real, standalone CLI migration step; the in-process interaction is
+purely this test harness's own, not a production concern.
+
+New tests: `backend/tests/test_settings.py` (`database_url` required
+and read from the environment; the other three fields default correctly
+and each reads its own env var) and
+`backend/tests/test_request_logging.py` (a generated vs. caller-supplied
+`X-Request-ID` on the response; the `app.access` log line carries the
+same ID as the response and is gone from the contextvar once the request
+has finished; `JsonFormatter` produces one parseable JSON object with
+the expected keys, including exception text).
+
+```
+cd backend && python3 -m pytest -q
+```
+
+- **266 passed** (up from 256 -- 4 new tests in `test_settings.py`, 6
+  new in `test_request_logging.py`).
+
+```
+cd backend && ruff check .
+```
+
+- Clean.
+
+```
+git diff --stat -- frontend/ infra/
+```
+
+- Empty -- this commit only touches `backend/`, so the frontend suite
+  (last verified 33 Vitest tests, clean lint/typecheck/build, Phase 6's
+  last commit) and the Terraform tooling (last verified in the
+  2026-12-27 morning entry above) weren't re-run; nothing here could
+  have changed either result.
+
+**Not run here, and who has to run it:** nothing new needing a real
+account or a service this sandbox lacks -- this is pure-Python
+settings/logging, fully exercised by the new unit tests above. The one
+thing not confirmed here is what these JSON lines actually look like
+once CloudWatch (via the Phase 5 ECS task definition's `awslogs`
+driver)/`kubectl logs` ingest them -- that's on a real deployment, same
+as every other "looks right against `TestClient`, not yet seen in a
+real log pipeline" gap in this phase.
+
+**What's left in this task (as of this run):** per-IP rate limiting
+(still flagged, not guessed at -- shared Postgres counter vs. Redis vs.
+AWS WAF, see TASKS.md #93), a Postgres-backed geocode cache, the
+k6/Locust load test (blocked on Phase 5/6's "Needs you" AWS steps, not
+something code can fix), and `docs/RUNBOOK.md`. Also still open: the
+frontend's own security headers -- unchanged from the note above, still
+its own commit.

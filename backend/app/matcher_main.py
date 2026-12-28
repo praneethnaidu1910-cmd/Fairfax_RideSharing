@@ -33,12 +33,12 @@ match existing.
 import asyncio
 import json
 import logging
-import os
 from uuid import UUID
 
 from sqlalchemy.orm import sessionmaker
 
 from app.db import make_session_factory
+from app.logging_config import configure_logging
 from app.matching.engine import MatchingEngine
 from app.notify import (
     MATCH_FOUND_CHANNEL,
@@ -48,6 +48,7 @@ from app.notify import (
     notify,
 )
 from app.schemas import MatchGroup, RequestStatus
+from app.settings import Settings
 from app.store import RequestStore
 
 logger = logging.getLogger(__name__)
@@ -170,11 +171,12 @@ async def run(
 
 
 def main() -> None:
-    logging.basicConfig(level=logging.INFO)
-    session_factory = make_session_factory()
+    settings = Settings()
+    configure_logging(settings.log_level)
+    session_factory = make_session_factory(settings.database_url)
     store = RequestStore(session_factory)
     engine = MatchingEngine(store=store)
-    asyncio.run(run(engine, store, session_factory, os.environ["DATABASE_URL"]))
+    asyncio.run(run(engine, store, session_factory, settings.database_url))
 
 
 if __name__ == "__main__":
