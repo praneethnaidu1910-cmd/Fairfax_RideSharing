@@ -789,6 +789,46 @@ Kubernetes, AWS, and a deploy pipeline.
   the Postgres-backed geocode cache, the k6/Locust load test, and
   `docs/RUNBOOK.md`. Also still open: the frontend's own security
   headers (unchanged from the note above).
+- **Evening run, 2026-12-28, one commit (docs only):** wrote
+  `docs/RUNBOOK.md` -- the one remaining self-contained piece of this
+  task that needed no design call and no real AWS account to write (deploy,
+  roll back, rotate the database password, read logs, what each alarm
+  means, exactly what BUILD_PLAN.md's Phase 7 bullet asks for). Wrote it
+  straight from the Terraform/CI source, not from memory or guesswork:
+  read `.github/workflows/deploy.yml` and
+  `.github/workflows/scripts/roll-ecs-service.sh` for the deploy steps and
+  the manual-rollback commands; `infra/terraform/modules/ecs/main.tf` for
+  the deployment circuit breaker and where `DB_PASSWORD` actually gets
+  resolved (`templates/entrypoint.sh.tpl`, at container start from the
+  task definition's `secrets` block -- the reason a password rotation
+  needs a `--force-new-deployment` afterward, not just a
+  `rotate-secret` call, is in there); `infra/terraform/modules/rds/main.tf`
+  for `manage_master_user_password`/the CloudWatch log exports;
+  `infra/terraform/modules/observability/main.tf` for the exact alarm
+  thresholds and the ACTUAL-vs-FORECASTED budget notification split; and
+  checked every migration under `backend/migrations/versions/` actually
+  has a `downgrade()` before writing that a bad migration can be undone
+  with one. Flagged, not glossed over, that none of the AWS-specific
+  commands have been run for real yet -- the account itself is still on
+  task 91's "Needs you" list -- and gave Compose/k8s equivalents for the
+  "read the logs" and "roll back" sections, since those two parts of this
+  file apply outside AWS too.
+  No backend, frontend, or `.tf` file touched -- confirmed by `git diff
+  --stat` showing only the new doc -- so nothing about this commit could
+  have changed any suite's result; ran backend anyway since this sandbox
+  came up fresh with neither the `fairfax_app` role nor its databases nor
+  `alembic` installed (not just missing role/databases like most prior
+  runs -- `pip install -r backend/requirements.txt` first, confirmed by
+  hitting `ModuleNotFoundError: No module named 'alembic'` before
+  installing, not assumed): 266 passed, clean `ruff`, both unchanged from
+  the last commit. `git diff --stat -- frontend/ infra/` empty, so neither
+  suite nor Terraform tooling needed re-running.
+  Evening run's 1-commit cap is now spent.
+  Still not written: per-IP rate limiting (still needs your call above),
+  the Postgres-backed geocode cache, and the k6/Locust load test (the
+  last one needs a real staging URL -- Phase 5/6's "Needs you" steps --
+  before it can run for real). Also still open: the frontend's own
+  security headers. No decision needed from you on this piece.
 
 ### 94. Phase 8: portfolio polish
 - Do the Phase 8 section of `docs/BUILD_PLAN.md`.
