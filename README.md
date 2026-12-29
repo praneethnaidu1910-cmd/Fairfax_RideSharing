@@ -379,6 +379,21 @@ that actually terminate TLS at the edge (ALB/CloudFront). Not
 configurable by env var, unlike CORS above -- there's no legitimate
 reason for any deployment of this API to turn these off.
 
+**Frontend security headers.** `frontend/nginx.conf`'s `location /`
+(the one location actually serving something a browser renders --
+`/geocode`/`/requests`/`/matches` proxy straight through to the API,
+which already sets the headers above on its own responses) carries the
+same `X-Content-Type-Options`/`X-Frame-Options`/`Referrer-Policy` plus a
+`Content-Security-Policy` scoped to `'self'` everywhere: this SPA has no
+CDN, web font, or third-party script, and `VITE_API_BASE_URL` stays `''`
+in production, so every real request it makes is same-origin. Verified
+by hand against the real `nginx` binary and the real `npm run build`
+output (this sandbox has no Docker daemon to build/run the actual
+container) -- the headers land correctly on the index page, a static
+asset, and a client-side route's SPA-fallback response, and a headless
+Chromium load against that same server produced no CSP violation and no
+console error.
+
 **Debug.** FastAPI's own `debug` flag already defaults to `False` and
 nothing in `app/main.py` turns it on, so there's no production/dev config
 split to get wrong here -- noting it since task 18 asked for this to be a

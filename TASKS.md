@@ -858,14 +858,47 @@ Kubernetes, AWS, and a deploy pipeline.
   both by hand first, same as every prior Phase 5/6/7 run. `git diff
   --stat -- frontend/ infra/` empty, so neither suite nor Terraform
   tooling needed re-running. Full detail in `docs/RESULTS.md`'s Phase 7
-  entry. Morning run's 2-commit cap allowed one more, but per-IP rate
-  limiting still needs your call (above) and the k6/Locust load test
-  still needs a real staging URL, so there's nothing else in this task
-  safely ready to rush into a second commit.
-  Still not written: per-IP rate limiting (still needs your call
-  above) and the k6/Locust load test (blocked on Phase 5/6's "Needs
-  you" AWS steps). Also still open: the frontend's own security
-  headers. No decision needed from you on this piece.
+  entry.
+  Still not written at this point: per-IP rate limiting (still needs
+  your call above), the k6/Locust load test, and the frontend's own
+  security headers.
+- **Same morning run, second commit:** the frontend's own security
+  headers -- `frontend/nginx.conf`'s `location /` (compose/k8s path;
+  `/geocode`/`/requests`/`/matches` proxy straight through to the API,
+  which already sets its own copy of these headers, so this doesn't
+  touch those three) gets `X-Content-Type-Options`/`X-Frame-Options`/
+  `Referrer-Policy` plus a `Content-Security-Policy` that's `'self'`
+  everywhere -- read `package.json`/`src/api/client.ts` to confirm this
+  app really has no CDN, font, third-party script, or cross-origin call
+  before writing that, not assumed. This sandbox has no Docker daemon,
+  but `nginx` installs fine bare-metal: `nginx -t` on the edited config,
+  then a real `npm run build` output served through it, confirmed the
+  headers land on the index page, a built JS asset, and a client-route
+  SPA-fallback response, and are absent from the proxied `/geocode`
+  location (scoped correctly, not a server-wide `add_header`). A
+  headless Chromium load against that same server produced zero console
+  errors and zero CSP violations, with `#root` actually rendering
+  content -- not just "the page returned 200." Frontend: lint (one
+  pre-existing, unrelated warning), typecheck clean, **33 passed**
+  (unchanged), build clean. `git diff --stat -- backend/ infra/` empty.
+  Deliberately did not add a Playwright spec for these headers: the
+  default `npm run e2e` run points at Vite's own dev server, which never
+  applies `nginx.conf`, so a headers assertion would only be true
+  against `PLAYWRIGHT_BASE_URL`-pointed runs (`compose-e2e`/`k8s.yml`)
+  and fail the rest of the time.
+  While checking what `connect-src` needed, found a real gap outside
+  this task: AWS's CloudFront has no route to the ALB at all, so the
+  deployed frontend's same-origin API calls likely can't reach the API.
+  Logged in `docs/KNOWN_ISSUES.md`, not fixed -- it's a real design
+  choice (route CloudFront to the ALB vs. cross-origin + CORS), and
+  there's no AWS account yet to verify either way against.
+  Full detail in `docs/RESULTS.md`'s Phase 7 entry. Morning run's
+  2-commit cap is now spent.
+  Still not written: per-IP rate limiting (still needs your call above)
+  and the k6/Locust load test (blocked on Phase 5/6's "Needs you" AWS
+  steps). Every other Phase 7 bullet in `docs/BUILD_PLAN.md` is done.
+  No decision needed from you on this piece beyond what's already
+  flagged above and in `docs/KNOWN_ISSUES.md`.
 
 ### 94. Phase 8: portfolio polish
 - Do the Phase 8 section of `docs/BUILD_PLAN.md`.

@@ -67,3 +67,44 @@ infra-only), and a one-line reformat of `app/main.py` deserves its own
 small commit, not a drive-by inside an infra PR. Pinning `ruff` in
 `requirements-dev.txt` would stop this from silently drifting again and
 is probably the better fix than just running `ruff format` once.
+
+## The AWS frontend build likely can't reach the API at all (noticed writing Phase 7's frontend security headers, TASKS.md #93)
+
+`.github/workflows/deploy.yml`'s `deploy-frontend` job runs `npm run
+build` with no `VITE_API_BASE_URL` set, so `frontend/src/api/client.ts`'s
+`API_BASE_URL` stays `''` -- every `fetch`/WebSocket call the built app
+makes is a same-origin relative path (`/requests`, `/geocode`,
+`/matches`), the same way `frontend/nginx.conf`'s comment already
+describes for the compose/k8s path, where that's correct: one nginx
+container reverse-proxies those paths to the real `api` service, so the
+browser really does only ever talk to one origin.
+
+But in AWS (Phase 5), the built frontend is served straight from S3 via
+CloudFront (`infra/terraform/modules/frontend`) -- that distribution has
+exactly one origin (the S3 bucket; confirmed by reading
+`modules/frontend/main.tf`, there's no second `origin`/
+`ordered_cache_behavior` routing `/requests`, `/geocode`, or `/matches`
+to the ALB) and the API lives on a *different* origin entirely
+(`modules/alb`'s own ALB DNS name/domain). A same-origin relative fetch
+from a page served by CloudFront has nowhere to go but back to
+CloudFront itself, which has no backend behind those paths -- as far as
+I can tell from reading the Terraform, a real deployment's Post/Browse/
+My request pages would all fail to reach the API, not just geocode.
+
+Not fixing it now: I noticed this while deciding what `connect-src` the
+new frontend CSP needs (today's actual code only ever calls same-origin,
+so `'self'` is the right policy for what's actually shipped -- this
+doesn't make that choice wrong, it just means the thing it's describing
+may not work yet in AWS), and closing the gap for real is a design
+choice between two different shapes, not a one-line fix: give
+CloudFront a second, path-routed origin pointing at the ALB (keeps
+everything same-origin, so the CSP/cookie story stays simple, but adds
+real `ordered_cache_behavior` blocks and makes CloudFront a dependency
+for every API call, not just static assets), or set
+`VITE_API_BASE_URL` at build time to the ALB's real domain and let the
+browser call it cross-origin (`app/main.py`'s existing CORS middleware
+would need the CloudFront domain in `ALLOWED_ORIGINS`, and `connect-src`
+would need to list the ALB host too). This can't be verified end-to-end
+in this sandbox either way -- there's no real AWS account yet (task 91's
+own "Needs you" list) -- so it's a design call for a real run against a
+real `apply`, not something to guess at here.

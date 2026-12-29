@@ -1486,3 +1486,103 @@ exercised by the new unit tests above.
 (still flagged, not guessed at -- see TASKS.md #93) and the k6/Locust
 load test (blocked on Phase 5/6's "Needs you" AWS steps, not something
 code can fix). Also still open: the frontend's own security headers.
+
+**Same morning run, 2026-12-29, second commit: the frontend's own
+security headers.** The last self-contained Phase 7 piece -- CSP and the
+rest, on `frontend/nginx.conf`'s `location /` (the compose/k8s SPA
+path; the one location actually serving something a browser renders --
+`/geocode`/`/requests`/`/matches` above proxy straight through to the
+API, which already sets its own copy of these headers, so adding a
+second copy there would just duplicate them). `Content-Security-Policy`
+is `'self'` on every directive: read `frontend/package.json`'s own
+dependency list (no CDN, no web font, no third-party script) and
+`src/api/client.ts` (`VITE_API_BASE_URL` stays `''` in production) to
+confirm that's actually true of this app, not assumed, and checked the
+real `npm run build` output (`dist/index.html`) has no inline
+`<script>`/`<style>` that `script-src 'self'`/`style-src 'self'` would
+block.
+
+This sandbox has no Docker daemon (confirmed again, same gap every
+earlier Phase 5/6/7 commit already hit), but `nginx` itself installs
+fine outside a container, so this got a real check neither the compose
+nor the k8s CI workflows could fully give it from in here:
+
+```
+sudo apt-get install -y nginx
+# nginx.conf's upstream api:8000 resolved via a temporary /etc/hosts
+# entry (removed again after); served from the real npm run build
+# output, on a port this sandbox doesn't already use.
+nginx -t -c <test config including the edited nginx.conf>
+nginx -c <same config>
+curl -sD - http://127.0.0.1:<port>/ -o /dev/null
+curl -sD - http://127.0.0.1:<port>/assets/index-*.js -o /dev/null
+curl -sD - http://127.0.0.1:<port>/browse -o /dev/null   # SPA fallback
+curl -sD - http://127.0.0.1:<port>/geocode -o /dev/null  # proxied location
+```
+
+- `nginx -t` syntax-checks clean. All three real-content paths (index,
+  the built JS bundle, a client-side route's SPA-fallback response)
+  carry `X-Content-Type-Options`/`X-Frame-Options`/`Referrer-Policy`/the
+  full `Content-Security-Policy`. The proxied `/geocode` location (502,
+  no real backend behind it here) carries none of them -- confirms the
+  headers are scoped to `location /` only, not leaking onto the API
+  proxy paths the way a server-level `add_header` would have.
+
+```
+node -e "<headless Chromium via playwright, loaded from
+  /opt/pw-browsers/chromium, against the same running nginx+dist above,
+  collecting console errors and the rendered #root content>"
+```
+
+- **Zero console errors, zero CSP violations** -- the real built app
+  (not a stub page) actually renders under this policy, not just
+  "the headers are present." `#root`'s rendered HTML was non-empty
+  (1488 characters), confirming React mounted, not just that
+  `index.html` loaded.
+
+```
+cd frontend && npm ci && npm run lint && npm run typecheck && npm run test -- --run && npm run build
+```
+
+- Lint: one pre-existing warning in `PostRide.tsx` (unrelated to this
+  commit -- present before it too). Typecheck: clean. **33 passed**
+  (unchanged). Build: clean, same single JS/CSS bundle shape confirmed
+  above.
+
+```
+git diff --stat -- backend/ infra/
+```
+
+- Empty -- this commit only touches `frontend/nginx.conf` (plus docs),
+  so the backend suite and Terraform tooling weren't re-run; nothing
+  here could have changed either result.
+
+**Not run here, and who has to run it:** the real Docker image
+(`docker build`/`docker run` against the edited `nginx.conf`, inside
+the actual container, not this sandbox's bare-metal `nginx`) and the
+real `compose-e2e`/`k8s.yml` CI jobs on a real PR -- both should behave
+identically to what the bare-metal check above already confirmed, since
+it's the exact same config file and build output, but a real container
+run is the stronger proof and this sandbox can't give it. Deliberately
+did **not** add a Playwright spec asserting on these headers: the
+default `npm run e2e` run points at Vite's own dev server (
+`playwright.config.ts`'s `webServer`), which never applies
+`nginx.conf` at all, so a headers assertion would only be true when
+`PLAYWRIGHT_BASE_URL` points at a real nginx-served build
+(`compose-e2e.yml`/`k8s.yml`) and fail the rest of the time -- not
+something to get right by guessing from in here.
+
+While reading `modules/frontend`'s Terraform to decide whether
+`connect-src` needed anything beyond `'self'`, found a real gap outside
+this task's own scope: AWS's CloudFront distribution has no route to
+the ALB at all, so the frontend build's same-origin API calls likely
+can't reach the API once actually deployed. Not fixing it (it's a
+design choice, not a one-line patch, and Phase 5's own AWS account
+doesn't exist yet to verify against either way) -- logged in
+`docs/KNOWN_ISSUES.md` instead, per TASKS.md's rule against self-assigned
+bug hunts turning into fixes.
+
+**What's left in this task (as of this run):** per-IP rate limiting
+(still flagged, not guessed at -- see TASKS.md #93) and the k6/Locust
+load test (blocked on Phase 5/6's "Needs you" AWS steps). Every other
+Phase 7 bullet in `docs/BUILD_PLAN.md` is now done.
