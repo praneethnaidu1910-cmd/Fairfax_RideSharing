@@ -201,7 +201,13 @@ def test_geocode_endpoint_returns_location_for_known_place(mock_geocode_place):
 
     assert response.status_code == 200
     assert response.json() == {"lat": 38.8462, "lng": -77.3064}
-    mock_geocode_place.assert_called_once_with("George Mason University")
+    # cache= is app.state.geocode_cache (Phase 7's Postgres-backed cache,
+    # wired up in app/main.py's lifespan) -- asserting its presence here
+    # rather than its exact value, since that value is itself a real
+    # GeocodeCacheStore this test has no reason to reach into.
+    args, kwargs = mock_geocode_place.call_args
+    assert args == ("George Mason University",)
+    assert "cache" in kwargs
 
 
 @patch("app.router.geocode_place")

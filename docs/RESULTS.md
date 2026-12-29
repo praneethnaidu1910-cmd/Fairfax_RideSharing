@@ -1398,3 +1398,91 @@ k6/Locust load test (blocked on Phase 5/6's "Needs you" AWS steps, not
 something code can fix), and `docs/RUNBOOK.md`. Also still open: the
 frontend's own security headers -- unchanged from the note above, still
 its own commit.
+
+**2026-12-28, evening run, one commit (docs only): `docs/RUNBOOK.md`.**
+The one remaining self-contained piece of this task that needed no
+design call and no real AWS account -- deploy, roll back, rotate the
+database password, read logs, what each alarm means, written straight
+from the Terraform/CI source rather than from memory. No backend,
+frontend, or `.tf` file touched, so nothing here could have changed any
+suite's result; ran backend anyway since this sandbox came up fresh
+with neither the `fairfax_app` role nor `alembic` installed:
+
+```
+cd backend && pip install -r requirements.txt && python3 -m pytest -q
+```
+
+- **266 passed**, clean `ruff` -- both unchanged from the last commit.
+
+**What's left in this task (as of this run):** per-IP rate limiting
+(still flagged), a Postgres-backed geocode cache, and the k6/Locust load
+test. Also still open: the frontend's own security headers.
+
+**2026-12-29, morning run, one commit: Postgres-backed geocode cache.**
+Picked up the one remaining self-contained Phase 7 piece that needed
+neither a real AWS account nor the still-unresolved per-IP rate-limiting
+design call (see TASKS.md #93) -- `docs/BUILD_PLAN.md`'s Phase 7 bullet
+"cache geocode results in Postgres." New `backend/app/geocode_cache.py`
+(`GeocodeCacheStore`, same `session_factory`-constructor shape as
+`app/store.py`'s `RequestStore`/`app/reports.py`'s `ReportStore`) backed
+by a new `geocode_cache` table (`migrations/versions/0004_geocode_cache.py`,
+`app/models.py`'s `GeocodeCacheORM`) keyed by a normalized place name
+(`normalize_place_name()`: lowercased, whitespace-collapsed) so "GMU",
+" gmu ", and "Gmu" all hit the same row. `app/geocoding.py`'s
+`geocode_place()` takes an optional `cache` parameter -- every existing
+direct call and this module's own mocked unit tests omit it, unchanged
+behavior -- checked before `_wait_for_rate_limit()`/the real Nominatim
+call, and saved to after a successful real resolution; a cache hit skips
+both the network call and the 1-request/second throttle entirely, since
+nothing actually hits Nominatim on a hit. `app/main.py`'s `lifespan()`
+constructs the real `GeocodeCacheStore` on `app.state.geocode_cache`,
+reusing the same `session_factory` as `report_store` rather than opening
+a second connection pool against the same database; `app/router.py`'s
+`GET /geocode` route now takes `request: Request` and passes
+`request.app.state.geocode_cache` through.
+
+```
+sudo service postgresql start
+sudo -u postgres psql -c "CREATE ROLE fairfax_app WITH LOGIN PASSWORD 'fairfax_app';"
+sudo -u postgres psql -c "CREATE DATABASE fairfax_ridesharing OWNER fairfax_app;"
+sudo -u postgres psql -c "CREATE DATABASE fairfax_ridesharing_test OWNER fairfax_app;"
+cd backend && pip install -r requirements.txt && python3 -m pytest -q
+```
+
+- **273 passed** (up from 266 -- 7 new tests in the new
+  `tests/test_geocode_cache.py`: normalization, a miss, save-then-hit,
+  restart-survival (same "second independent session factory" shape as
+  `tests/test_store_persistence.py`'s own acceptance test), an
+  overwrite not erroring on a repeat `save()`, and two
+  `geocode_place()`-level tests proving a cache hit calls neither
+  `httpx.get` nor `_wait_for_rate_limit()` while a miss calls both and
+  then saves the result). This sandbox came up fresh with no
+  `fairfax_app` Postgres role or either database at all -- created both
+  by hand first, confirmed by the commands above actually running, not
+  assumed.
+
+```
+cd backend && ruff check .
+```
+
+- Clean.
+
+```
+git diff --stat -- frontend/ infra/
+```
+
+- Empty -- this commit only touches `backend/`, so the frontend suite
+  (last verified 33 Vitest tests, clean lint/typecheck/build, Phase 6's
+  last commit) and the Terraform tooling (last verified in the
+  2026-12-27 morning entry above) weren't re-run; nothing here could
+  have changed either result.
+
+**Not run here, and who has to run it:** nothing new needing a real
+account or a service this sandbox lacks -- this cache only ever talks to
+the same local Postgres every other backend test already uses, fully
+exercised by the new unit tests above.
+
+**What's left in this task (as of this run):** per-IP rate limiting
+(still flagged, not guessed at -- see TASKS.md #93) and the k6/Locust
+load test (blocked on Phase 5/6's "Needs you" AWS steps, not something
+code can fix). Also still open: the frontend's own security headers.

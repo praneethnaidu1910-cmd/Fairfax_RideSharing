@@ -15,6 +15,7 @@ from sqlalchemy import text
 
 from app.db import make_session_factory
 from app.dispatch.router import router as dispatch_router
+from app.geocode_cache import GeocodeCacheStore
 from app.live_matching import (
     EmbeddedDispatcher,
     ExternalDispatcher,
@@ -72,6 +73,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # would open a second, needless pool of real Postgres connections
     # against the same database for no functional reason.
     app.state.report_store = ReportStore(session_factory)
+    # Phase 7's geocode cache (docs/BUILD_PLAN.md) -- same reasoning as
+    # report_store just above: reuses this same session_factory/Engine
+    # rather than opening a second connection pool against the same
+    # database.
+    app.state.geocode_cache = GeocodeCacheStore(session_factory)
 
     background_task: "asyncio.Task[None]"
     if matcher_mode == "external":

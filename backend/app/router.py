@@ -40,7 +40,7 @@ REGISTRATION_TIMEOUT_SECONDS = 10.0
 
 
 @router.get("/geocode", response_model=Location)
-def geocode(q: str) -> Location:
+def geocode(q: str, request: Request) -> Location:
     """Turns a free-text place name into coordinates (TASKS.md #10) -- the
     thing a client calls *before* POST /requests, not a change to that
     endpoint's shape. 404s with a clear message on no match rather than
@@ -69,9 +69,13 @@ def geocode(q: str) -> Location:
     (TimeoutException/ConnectError, both RequestError subclasses), so one
     clause covers everything geocode_place() can actually propagate beyond
     PlaceNotFoundError.
+
+    Passes app.state.geocode_cache (Phase 7, docs/BUILD_PLAN.md) through to
+    geocode_place() so a repeat query for the same place name is a
+    Postgres read, not a fresh call against Nominatim.
     """
     try:
-        return geocode_place(q)
+        return geocode_place(q, cache=request.app.state.geocode_cache)
     except PlaceNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except httpx.HTTPError as exc:

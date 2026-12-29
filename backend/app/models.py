@@ -58,3 +58,19 @@ class AbuseReportORM(Base):
     reporter_request_id = Column(PGUUID(as_uuid=True), nullable=True)
     reason = Column(String, nullable=False)
     created_at = Column(DateTime(timezone=False), nullable=False)
+
+
+class GeocodeCacheORM(Base):
+    """Backs app/geocode_cache.py's GeocodeCacheStore (docs/BUILD_PLAN.md's
+    Phase 7 bullet: "cache geocode results in Postgres"). Keyed by a
+    normalized place name (app.geocode_cache.normalize_place_name()), not
+    the raw query string, so "GMU", " gmu ", and "Gmu" all hit the same
+    row instead of each paying for -- and separately rate-limiting against
+    -- their own real Nominatim call."""
+
+    __tablename__ = "geocode_cache"
+
+    normalized_query = Column(String, primary_key=True)
+    lat = Column(Float, nullable=False)
+    lng = Column(Float, nullable=False)
+    created_at = Column(DateTime(timezone=False), nullable=False)

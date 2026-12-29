@@ -829,6 +829,43 @@ Kubernetes, AWS, and a deploy pipeline.
   last one needs a real staging URL -- Phase 5/6's "Needs you" steps --
   before it can run for real). Also still open: the frontend's own
   security headers. No decision needed from you on this piece.
+- **Morning run, 2026-12-29, one commit:** the Postgres-backed geocode
+  cache -- `docs/BUILD_PLAN.md`'s Phase 7 bullet "cache geocode results
+  in Postgres," the one remaining self-contained piece that needed
+  neither a real AWS account nor your still-open per-IP rate-limiting
+  call above. New `backend/app/geocode_cache.py` (`GeocodeCacheStore`,
+  same `session_factory`-constructor shape as `app/store.py`'s
+  `RequestStore`/`app/reports.py`'s `ReportStore`) backed by a new
+  `geocode_cache` table (`migrations/versions/0004_geocode_cache.py`),
+  keyed by a normalized place name (`normalize_place_name()`:
+  lowercased, whitespace-collapsed) so "GMU", " gmu ", and "Gmu" all
+  hit the same row instead of three separate cache misses.
+  `app/geocoding.py`'s `geocode_place()` takes a new optional `cache`
+  parameter -- every existing direct call and this module's own mocked
+  unit tests omit it, unchanged behavior -- checked before
+  `_wait_for_rate_limit()`/the real Nominatim call on a hit, and saved
+  to after a successful real resolution on a miss; a hit skips both the
+  network call and the 1-request/second throttle entirely, since
+  nothing actually hits Nominatim that time. `app/main.py`'s
+  `lifespan()` wires up the real store on `app.state.geocode_cache`,
+  reusing `report_store`'s own `session_factory` rather than opening a
+  second connection pool against the same database; `app/router.py`'s
+  `GET /geocode` route now takes `request: Request` and passes
+  `request.app.state.geocode_cache` through.
+  Backend: **273 passed** (up from 266 -- 7 new tests in the new
+  `tests/test_geocode_cache.py`), clean `ruff`. Sandbox came up fresh
+  with no `fairfax_app` Postgres role or either database -- created
+  both by hand first, same as every prior Phase 5/6/7 run. `git diff
+  --stat -- frontend/ infra/` empty, so neither suite nor Terraform
+  tooling needed re-running. Full detail in `docs/RESULTS.md`'s Phase 7
+  entry. Morning run's 2-commit cap allowed one more, but per-IP rate
+  limiting still needs your call (above) and the k6/Locust load test
+  still needs a real staging URL, so there's nothing else in this task
+  safely ready to rush into a second commit.
+  Still not written: per-IP rate limiting (still needs your call
+  above) and the k6/Locust load test (blocked on Phase 5/6's "Needs
+  you" AWS steps). Also still open: the frontend's own security
+  headers. No decision needed from you on this piece.
 
 ### 94. Phase 8: portfolio polish
 - Do the Phase 8 section of `docs/BUILD_PLAN.md`.

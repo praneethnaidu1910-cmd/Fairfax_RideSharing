@@ -184,6 +184,14 @@ is what a client calls *before* `POST /requests`, not a change to that
 endpoint's shape. It 404s with a clear error for an unrecognized place
 rather than guessing.
 
+Results are cached in Postgres (`geocode_cache` table,
+`app/geocode_cache.py`, keyed by a case/whitespace-normalized place name
+— Phase 7's "cache geocode results in Postgres" per `docs/BUILD_PLAN.md`)
+in front of the real Nominatim call below. A repeat query for a place
+someone already looked up is a Postgres read, not a fresh network call —
+it also skips the 1-request/second throttle entirely, since nothing
+actually hits Nominatim on a cache hit.
+
 `pytest` only exercises this with the real Nominatim call mocked — this
 sandbox's own outbound network policy denies `nominatim.openstreetmap.org`
 outright, so automated runs can prove the request-shaping and
