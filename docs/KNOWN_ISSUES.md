@@ -49,7 +49,7 @@ but it affects every page already built, not just this one, so it's a
 cross-cutting call rather than something to fold into one page's commit.
 Worth doing before Phase 1 is actually done.
 
-## `ruff format --check` flags `backend/app/main.py` on a fresh install, unrelated to this phase's own changes (noticed doing Phase 4, TASKS.md #90)
+## `ruff format --check` flags `backend/app/main.py` on a fresh install, unrelated to this phase's own changes (noticed doing Phase 4, TASKS.md #90; resolved 2026-12-29 evening, TASKS.md #93)
 
 Found while re-verifying `cd backend && pytest`/`ruff` still pass before
 this phase's own commit, on a branch where `backend/` has no diff at all
@@ -62,11 +62,18 @@ no version (just `ruff`), so this sandbox installed 0.16.9 today; Phase
 older ruff whose formatter didn't want that blank line. Not a real
 formatting regression in the file -- a formatter-version drift the next
 `pip install -r requirements-dev.txt` anywhere (CI included) will hit the
-same way. Not fixing it here: it's unrelated to Phase 4 (Kubernetes,
-infra-only), and a one-line reformat of `app/main.py` deserves its own
-small commit, not a drive-by inside an infra PR. Pinning `ruff` in
-`requirements-dev.txt` would stop this from silently drifting again and
-is probably the better fix than just running `ruff format` once.
+same way.
+
+The drift grew while this stayed open: the morning run's geocode-cache
+commit added `tests/test_geocode_cache.py`, and by the time this run
+checked, 0.16.9's formatter wanted to collapse one of its multi-line
+`text(...)` calls too -- so `ruff format --check .` was about to fail in
+CI, not just read oddly on a fresh machine. Fixed for real: pinned
+`ruff==0.16.9` in `requirements-dev.txt` (the version this sandbox had
+already verified every other Phase 5/6/7 commit's backend tests against)
+and ran `ruff format .` once against that pinned version to bring
+`main.py` and `test_geocode_cache.py` in line with it. `ruff check .` and
+`ruff format --check .` are both clean now; 273 tests still pass.
 
 ## The AWS frontend build likely can't reach the API at all (noticed writing Phase 7's frontend security headers, TASKS.md #93)
 

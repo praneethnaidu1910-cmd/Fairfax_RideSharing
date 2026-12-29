@@ -69,9 +69,7 @@ def test_save_overwrites_an_existing_row_instead_of_erroring():
     engine = create_engine(os.environ["DATABASE_URL"], future=True)
     with engine.connect() as connection:
         count = connection.execute(
-            text(
-                "SELECT count(*) FROM geocode_cache WHERE normalized_query = :key"
-            ),
+            text("SELECT count(*) FROM geocode_cache WHERE normalized_query = :key"),
             {"key": normalize_place_name("Herndon")},
         ).scalar_one()
     engine.dispose()

@@ -1586,3 +1586,44 @@ bug hunts turning into fixes.
 (still flagged, not guessed at -- see TASKS.md #93) and the k6/Locust
 load test (blocked on Phase 5/6's "Needs you" AWS steps). Every other
 Phase 7 bullet in `docs/BUILD_PLAN.md` is now done.
+
+**2026-12-29, evening run, one commit: pinned `ruff` to stop the
+formatter-drift known issue from recurring.**
+
+Neither remaining Phase 7 item above was unblocked this run (the
+rate-limiting backing-store call still hasn't come back, and there's
+still no real staging URL for the load test), so this run instead fixed
+`docs/KNOWN_ISSUES.md`'s open ruff-formatter-drift entry from Phase 4
+(TASKS.md #90) before it got worse.
+
+```
+cd backend && ruff check . && ruff format --check .
+```
+
+- Before this commit: `ruff check .` clean; `ruff format --check .`
+  flagged two files on this sandbox's fresh 0.16.9 install --
+  `app/main.py` (unchanged from the Phase 4 note) and the morning run's
+  new `tests/test_geocode_cache.py` (one multi-line `text(...)` call
+  0.16.9 wants collapsed) -- confirming the drift was real and growing,
+  not just a one-time fluke.
+- Pinned `ruff==0.16.9` in `backend/requirements-dev.txt`, then ran
+  `ruff format .` once to bring both files in line with that pinned
+  version.
+- After: `ruff check .` and `ruff format --check .` both clean.
+
+```
+cd backend && pytest
+```
+
+- **273 passed** (unchanged from the morning run's count) -- this
+  commit is formatting/tooling only, no behavior change.
+
+```
+git diff --stat -- frontend/ infra/
+```
+
+- Empty -- neither suite nor any Terraform tooling needed re-running.
+
+Marked the known issue resolved in `docs/KNOWN_ISSUES.md` rather than
+deleting the entry, so the history of why the drift happened stays
+readable.

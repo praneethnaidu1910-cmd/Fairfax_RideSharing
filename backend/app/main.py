@@ -30,6 +30,7 @@ from app.store import RequestStore
 
 access_logger = logging.getLogger("app.access")
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Read fresh at startup, not once at import time: two create_app()

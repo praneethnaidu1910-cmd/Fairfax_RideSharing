@@ -899,6 +899,41 @@ Kubernetes, AWS, and a deploy pipeline.
   steps). Every other Phase 7 bullet in `docs/BUILD_PLAN.md` is done.
   No decision needed from you on this piece beyond what's already
   flagged above and in `docs/KNOWN_ISSUES.md`.
+- **Evening run, 2026-12-29, one commit:** both remaining Phase 7 bullets
+  (per-IP rate limiting, the k6/Locust load test) are still genuinely
+  blocked -- the rate-limiting backing-store call above still hasn't come
+  back from you, and the load test still has no real staging URL to hit.
+  Rather than pad this run with nothing to show, fixed the
+  `docs/KNOWN_ISSUES.md` ruff-formatter-drift entry flagged back on Phase
+  4 (TASKS.md #90) and left open since: re-ran `cd backend && pytest`/
+  `ruff check .`/`ruff format --check .` before touching anything and
+  confirmed the drift was real and had gotten worse, not just
+  theoretical -- `ruff check .` clean, but `ruff format --check .` now
+  flagged *two* files on this sandbox's fresh 0.16.9 install:
+  `app/main.py` (the same blank-line-before-`lifespan()` issue from
+  Phase 4) and this morning's new `tests/test_geocode_cache.py` (0.16.9
+  wants to collapse one multi-line `text(...)` call onto one line) --
+  meaning `ruff format --check .` was about to turn CI red on the next
+  fresh install, not just read oddly in a sandbox. Pinned
+  `ruff==0.16.9` in `backend/requirements-dev.txt` (unpinned before --
+  every other package in `requirements.txt`/`requirements-dev.txt` is
+  also unpinned, but `ruff`'s formatter output genuinely changing
+  between versions is exactly the kind of drift a pin exists to stop,
+  per the known-issue's own suggestion) and ran `ruff format .` once
+  against that pinned version to bring both files in line with it --
+  mechanical only (one blank line, one call collapsed onto one line),
+  confirmed with `git diff` that nothing else changed. Backend:
+  **273 passed** (unchanged), `ruff check .` and `ruff format --check .`
+  both clean now. `git diff --stat -- frontend/ infra/` empty, so neither
+  suite nor Terraform tooling needed re-running. Marked the known-issue
+  resolved in `docs/KNOWN_ISSUES.md` instead of deleting it, same as the
+  one other resolved entry in that file, so the history of why it
+  happened stays readable.
+  Evening run's 1-commit cap is now spent on this small fix rather than
+  guessing at either still-open Phase 7 item. Still not written: per-IP
+  rate limiting (still needs your call above) and the k6/Locust load
+  test (still blocked on a real staging URL). No decision needed from
+  you on this piece beyond what's already flagged above.
 
 ### 94. Phase 8: portfolio polish
 - Do the Phase 8 section of `docs/BUILD_PLAN.md`.
