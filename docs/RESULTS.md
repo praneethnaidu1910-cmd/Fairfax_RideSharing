@@ -1627,3 +1627,85 @@ git diff --stat -- frontend/ infra/
 Marked the known issue resolved in `docs/KNOWN_ISSUES.md` rather than
 deleting the entry, so the history of why the drift happened stays
 readable.
+
+**2026-12-30, morning run, one commit: wrote the load test and ran a
+local dry run -- not yet the real staging run this task's acceptance
+line needs.**
+
+Per-IP rate limiting is still blocked on the backing-store call flagged
+on 2026-12-27 (no response yet), and the real load test still needs a
+real staging URL (task 91/92's "Needs you" AWS steps), so this picked
+up the one remaining self-contained piece: writing `loadtest/locustfile.py`
+(Locust, `BrowseUser`/`RiderUser`, see its own docstring and
+`loadtest/README.md`) and proving it actually works end-to-end against
+a real running instance of this backend, since an unrun load-test script
+is worth nothing. This sandbox has no reachable staging URL, so this is
+**a local dry run against one `uvicorn` process on this machine**, not
+the real multi-replica staging run the acceptance line asks for --
+labeled as such everywhere it's written down, not just here.
+
+```
+service postgresql start
+sudo -u postgres psql -c "CREATE ROLE fairfax_app WITH LOGIN PASSWORD 'fairfax_app' SUPERUSER;"
+sudo -u postgres psql -c "CREATE DATABASE fairfax_ridesharing OWNER fairfax_app;"
+cd backend
+pip install -r requirements.txt -r requirements-dev.txt
+DATABASE_URL="postgresql+psycopg2://fairfax_app:fairfax_app@127.0.0.1:5432/fairfax_ridesharing" alembic upgrade head
+DATABASE_URL="postgresql+psycopg2://fairfax_app:fairfax_app@127.0.0.1:5432/fairfax_ridesharing" MATCHER_MODE=embedded \
+    uvicorn app.main:app --host 127.0.0.1 --port 8001 &
+cd ..
+pip install -r loadtest/requirements.txt
+locust -f loadtest/locustfile.py --host http://127.0.0.1:8001 --headless \
+    --users 40 --spawn-rate 10 --run-time 90s --csv loadtest/results/dry-run-local
+```
+
+- **40 concurrent simulated users** (≈6 `RiderUser`, ≈34 `BrowseUser`,
+  Locust's own weighted random split), 90 seconds, against one backend
+  process (`MATCHER_MODE=embedded`, the pre-Phase-3 pipeline, not the
+  separate `matcher` worker).
+- **1,607 requests total, 0 failures, 0 of them 5xx** -- confirmed by
+  reading the backend's own log for the run, not just Locust's own
+  count: no `error`/`exception`/`traceback` line appears in it at all.
+- `GET /requests` (1,481 requests): median 6ms, p95 9ms, p99 37ms, max
+  54ms.
+- `POST /requests` (75 requests): median 7ms, p95 35ms, p99 46ms, max
+  46ms.
+- `/matches: match received` (51 of the run's ~80 posted requests
+  actually found a real match within the window, the rest timed out
+  waiting the same way a real unmatched rider's page would): median
+  11ms (the fast case -- a compatible rider was already pooled when
+  this one posted), p95 6.7s, p99 7.59s, max 7.59s (the slow case --
+  this one had to wait for a compatible rider to post *after* it).
+  Both are real matching-pipeline behavior, not load-handling failure;
+  neither endpoint path (`POST /requests`, the WebSocket registration)
+  ever errored.
+- Raw Locust output: `loadtest/results/dry-run-local_stats.csv`,
+  `_failures.csv` (empty), `_exceptions.csv` (empty),
+  `_stats_history.csv`.
+
+```
+cd backend && pytest && ruff check . && ruff format --check .
+```
+
+- **273 passed** (unchanged), both lint checks clean -- this commit adds
+  no backend code, only `loadtest/` and docs.
+
+```
+git diff --stat -- frontend/ infra/
+```
+
+- Empty -- neither suite nor any Terraform tooling needed re-running.
+
+Sandbox came up fresh with no `fairfax_app` Postgres role, no database,
+and no `websocket-client`/`locust` installed -- all created/installed by
+hand first, same pattern every prior Phase 5/6/7 run already hit for
+the backend role/database half of it.
+
+Still not written/run: per-IP rate limiting (still needs the backing-
+store call above) and the **real** staging load test -- this dry run
+only shows the backend's own logic holds up under concurrent HTTP and
+WebSocket traffic on one process; it says nothing about the ALB, the
+multiple ECS/k8s `api` replicas, or the standalone `matcher` worker
+under load. Whoever has a real staging URL should run the exact command
+in `loadtest/README.md` and replace this entry with those numbers before
+marking task 93's acceptance line met.

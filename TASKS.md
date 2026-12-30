@@ -934,6 +934,41 @@ Kubernetes, AWS, and a deploy pipeline.
   rate limiting (still needs your call above) and the k6/Locust load
   test (still blocked on a real staging URL). No decision needed from
   you on this piece beyond what's already flagged above.
+- **Morning run, 2026-12-30, one commit:** wrote the load test itself --
+  `loadtest/locustfile.py` (Locust, picked over k6 since it's a plain
+  `pip install`, not a binary from a host outside this sandbox's
+  allow-list) with `BrowseUser` (GET /requests) and `RiderUser` (POST
+  /requests, then watches `/matches` for its own id, same registration
+  protocol `app/router.py`'s `stream_matches()` expects), plus
+  `loadtest/README.md` explaining what it covers and doesn't. Didn't
+  just write it and stop: ran it for real, end-to-end, against a real
+  `uvicorn app.main:app` instance on this sandbox (Postgres role/db
+  created by hand first, same as every Phase 5/6/7 run) -- 40
+  concurrent users, 90 seconds, 1,607 requests, **0 failures, 0 5xx**
+  (confirmed by reading the backend's own log, not just Locust's
+  count). Full numbers, the exact commands, and the raw CSVs are in
+  `docs/RESULTS.md`'s new Phase 7 entry.
+  This is **not** this task's real acceptance run -- it's one process
+  on this sandbox, not the real multi-replica staging deployment, and
+  there's still no staging URL to point at (task 91/92's "Needs you"
+  AWS steps). Labeled a "local dry run" everywhere it's written down
+  (`loadtest/README.md`, `README.md`'s new "Load testing" section,
+  `docs/RESULTS.md`), not claimed as the staging run. Backend: 273
+  passed (unchanged), clean `ruff`. `git diff --stat -- frontend/
+  infra/` empty, so neither suite nor Terraform tooling needed
+  re-running.
+  Morning run's 2-commit cap allowed one more, but per-IP rate limiting
+  is still sitting on the same unanswered backing-store question from
+  2026-12-27, and there's nothing else in this task that's both
+  self-contained and unblocked -- picking at either of those felt worse
+  than a clean single commit.
+  Still not written/run: per-IP rate limiting (still needs your call
+  above -- Postgres-backed vs. Redis/ElastiCache vs. AWS WAF) and the
+  **real** staging load test, which needs the same AWS account/`apply`
+  task 91's "Needs you" list already names. Once a real staging URL
+  exists, run the exact command in `loadtest/README.md` and replace the
+  dry-run entry in `docs/RESULTS.md` with those numbers -- that's what
+  actually closes this task's acceptance line, not the dry run above.
 
 ### 94. Phase 8: portfolio polish
 - Do the Phase 8 section of `docs/BUILD_PLAN.md`.

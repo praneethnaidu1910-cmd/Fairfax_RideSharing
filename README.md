@@ -434,3 +434,12 @@ weekly update schedule.
   changed) or `deploy` (runs after a merge, so it can't gate one).
 - Require branches to be up to date before merging.
 - Do not allow force pushes, and do not allow deletion of `main`.
+
+## Load testing
+
+`loadtest/locustfile.py` is a [Locust](https://locust.io/) script
+exercising request creation, browsing and N concurrent WebSocket
+clients watching `/matches` (`docs/BUILD_PLAN.md`'s Phase 7 bullet). See
+`loadtest/README.md` for how to run it against a real staging URL and
+why `docs/RESULTS.md`'s Phase 7 numbers so far are a local sandbox dry
+run, not that real run.
