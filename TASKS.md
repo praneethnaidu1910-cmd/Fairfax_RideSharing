@@ -1032,6 +1032,26 @@ Kubernetes, AWS, and a deploy pipeline.
   Morning run's 2-commit cap allowed one more, but the live-URL/screenshot
   piece is hard-blocked on you, not on more code, so there's nothing else
   in this task ready to rush into a second commit.
+- **Evening run, 2026-12-31, one commit:** picked up this task's own "tech
+  stack list" bullet, the one other piece of this task's acceptance line
+  that didn't need a live deployment. The "Built with" section only ever
+  named Phase 0/1's backend/frontend libraries -- nothing from Phases 2-7
+  (Docker, Compose, Kubernetes, Terraform's eight modules, the seven CI/CD
+  workflows, Locust) was listed. Rewrote it into six short groups, each
+  naming real files/modules rather than a generic claim -- checked every
+  linked path actually exists first. Also fixed a real stale claim caught
+  while rewriting it: the old text said the Dockerfile was "written but
+  not yet build-tested," but task #88 (Phase 2, 2026-12-20) actually built
+  and ran both images by hand in a sandbox; the README just never caught
+  up. Backend (273 passed, clean `ruff`) and frontend (33 passed, lint/
+  typecheck/build clean) both re-verified, unchanged -- full detail in
+  `docs/RESULTS.md`'s new Phase 8 entry. Evening run's 1-commit cap is now
+  spent.
+  Still not done: the live URL and screenshots/GIF (still hard-blocked on
+  task 91/92's AWS "Needs you" steps). Everything else this task's
+  acceptance line asks for -- the live URL aside -- is in the README now:
+  badges, the architecture diagram, a tech stack list, and "How to run."
+  No decision needed from you on this piece.
 
 ### 13. Deployment (manual only -- not for automated runs)
 - Get the API, frontend, and database onto a real public URL. This does

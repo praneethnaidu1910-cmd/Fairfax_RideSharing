@@ -123,12 +123,36 @@ The reasoning behind each choice is in
 
 ## Built with
 
-Backend: Python 3.11, FastAPI, SQLAlchemy, Alembic, PostgreSQL, H3,
-WebSockets, pytest, and a Dockerfile (written but not yet build-tested).
-Dependencies are in [backend/requirements.txt](backend/requirements.txt).
-Frontend: React 18, TypeScript (strict), Vite, React Router, TanStack
+**Backend:** Python 3.11, FastAPI, SQLAlchemy, Alembic, PostgreSQL, H3,
+WebSockets, pytest, ruff -- see
+[backend/requirements.txt](backend/requirements.txt).
+
+**Frontend:** React 18, TypeScript (strict), Vite, React Router, TanStack
 Query, react-hook-form + zod, CSS Modules, Vitest + React Testing Library,
-Playwright -- see [frontend/package.json](frontend/package.json).
+Playwright, oxlint -- see [frontend/package.json](frontend/package.json).
+
+**Containers & orchestration:** two multi-stage Dockerfiles
+([backend/Dockerfile](backend/Dockerfile),
+[frontend/Dockerfile](frontend/Dockerfile), both non-root, build-tested in
+the sandbox by actually running them -- see TASKS.md #88), Docker Compose
+for a local full stack ([docker-compose.yml](docker-compose.yml)), and
+Kubernetes manifests for a multi-replica `api`/single-replica `matcher`
+deployment with an HPA and PDBs ([k8s/base/](k8s/base/), tested against a
+local `kind` cluster in CI).
+
+**Infrastructure (AWS, written, not yet applied):** Terraform, eight
+modules under [infra/terraform/modules/](infra/terraform/modules/) --
+`network` (VPC), `ecr`, `iam` (GitHub Actions OIDC, no long-lived keys),
+`rds` (Postgres 16), `alb`, `ecs` (Fargate), `frontend` (S3 + CloudFront),
+and `observability` (CloudWatch alarms, AWS Budgets) -- `tflint` and
+`checkov` clean; see [infra/terraform/README.md](infra/terraform/README.md).
+
+**CI/CD:** seven GitHub Actions workflows under
+[.github/workflows/](.github/workflows/) (`backend`, `frontend`, `docker`
+with Trivy scanning, `k8s`, `compose-e2e`, `terraform` with `checkov`,
+`deploy`) plus Dependabot -- see "CI/CD and branch protection" below.
+
+**Load testing:** Locust ([loadtest/](loadtest/)).
 
 ## What it deliberately leaves out
 

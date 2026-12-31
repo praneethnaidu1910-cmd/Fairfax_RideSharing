@@ -1748,3 +1748,57 @@ git ls-tree -r --name-only origin/main -- .github/workflows/
 Still not done: the live URL and screenshots/GIF this phase's acceptance
 line also asks for -- both wait on task 91/92's "Needs you" AWS steps,
 same as the real staging load test above.
+
+### 2026-12-31, evening run: tech stack list, fixed a stale "Built with" claim
+
+No new code this commit -- `README.md`, `TASKS.md`, this file. Phase 7/92's
+remaining items (per-IP rate limiting, the real staging load test) are
+still genuinely blocked on a decision and an AWS account respectively, same
+as this morning's note; the live URL and screenshots are still blocked the
+same way. Picked up the one still-open, unblocked piece of this task's own
+acceptance line instead: BUILD_PLAN.md's Phase 8 bullet asks for "a tech
+stack list" in the README, and the existing "Built with" section only ever
+named the backend/frontend libraries from Phase 0/1 -- nothing from
+Phases 2-7 (Docker, Compose, Kubernetes, Terraform, the CI/CD workflows,
+Locust) was listed at all. Also caught a real stale claim while rewriting
+it: the old text said the Dockerfile was "written but not yet build-tested"
+-- TASKS.md #88 (Phase 2) actually built and ran both images by hand in a
+sandbox (`dockerd` started directly, both images built, migrations applied,
+`/healthz` passed as non-root, nginx proxied a real `POST /requests`) back
+on 2026-12-20; the README just never caught up. Rewrote the section into
+six short groups (backend, frontend, containers & orchestration,
+infrastructure, CI/CD, load testing), each naming the real files/modules
+(`infra/terraform/modules/` lists all eight by name) rather than a generic
+claim -- checked every linked path actually exists (`ls` on each) before
+writing it down, not assumed.
+
+```
+cd backend && pytest && ruff check . && ruff format --check .
+```
+
+- **273 passed** (unchanged), both lint checks clean. Sandbox came up fresh
+  with no `fairfax_app` Postgres role or either database, and neither
+  `requirements.txt` nor `requirements-dev.txt` installed -- created the
+  role/databases and ran `pip install` by hand first, same pattern every
+  prior Phase 5/6/7/8 run already hit.
+
+```
+cd frontend && npm ci && npm run test -- --run && npm run lint && npm run typecheck && npm run build
+```
+
+- **33 passed** (unchanged), lint clean (the same one known pre-existing
+  warning this morning's entry already names), typecheck clean, build
+  clean.
+
+No backend, frontend, or `.tf` file touched -- confirmed by `git diff
+--stat -- backend/ frontend/ infra/` being empty -- so nothing about this
+commit could have changed either suite's result; ran both anyway per this
+run's own rule to verify before writing any number down, not copy one from
+an earlier entry.
+
+Still not done: the live URL and screenshots/GIF (blocked on task 91/92's
+AWS "Needs you" steps). Everything else BUILD_PLAN.md's Phase 8 bullet
+asks for -- the live URL aside -- is now in the README: badges, the
+architecture diagram, a tech stack list, and "How to run" (the existing
+"Running locally" / "Running the full stack with Docker Compose" /
+"Running on Kubernetes" sections).
