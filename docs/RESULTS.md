@@ -1709,3 +1709,42 @@ multiple ECS/k8s `api` replicas, or the standalone `matcher` worker
 under load. Whoever has a real staging URL should run the exact command
 in `loadtest/README.md` and replace this entry with those numbers before
 marking task 93's acceptance line met.
+
+## Phase 8: portfolio polish (in progress)
+
+### 2026-12-31, morning run: README badges, architecture diagram, refreshed Status
+
+No new code this commit -- `README.md`, `TASKS.md`, this file. Re-ran both
+suites before writing any number into the README, rather than copy one
+from an earlier entry above:
+
+```
+cd backend && pytest && ruff check . && ruff format --check .
+```
+
+- **273 passed**, both lint checks clean (unchanged from Phase 7's last
+  entry). Sandbox came up fresh with no `fairfax_app` Postgres role or
+  either database -- created both by hand first, same as every prior
+  Phase 5/6/7 run.
+
+```
+cd frontend && npm test -- --run && npm run lint && npm run typecheck && npm run build
+```
+
+- **33 passed** (unchanged), lint clean (one known pre-existing warning,
+  same one Phase 7's frontend-security-headers entry already names),
+  typecheck clean, build clean.
+
+```
+git ls-tree -r --name-only origin/main -- .github/workflows/
+```
+
+- Empty -- none of the six badged workflows (`backend`, `frontend`,
+  `docker`, `k8s`, `compose-e2e`, `terraform`) have ever run on `main`
+  yet, since every phase that added one is still on its own open,
+  unmerged PR. The README's badge caption says this explicitly instead
+  of implying any of them are already live.
+
+Still not done: the live URL and screenshots/GIF this phase's acceptance
+line also asks for -- both wait on task 91/92's "Needs you" AWS steps,
+same as the real staging load test above.

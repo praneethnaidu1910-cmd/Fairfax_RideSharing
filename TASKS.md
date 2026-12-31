@@ -975,6 +975,63 @@ Kubernetes, AWS, and a deploy pipeline.
 - **Acceptance**: the README has the live URL, screenshots, the diagram,
   badges and "How to run", and `docs/RESULTS.md` holds every number I
   put on my resume.
+- **Decision I'm flagging, same reasoning as #93's:** started this phase's
+  branch (`feat/phase-8-portfolio-polish`, off
+  `feat/phase-7-production-hardening`'s tip) even though #93 itself isn't
+  in "Done" yet -- its own two remaining items (per-IP rate limiting,
+  the real staging load test) are both genuinely blocked on you, not on
+  more code, same as #91/#92 were when #93 branched ahead of them. The
+  parts of this task that don't need a live deployment (badges, an
+  architecture diagram, "How to run," refreshing stale numbers) are
+  unblocked regardless of where #93 lands, so I picked those up rather
+  than let a fourth run in a row add nothing. If you'd rather automated
+  runs sit idle until #91-93's PRs are merged, say so and I'll stop
+  branching ahead like this.
+- **Morning run, 2026-12-31, one commit:** README polish that needed no
+  live deployment -- CI badges for six of the seven workflows that
+  currently exist (`backend`, `frontend`, `docker`, `k8s`, `compose-e2e`,
+  `terraform`; `deploy` deliberately left off -- checked its trigger
+  before deciding, not assumed: unlike the other six, it only runs on a
+  push to `main`, no `pull_request` trigger, and actually rolls a real
+  deployment rather than being a repeatable check, so it isn't the kind
+  of badge a reader expects next to the others), a Mermaid
+  architecture diagram of the real AWS topology
+  (`infra/terraform/environments/staging/` -- CloudFront/S3, ALB, the two
+  `api`/one `matcher` Fargate services, RDS -- read straight from the
+  actual module names, not invented), and a rewritten "Status" section:
+  the old one still said "server-rendered web pages" and listed CI,
+  React, Compose, Kubernetes, Terraform and a deploy pipeline as "not
+  done yet" -- all of that has actually been written since 2026-12-15,
+  just not merged to `main` or deployed, which is a very different and
+  much less accurate story than what the README was telling a reader.
+  Re-ran both suites before writing any number down, not copied from an
+  earlier TASKS.md entry: `cd backend && pytest` (**273 passed**,
+  unchanged) and `ruff check .`/`ruff format --check .` (clean) after
+  creating a fresh `fairfax_app` role and both databases by hand, same as
+  every prior Phase 5/6/7 run; `cd frontend && npm test -- --run`
+  (**33 passed**, unchanged), `npm run lint` (clean, one known
+  pre-existing warning), `npm run typecheck`/`npm run build` (clean).
+  Checked the badges' own claim about themselves: `git ls-tree -r
+  --name-only origin/main -- .github/workflows/` comes back empty, so
+  none of the six badged workflows have ever run on `main` yet -- wrote
+  the caption under the badges to say exactly that (all six read "no
+  status" until that phase's PR lands) rather than imply some are already
+  live. Didn't add the live URL or screenshots/GIF this task's acceptance
+  line also asks for -- there's no deployed app yet to screenshot or
+  link, and a screenshot of a bare local dev server with no real users in
+  it wouldn't be the portfolio asset this bullet actually wants; both
+  stay open below. `docs/RESULTS.md` gets its own small Phase 8 entry for
+  today's re-measured numbers, same commit.
+  Still not done: the live URL and screenshots/GIF (both wait on task
+  91/92's AWS "Needs you" steps -- once there's a real deployed frontend,
+  screenshotting it with Playwright is a cheap follow-up, not a new
+  blocker), and a final pass over `docs/RESULTS.md` to make sure it's
+  genuinely the one place every resume number lives (it already is for
+  Phases 0/1/3/4/5/6/7 -- just flagging that this task's acceptance line
+  depends on it staying that way, not that anything's missing today).
+  Morning run's 2-commit cap allowed one more, but the live-URL/screenshot
+  piece is hard-blocked on you, not on more code, so there's nothing else
+  in this task ready to rush into a second commit.
 
 ### 13. Deployment (manual only -- not for automated runs)
 - Get the API, frontend, and database onto a real public URL. This does

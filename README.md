@@ -1,5 +1,21 @@
 # Fairfax RideSharing
 
+[![backend](https://github.com/praneethnaidu1910-cmd/Fairfax_RideSharing/actions/workflows/backend.yml/badge.svg)](https://github.com/praneethnaidu1910-cmd/Fairfax_RideSharing/actions/workflows/backend.yml)
+[![frontend](https://github.com/praneethnaidu1910-cmd/Fairfax_RideSharing/actions/workflows/frontend.yml/badge.svg)](https://github.com/praneethnaidu1910-cmd/Fairfax_RideSharing/actions/workflows/frontend.yml)
+[![docker](https://github.com/praneethnaidu1910-cmd/Fairfax_RideSharing/actions/workflows/docker.yml/badge.svg)](https://github.com/praneethnaidu1910-cmd/Fairfax_RideSharing/actions/workflows/docker.yml)
+[![k8s](https://github.com/praneethnaidu1910-cmd/Fairfax_RideSharing/actions/workflows/k8s.yml/badge.svg)](https://github.com/praneethnaidu1910-cmd/Fairfax_RideSharing/actions/workflows/k8s.yml)
+[![compose-e2e](https://github.com/praneethnaidu1910-cmd/Fairfax_RideSharing/actions/workflows/compose-e2e.yml/badge.svg)](https://github.com/praneethnaidu1910-cmd/Fairfax_RideSharing/actions/workflows/compose-e2e.yml)
+[![terraform](https://github.com/praneethnaidu1910-cmd/Fairfax_RideSharing/actions/workflows/terraform.yml/badge.svg)](https://github.com/praneethnaidu1910-cmd/Fairfax_RideSharing/actions/workflows/terraform.yml)
+
+These badges read each workflow's status on `main`. None of the six have
+run there yet -- every phase that added one still lives on its own open,
+unmerged `feat/phase-*` pull request (see "Status" below) -- so each shows
+"no status" until that PR lands; they'll start reflecting real CI runs
+once it does. `deploy.yml` (the CD pipeline, `.github/workflows/deploy.yml`)
+has no badge here on purpose -- it only triggers on a push to `main` and
+actually rolls a real deployment, so it isn't a repeatable check to show a
+reader, unlike the six above.
+
 A ride-pooling app built for a real community: about 1,000 students and
 professionals across Fairfax, Ashburn, Herndon, Chantilly, Reston and nearby
 Northern Virginia towns who coordinate shared rides in a WhatsApp group today.
@@ -12,17 +28,25 @@ anyone's exact location or contact details before a match.
 
 ## Status
 
-**Working and tested, not deployed.** The matching engine, JSON API, Postgres
-storage and server-rendered web pages are built, and the suite has **264
-passing tests** (as of 2026-12-15).
+**Built, tested, not deployed yet.** The matching engine, JSON API, Postgres
+storage, React + TypeScript frontend, Docker Compose stack, multi-replica
+live matching, Kubernetes manifests, AWS infrastructure in Terraform and a
+CI/CD pipeline are all written (see [docs/BUILD_PLAN.md](docs/BUILD_PLAN.md)
+for the 9 phases) -- **273 backend tests and 33 frontend tests passing** (as
+of 2026-12-31, `cd backend && pytest` / `cd frontend && npm test -- --run`).
 
-Not done yet, in the order I plan to do it (see
-[docs/BUILD_PLAN.md](docs/BUILD_PLAN.md)): continuous integration, a React and
-TypeScript frontend, a Docker Compose stack, live matching across several
-servers, Kubernetes manifests, AWS infrastructure in Terraform and a deploy
-pipeline. It also isn't open to real users: whether software-mediated
-cost-splitting counts as casual carpooling in Virginia is an open legal
-question that [SCOPE.md](SCOPE.md) says needs real research first.
+Each phase is its own branch and pull request that I review and merge by
+hand, so most of this isn't on `main` yet -- see the open
+[`feat/phase-*` branches](https://github.com/praneethnaidu1910-cmd/Fairfax_RideSharing/branches)
+for what's merge-ready versus still waiting on review. Two things stay
+undone everywhere: there's no real AWS account yet (so the Terraform in
+[infra/terraform/](infra/terraform/) has never actually been applied, and
+there's no live URL), and per-IP rate limiting is on hold for a backing-store
+decision -- Postgres (no new infra) versus Redis/AWS WAF -- flagged in
+`TASKS.md` #93, not guessed at. It also isn't open to real users: whether
+software-mediated cost-splitting counts as casual carpooling in Virginia is
+an open legal question that [SCOPE.md](SCOPE.md) says needs real research
+first.
 
 ## What it does
 
@@ -49,6 +73,34 @@ My request (live status and reveal), Report a problem. API: `POST
 /requests/<id>/mine`, `POST /requests/<id>/cancel`, `POST
 /requests/<id>/report`, `GET /geocode`, `WS /matches`, `GET /healthz`,
 `GET /readyz`.
+
+## Architecture
+
+The AWS topology `infra/terraform/environments/staging/` wires together
+(not yet applied -- see "Status" above):
+
+```mermaid
+flowchart TD
+    Browser["Rider's browser"]
+    CF["CloudFront + S3\n(modules/frontend)"]
+    ALB["ALB, HTTPS only\n(modules/alb)"]
+    API["ECS Fargate: api\n(2 tasks, modules/ecs)"]
+    Matcher["ECS Fargate: matcher\n(1 task, modules/ecs)"]
+    RDS["RDS Postgres 16\n(modules/rds)"]
+
+    Browser -->|static SPA| CF
+    Browser -->|JSON + WebSocket| ALB
+    ALB --> API
+    API -->|store request, NOTIFY| RDS
+    RDS -->|LISTEN| Matcher
+    Matcher -->|match found, NOTIFY| RDS
+    RDS -->|LISTEN, relay over WS| API
+```
+
+Locally, `docker-compose.yml` and `k8s/base/` run the same five pieces
+(`web` on nginx instead of CloudFront/S3, one Postgres instead of RDS) --
+see `docs/ARCHITECTURE.md` for the Phase 3 LISTEN/NOTIFY design behind the
+`api`/`matcher` split, with its own sequence diagram.
 
 ## How matching works
 
