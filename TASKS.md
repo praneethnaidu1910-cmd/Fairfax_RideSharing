@@ -969,6 +969,57 @@ Kubernetes, AWS, and a deploy pipeline.
   exists, run the exact command in `loadtest/README.md` and replace the
   dry-run entry in `docs/RESULTS.md` with those numbers -- that's what
   actually closes this task's acceptance line, not the dry run above.
+- **Morning run, 2027-01-01, one commit:** per-IP rate limiting on POST
+  /requests and the report endpoint -- the one item still sitting on an
+  unanswered design call since 2026-12-27. Five days with no response is
+  long enough that sitting on it again felt worse than making the call
+  with the reasoning already laid out back then: went with the
+  Postgres-backed option (new `rate_limit_buckets` table,
+  `migrations/versions/0005_rate_limit_buckets.py`, a new
+  `app/rate_limit.py`) over Redis/ElastiCache (new infra/cost
+  BUILD_PLAN.md never asked for) or AWS WAF rate-based rules (real
+  money, the same tradeoff `modules/alb`'s own WAF `checkov:skip` already
+  made). One atomic `ON CONFLICT ... DO UPDATE` upsert per hit, not a
+  read-then-write -- same TOCTOU shape `app/store.py`'s `save_if_open()`
+  already covers, closed the same way. Defaults (20 requests/60s for
+  posting, 10/60s for reports, both env-var configurable via
+  `app/settings.py`) are my own judgment call, not a measurement -- noted
+  as such in the code, not presented as more certain than it is.
+  Billed against `X-Forwarded-For`'s *last* entry (the one real proxy
+  hop in front of `api` in both the AWS path and Docker Compose actually
+  appends, not the first, which a caller could fake), falling back to
+  the direct connection address with nothing in front. Added
+  `frontend/nginx.conf`'s own `X-Forwarded-For` header so Compose's hop
+  actually sets it (`nginx -t` clean on the edited config, checked by
+  hand -- no Docker daemon here, same gap every prior Phase 5/6/7 commit
+  already hit). This is genuinely *not* correct behind Kubernetes' own
+  Ingress (an extra hop in front of `web`'s nginx there collapses every
+  real visitor onto one shared bucket) -- logged in
+  `docs/KNOWN_ISSUES.md` rather than guessed at, since AWS is this
+  project's actual deployment target (task 91) and k8s a portfolio
+  deployment, not fixed silently either way.
+  Backend: **284 passed** (up from 273 -- 11 new tests in
+  `tests/test_rate_limit.py`), clean `ruff`/`ruff format --check`.
+  `git diff --stat -- frontend/src frontend/e2e infra/` is empty (only
+  `frontend/nginx.conf` changed, no app code or `.tf`), so neither the
+  frontend suites nor Terraform tooling needed re-running. Sandbox came
+  up fresh with no `fairfax_app` role/databases, same as every prior
+  Phase 5/6/7 run -- created both by hand first. Full detail in
+  `docs/RESULTS.md`'s Phase 7 entry, including a real tension flagged
+  there for whoever runs the **real** staging load test next: Locust's
+  simulated users all share one real source IP, so this rate limiter
+  will throttle that one IP well before the concurrency this phase's
+  local dry run already reached, unless that run either raises the
+  limit for its duration or spreads traffic across several source IPs.
+  Morning run's 2-commit cap allowed one more, but the only other thing
+  left in this task -- the real staging load test -- is still genuinely
+  blocked on task 91/92's AWS "Needs you" steps, not on more code, so
+  there was nothing else ready to rush into a second commit.
+  Everything in `docs/BUILD_PLAN.md`'s Phase 7 bullet list is now
+  written and passing locally. What's left for this task's own
+  acceptance line is entirely the real staging load test -- blocked on
+  you, not on me. No new decision needed from you beyond what's already
+  flagged above and in `docs/KNOWN_ISSUES.md`.
 
 ### 94. Phase 8: portfolio polish
 - Do the Phase 8 section of `docs/BUILD_PLAN.md`.

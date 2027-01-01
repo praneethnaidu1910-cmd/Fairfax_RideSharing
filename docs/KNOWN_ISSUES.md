@@ -115,3 +115,32 @@ would need to list the ALB host too). This can't be verified end-to-end
 in this sandbox either way -- there's no real AWS account yet (task 91's
 own "Needs you" list) -- so it's a design call for a real run against a
 real `apply`, not something to guess at here.
+
+## Per-IP rate limiting collapses to one shared bucket behind Kubernetes' Ingress (TASKS.md #93)
+
+`backend/app/rate_limit.py`'s `get_client_ip()` bills a hit against
+`X-Forwarded-For`'s *last* entry, which is correct and spoof-resistant
+for the two deployments with exactly one real proxy hop in front of
+`api`: the ALB in Phase 5's AWS path (`infra/terraform/modules/alb`,
+which always appends the address it actually observed as the last
+entry, never the first), and Docker Compose's `frontend/nginx.conf`
+(same reasoning, now that it sets `X-Forwarded-For` via
+`$proxy_add_x_forwarded_for`).
+
+Kubernetes (Phase 4) has *two* hops in that same path --
+`k8s/base/ingress.yaml` routes everything to the `web` Service first,
+and `web`'s nginx (the same `frontend/nginx.conf`) proxies on to `api`
+from there. ingress-nginx sets the real visitor's IP as the first entry;
+`web`'s own append then adds a second, later entry -- `web`'s own pod
+IP, not the real visitor. Taking the last entry there picks up `web`'s
+pod, so every real visitor behind one Ingress collapses onto one shared
+rate-limit bucket instead of getting their own.
+
+Not fixing it now: the real fix is a configurable "how many trusted
+proxy hops are in front of me" setting (0 for a bare `uvicorn`, 1 for
+Compose/AWS, 2 for this k8s path), which is a real per-deployment
+decision, not a bug to guess the right number for blindly -- and Phase
+5's AWS path is the one this project is actually aimed at going live on
+(TASKS.md #91's own "going with Option A... the stronger resume piece"),
+with k8s as a portfolio/demo deployment rather than where real multi-
+visitor traffic is expected to land. Worth revisiting if that changes.

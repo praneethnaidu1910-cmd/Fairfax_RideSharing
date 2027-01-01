@@ -379,6 +379,24 @@ that actually terminate TLS at the edge (ALB/CloudFront). Not
 configurable by env var, unlike CORS above -- there's no legitimate
 reason for any deployment of this API to turn these off.
 
+**Rate limiting.** `POST /requests` and `POST /requests/{id}/report` are
+each rate-limited per IP, backed by Postgres rather than an in-process
+counter -- `api` runs more than one replica behind one load balancer
+(Kubernetes/ECS), so a counter kept in just one replica's memory would
+only ever catch its own share of an abuser's traffic. Defaults: 20
+requests/60s for posting a request, 10/60s for reports, both
+configurable via `RATE_LIMIT_WINDOW_SECONDS`,
+`RATE_LIMIT_MAX_REQUESTS_PER_WINDOW`, and
+`RATE_LIMIT_MAX_REPORTS_PER_WINDOW`. A blocked caller gets a `429` with a
+`Retry-After` header. Billed against `X-Forwarded-For`'s
+*last* entry -- the one this service's single proxy hop (the ALB,
+or `frontend/nginx.conf` in Compose) actually observed, not the first,
+which a caller could set to anything -- falling back to the direct
+connection's address when nothing is in front of this process at all.
+See `backend/app/rate_limit.py`'s own docstring for the full design, and
+`docs/KNOWN_ISSUES.md` for a known gap behind Kubernetes' two-hop
+Ingress+nginx path.
+
 **Frontend security headers.** `frontend/nginx.conf`'s `location /`
 (the one location actually serving something a browser renders --
 `/geocode`/`/requests`/`/matches` proxy straight through to the API,

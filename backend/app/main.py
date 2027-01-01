@@ -23,6 +23,7 @@ from app.live_matching import (
 )
 from app.logging_config import bind_request_id, configure_logging, reset_request_id
 from app.matching.engine import MatchingEngine
+from app.rate_limit import RateLimiter
 from app.reports import ReportStore
 from app.router import router as requests_router
 from app.settings import Settings
@@ -79,6 +80,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # rather than opening a second connection pool against the same
     # database.
     app.state.geocode_cache = GeocodeCacheStore(session_factory)
+
+    # TASKS.md #93 (BUILD_PLAN.md Phase 7): one RateLimiter per rate-limited
+    # route, each with its own bucket_prefix/limit -- see app/rate_limit.py's
+    # own docstring for why this is Postgres-backed (shared across replicas)
+    # rather than a process-local counter, and why each route gets its own
+    # instance instead of one shared by both.
+    app.state.request_rate_limiter = RateLimiter(
+        session_factory,
+        bucket_prefix="create_request",
+        limit=settings.rate_limit_max_requests_per_window,
+        window_seconds=settings.rate_limit_window_seconds,
+    )
+    app.state.report_rate_limiter = RateLimiter(
+        session_factory,
+        bucket_prefix="report_request",
+        limit=settings.rate_limit_max_reports_per_window,
+        window_seconds=settings.rate_limit_window_seconds,
+    )
 
     background_task: "asyncio.Task[None]"
     if matcher_mode == "external":

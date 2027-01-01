@@ -74,3 +74,22 @@ class GeocodeCacheORM(Base):
     lat = Column(Float, nullable=False)
     lng = Column(Float, nullable=False)
     created_at = Column(DateTime(timezone=False), nullable=False)
+
+
+class RateLimitBucketORM(Base):
+    """Backs app/rate_limit.py's RateLimiter (TASKS.md #93 / BUILD_PLAN.md
+    Phase 7: "rate-limit POST /requests and the report endpoint per IP").
+    One row per (route, client IP) pair, holding a fixed window's own
+    start and this window's count so far -- a plain Python/in-process
+    counter would only ever see its own replica's share of one IP's
+    traffic (`api` runs 2 Fargate tasks/k8s replicas behind one ALB/
+    Ingress, Phase 4/5), so Postgres is the shared store every replica
+    already has a connection to, same reasoning app/reports.py's
+    ReportStore and app/geocode_cache.py's GeocodeCacheStore already use
+    this database instead of process memory for."""
+
+    __tablename__ = "rate_limit_buckets"
+
+    key = Column(String, primary_key=True)
+    window_start = Column(Integer, nullable=False)
+    count = Column(Integer, nullable=False)
