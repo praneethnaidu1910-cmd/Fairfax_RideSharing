@@ -108,6 +108,48 @@ network latency, CDN, or concurrent load -- a real, unthrottled production
 deploy (Phase 5) is a meaningfully different measurement, and belongs here
 as its own dated entry once it exists.
 
+## Phase 2: containers and the local full stack
+
+**2026-12-20**, commit `29e77c7`, backend suite run locally in the sandbox
+(local Postgres 16) after rewriting `backend/Dockerfile` as a multi-stage,
+non-root build and adding `frontend/Dockerfile`, `docker-compose.yml`, and
+`.github/workflows/docker.yml`:
+
+```
+cd backend && pytest
+cd backend && ruff check . && ruff format --check .
+```
+
+- 247 passed, 0 failed. `ruff check`/`ruff format --check` both clean --
+  none of this phase's changes touch matching/scoring code or existing
+  tests.
+
+```
+cd frontend && npm run lint && npm run typecheck && npm test -- --run && npm run build
+```
+
+- 33 passed. Lint, typecheck, and build all clean.
+
+**Same commit**, the actual container verification, run for real against
+Docker (`dockerd` started directly in this sandbox; `service docker`'s
+init script fails on a `ulimit` permission error here) with the
+*committed* Dockerfiles and `docker-compose.yml` unmodified: both images
+build; `alembic upgrade head` run as the `migrate` service applies all
+three migrations cleanly against a fresh `postgres:16-alpine`; `api`
+passes its own `/healthz` as the non-root `appuser`; `web` starts nginx,
+serves the built SPA at `/`, falls back to `index.html` for a deep link
+like `/browse`, gzips the response, and proxies `POST /requests` through
+to the real FastAPI app (hit real validation on a deliberately incomplete
+body, proving the round trip).
+
+Not run here (needs CI, or the person reviewing this PR): the acceptance
+criterion's own `make up` plus the real Playwright suite against the
+compose stack specifically
+(`PLAYWRIGHT_BASE_URL=http://localhost npx playwright test`), and the
+`docker.yml` CI workflow's Trivy scan (no general internet access from a
+build container in this sandbox). See TASKS.md #88's own "Not run here"
+note for the full detail and the exact commands still needed.
+
 ## Phase 3: live matching across several replicas
 
 **2026-12-21**, backend suite, run locally in the sandbox (Python 3.13.18,

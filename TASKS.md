@@ -1052,6 +1052,34 @@ Kubernetes, AWS, and a deploy pipeline.
   acceptance line asks for -- the live URL aside -- is in the README now:
   badges, the architecture diagram, a tech stack list, and "How to run."
   No decision needed from you on this piece.
+- **Evening run, 2027-01-01, one commit (docs only):** checked this task's
+  own acceptance line again ("`docs/RESULTS.md` holds every number I put on
+  my resume") against what's actually in that file, and found a real gap:
+  Phase 2 never got its own section. Every other phase (0, 1, 3-8) has one,
+  but Phase 2's measured numbers -- 247 backend tests passed, 33 frontend
+  tests passed, plus the real Docker build/run verification task #88's own
+  note describes -- only ever lived in TASKS.md, not in the one file this
+  task's acceptance line says should hold them. Added a `## Phase 2` section
+  to `docs/RESULTS.md` (commit `29e77c7`, 2026-12-20) with those same
+  numbers and the same "not run here" caveats (the compose-stack Playwright
+  run, the Trivy scan) task #88 already flagged -- wrote nothing new, just
+  gave Phase 2 the same place every other phase already has.
+  Didn't touch any backend/frontend/infra file -- confirmed with `git diff
+  --stat` showing only `docs/RESULTS.md` -- so this commit couldn't have
+  changed any suite's result, but re-ran both anyway rather than just assume
+  that: started Postgres, created a fresh `fairfax_app` role and both
+  databases by hand (this sandbox came up with neither), `cd backend &&
+  pytest` (273 passed, unchanged) and `ruff check .`/`ruff format --check .`
+  (both clean). Didn't re-run the frontend suite or any Terraform tooling --
+  nothing under `frontend/` or `infra/` changed either.
+  Evening run's 1-commit cap is now spent on this small fix.
+  Still not done, same as every prior note above: the live URL and
+  screenshots/GIF, both hard-blocked on task 91/92's AWS "Needs you" steps.
+  No decision needed from you on this piece. I'm on
+  `feat/phase-8-portfolio-polish`; its own PR link is the same one task
+  91-93 already point you to for the phases ahead of it on the same branch
+  chain (see task 93's "Decision I'm flagging" note on why these branch
+  ahead of unmerged predecessors).
 
 ### 13. Deployment (manual only -- not for automated runs)
 - Get the API, frontend, and database onto a real public URL. This does
