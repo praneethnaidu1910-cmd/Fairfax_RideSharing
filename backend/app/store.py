@@ -31,13 +31,17 @@ from app.schemas import (
 )
 
 
-def _schedule_to_row(schedule: "OneOffSchedule | RecurringSchedule") -> tuple[str, dict]:
+def _schedule_to_row(
+    schedule: "OneOffSchedule | RecurringSchedule",
+) -> tuple[str, dict]:
     if isinstance(schedule, OneOffSchedule):
         return "one_off", schedule.model_dump(mode="json")
     return "recurring", schedule.model_dump(mode="json")
 
 
-def _row_to_schedule(schedule_type: str, payload: dict) -> "OneOffSchedule | RecurringSchedule":
+def _row_to_schedule(
+    schedule_type: str, payload: dict
+) -> "OneOffSchedule | RecurringSchedule":
     if schedule_type == "one_off":
         return OneOffSchedule(**payload)
     return RecurringSchedule(**payload)
@@ -156,7 +160,9 @@ class RequestStore:
             session.commit()
             return result.rowcount > 0
 
-    def save_pair_if_both_open(self, request_a: RideRequest, request_b: RideRequest) -> bool:
+    def save_pair_if_both_open(
+        self, request_a: RideRequest, request_b: RideRequest
+    ) -> bool:
         """The matching engine's own counterpart to save_if_open() above --
         a match is always a *pair* of writes (both sides flip OPEN ->
         MATCHED together), and save_if_open()'s single-row atomicity alone

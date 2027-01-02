@@ -43,10 +43,12 @@ question that [SCOPE.md](SCOPE.md) says needs real research first.
   the pickups and drop-offs are, the difference in direction, and the minutes
   of time overlap.
 
-Pages: `/new` (post), `/browse` (open requests), `/mine/<id>` (live status
-and reveal). API: `POST /requests`, `GET /requests`, `GET /requests/<id>`,
-`POST /requests/<id>/cancel`, `POST /requests/<id>/report`, `GET /geocode`,
-`WS /matches`, `GET /healthz`.
+Frontend: the React app in [frontend/](frontend/) -- Post a ride, Browse,
+My request (live status and reveal), Report a problem. API: `POST
+/requests`, `GET /requests`, `GET /requests/<id>`, `GET
+/requests/<id>/mine`, `POST /requests/<id>/cancel`, `POST
+/requests/<id>/report`, `GET /geocode`, `WS /matches`, `GET /healthz`,
+`GET /readyz`.
 
 ## How matching works
 
@@ -69,10 +71,12 @@ The reasoning behind each choice is in
 
 ## Built with
 
-Python 3.11, FastAPI, SQLAlchemy, Alembic, PostgreSQL, H3, WebSockets, Jinja
-templates with plain JavaScript, pytest, and a backend Dockerfile (written but
-not yet build-tested). Dependencies are in
-[backend/requirements.txt](backend/requirements.txt).
+Backend: Python 3.11, FastAPI, SQLAlchemy, Alembic, PostgreSQL, H3,
+WebSockets, pytest, and a Dockerfile (written but not yet build-tested).
+Dependencies are in [backend/requirements.txt](backend/requirements.txt).
+Frontend: React 18, TypeScript (strict), Vite, React Router, TanStack
+Query, react-hook-form + zod, CSS Modules, Vitest + React Testing Library,
+Playwright -- see [frontend/package.json](frontend/package.json).
 
 ## What it deliberately leaves out
 
@@ -121,6 +125,57 @@ migrations at the start of the run and truncating `ride_requests` between
 tests. Override with `DATABASE_URL` if your local Postgres role/database
 names differ from the default `fairfax_app`/`fairfax_ridesharing_test`.
 
+## Running the full stack with Docker Compose
+
+This spins up Postgres, a one-off migration, the matcher worker, the API,
+and the frontend (built and served by nginx) together — no local Python
+or Node install needed.
+
+```bash
+cp .env.example .env   # edit it if you want non-default Postgres creds
+make up                # docker compose up --build -d
+```
+
+The app is then at `http://localhost`. `frontend/nginx.conf` serves the
+built SPA and reverse-proxies `/requests`, `/geocode`, and the `/matches`
+WebSocket to the `api` container, so the browser only ever talks to one
+origin. `make down` tears the stack down; `make logs` tails it.
+
+Live matching itself runs in the separate `matcher` service, not in
+`api` — see `docs/ARCHITECTURE.md` for why (Phase 3: more than one `api`
+replica needs to share one matching pool, fanned out over Postgres
+LISTEN/NOTIFY rather than an in-process queue).
+
+## Running on Kubernetes
+
+`k8s/base/` plus a `k8s/overlays/local/` overlay (Kustomize) run the same
+`api`/`matcher`/`web` topology above as Kubernetes Deployments instead of
+Compose services, with a Postgres `StatefulSet` for local/kind use only —
+see `docs/ARCHITECTURE.md`'s Kubernetes section for how each piece maps
+onto the design Phase 3 already built. Needs `kubectl`, `kustomize` and
+[`kind`](https://kind.sigs.k8s.io/) (plus ingress-nginx's
+[kind-specific manifest](https://kind.sigs.k8s.io/docs/user/ingress/)
+for the Ingress):
+
+```bash
+kind create cluster --config k8s/kind-config.yaml
+kubectl apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-v1.11.3/deploy/static/provider/kind/deploy.yaml
+
+docker build -t fairfax-api:local backend
+docker build -t fairfax-web:local frontend
+kind load docker-image fairfax-api:local
+kind load docker-image fairfax-web:local
+
+cp k8s/overlays/local/secret.env.example k8s/overlays/local/secret.env   # edit for non-default creds
+kubectl apply -k k8s/overlays/local
+```
+
+The app is then at `http://127.0.0.1:8880` (the hostPort `k8s/kind-config.yaml`
+maps onto the Ingress). `.github/workflows/k8s.yml` runs this same sequence
+in CI against a fresh kind cluster on every PR, including the migration
+Job, the rollout waits, a smoke test and a short Playwright subset through
+the Ingress.
+
 ## Geocoding: place names to coordinates
 
 `GET /geocode?q=<place name>` (TASKS.md #10) wraps Nominatim (OpenStreetMap)
@@ -128,6 +183,14 @@ to turn something like "GMU" or "Fairfax Corner" into a `{lat, lng}` — this
 is what a client calls *before* `POST /requests`, not a change to that
 endpoint's shape. It 404s with a clear error for an unrecognized place
 rather than guessing.
+
+Results are cached in Postgres (`geocode_cache` table,
+`app/geocode_cache.py`, keyed by a case/whitespace-normalized place name
+— Phase 7's "cache geocode results in Postgres" per `docs/BUILD_PLAN.md`)
+in front of the real Nominatim call below. A repeat query for a place
+someone already looked up is a Postgres read, not a fresh network call —
+it also skips the 1-request/second throttle entirely, since nothing
+actually hits Nominatim on a cache hit.
 
 `pytest` only exercises this with the real Nominatim call mocked — this
 sandbox's own outbound network policy denies `nominatim.openstreetmap.org`
@@ -215,38 +278,18 @@ curl "http://127.0.0.1:8000/requests/<request-a-id>"                            
 
 ## Web frontend: submit, browse, and watch for a live match
 
-With the server running (`uvicorn app.main:app --reload` from `backend/`),
-`GET /new` (TASKS.md #11) is the structured intake form -- type a place name
-in the pickup/destination fields and it geocodes to lat/lng in the
-background (TASKS.md #10) before the form posts. Submitting redirects to
-`GET /mine/<request-id>` (TASKS.md #12), which opens a WebSocket to
-`/matches` and reveals the counterpart's real pickup point and contact the
-moment a match is found -- no page reload. `GET /browse` lists every open
-request in the same coarse, privacy-safe shape `GET /requests` returns.
+The UI is the React + TypeScript app in [frontend/](frontend/) (TASKS.md
+#87) -- Post a ride, Browse, My request (live status and match reveal over
+the `/matches` WebSocket, with reconnect/backoff), and Report a problem,
+all talking to the same JSON API documented above. See
+[frontend/README.md](frontend/README.md) for how to run it.
 
-Manual smoke test, the UI equivalent of the WebSocket/curl one above --
-this is what TASKS.md #12's acceptance criterion asks for, since there's no
-browser in this project's automated test sandbox to drive two tabs at once:
-
-1. Open `http://127.0.0.1:8000/new` in **two separate browser tabs**.
-2. In tab 1, post a one-off request (e.g. Fairfax -> Aldie, a departure
-   window a couple hours out). You land on `/mine/<id>`, showing "Waiting
-   for a match..."
-3. In tab 2, post a compatible request (close-but-not-identical origin,
-   same destination, an overlapping window -- mirroring the root README's
-   curl example above).
-4. Both tabs should update **within a second or two, without reloading**:
-   tab 1 shows tab 2's rider/contact/pickup/dropoff, and vice versa.
-
-Verified this exact flow with a headless-Chromium (Playwright) script
-against a live server in this sandbox, since `/geocode`'s own real-network
-call is blocked here the same way TASKS.md #10 already documents -- the
-script stubs that one endpoint and drives the rest of the app for real: two
-tabs, two posted requests, both reveals appearing live. That run also
-caught a real bug fixed alongside this: `app/static/app.js` was treating
-any failed `/geocode` call (including a transient 500) the same as a
-confirmed 404 "place not found," silently wiping out a field the rider had
-already filled in correctly.
+The backend used to also serve a server-rendered (Jinja2) version of these
+same three pages directly -- `/new`, `/browse`, `/mine/<id>` -- as the
+original, no-build-step UI. Those routes, their templates and their
+hand-written JavaScript are gone now that the React pages cover the same
+ground; the JSON API and the `/matches` WebSocket they both sat on top of
+are unchanged.
 
 ## Data retention
 
@@ -280,11 +323,15 @@ This section is the rest of it -- the part that doesn't touch an account or
 spend money, so task 13 itself is just "sign up for hosting and point it at
 this."
 
-**Health check.** `GET /healthz` actually exercises the database connection
-(`SELECT 1`), not just "is the process running" -- it returns `200
-{"status": "ok"}` when Postgres is reachable and `503
-{"status": "error", ...}` when it isn't, which is what a hosting platform's
-health check/readiness probe should poll.
+**Health checks.** `GET /healthz` is liveness only -- is the process up and
+able to answer HTTP at all; it always returns `200 {"status": "ok"}` once
+the app has started. `GET /readyz` is readiness: it exercises the database
+connection (`SELECT 1`) and returns `200 {"status": "ok"}` when Postgres is
+reachable or `503 {"status": "error", ...}` when it isn't. A hosting
+platform's load balancer / readiness probe should poll `/readyz`; its
+liveness probe (the one that restarts a container on failure) should poll
+`/healthz`, so a Postgres blip stops traffic without restarting an
+otherwise-healthy process.
 
 **Container image.** `backend/Dockerfile` builds the app and runs
 `alembic upgrade head` on every container start (a no-op once the schema's
@@ -321,7 +368,96 @@ default, same as running locally) means no CORS middleware is added at all
 export ALLOWED_ORIGINS="https://your-frontend-domain.example"
 ```
 
+**Security headers.** Every response carries a fixed set of
+browser-hardening headers: `X-Content-Type-Options: nosniff`,
+`X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control:
+no-store` (this is a JSON API with no HTML of its own to render, and its
+bodies are the same coarse-area/fuzzed-time pre-match and exact-contact
+post-match data SCOPE.md's privacy rules cover -- nothing a cache or a
+frame should hold onto), and `Strict-Transport-Security` for deployments
+that actually terminate TLS at the edge (ALB/CloudFront). Not
+configurable by env var, unlike CORS above -- there's no legitimate
+reason for any deployment of this API to turn these off.
+
+**Rate limiting.** `POST /requests` and `POST /requests/{id}/report` are
+each rate-limited per IP, backed by Postgres rather than an in-process
+counter -- `api` runs more than one replica behind one load balancer
+(Kubernetes/ECS), so a counter kept in just one replica's memory would
+only ever catch its own share of an abuser's traffic. Defaults: 20
+requests/60s for posting a request, 10/60s for reports, both
+configurable via `RATE_LIMIT_WINDOW_SECONDS`,
+`RATE_LIMIT_MAX_REQUESTS_PER_WINDOW`, and
+`RATE_LIMIT_MAX_REPORTS_PER_WINDOW`. A blocked caller gets a `429` with a
+`Retry-After` header. Billed against `X-Forwarded-For`'s
+*last* entry -- the one this service's single proxy hop (the ALB,
+or `frontend/nginx.conf` in Compose) actually observed, not the first,
+which a caller could set to anything -- falling back to the direct
+connection's address when nothing is in front of this process at all.
+See `backend/app/rate_limit.py`'s own docstring for the full design, and
+`docs/KNOWN_ISSUES.md` for a known gap behind Kubernetes' two-hop
+Ingress+nginx path.
+
+**Frontend security headers.** `frontend/nginx.conf`'s `location /`
+(the one location actually serving something a browser renders --
+`/geocode`/`/requests`/`/matches` proxy straight through to the API,
+which already sets the headers above on its own responses) carries the
+same `X-Content-Type-Options`/`X-Frame-Options`/`Referrer-Policy` plus a
+`Content-Security-Policy` scoped to `'self'` everywhere: this SPA has no
+CDN, web font, or third-party script, and `VITE_API_BASE_URL` stays `''`
+in production, so every real request it makes is same-origin. Verified
+by hand against the real `nginx` binary and the real `npm run build`
+output (this sandbox has no Docker daemon to build/run the actual
+container) -- the headers land correctly on the index page, a static
+asset, and a client-side route's SPA-fallback response, and a headless
+Chromium load against that same server produced no CSP violation and no
+console error.
+
 **Debug.** FastAPI's own `debug` flag already defaults to `False` and
 nothing in `app/main.py` turns it on, so there's no production/dev config
 split to get wrong here -- noting it since task 18 asked for this to be a
 documented, deliberate choice rather than an unexamined default.
+
+## CI/CD and branch protection
+
+Every push/PR runs `backend` (lint, tests, coverage, a `gitleaks` scan),
+`frontend` (lint, typecheck, tests, build), `docker` (image builds +
+Trivy scans on `backend`/`frontend`), `k8s` (a `kind` cluster + a
+Playwright subset through its Ingress), `compose-e2e` (the full
+Playwright suite, both viewport projects, against the real
+`docker-compose.yml` stack -- including `match-and-reveal.spec.ts` and
+`cancel.spec.ts`'s two-browser-context races over the live `/matches`
+WebSocket, which `k8s`'s own job deliberately skips) and `terraform`
+(`fmt`/`validate`/`tflint`/`checkov`, plus a PR-only plan comment) -- see
+`.github/workflows/`. `.github/workflows/deploy.yml` runs on every push
+to `main`: it builds and pushes images, runs the database migration,
+rolls `api`/`matcher` on ECS, uploads the frontend to S3, invalidates
+CloudFront, and smoke-tests the result; it no-ops with a `::notice::`
+until the AWS account and its repo secret/variables exist (TASKS.md
+#92's "Needs you"). `.github/dependabot.yml` keeps `pip`, `npm`,
+`github-actions` and every `terraform` directory's dependencies on a
+weekly update schedule.
+
+**Branch protection (do by hand, in GitHub's Settings -> Branches, for
+`main`) -- not something an automated run can turn on for itself:**
+
+- Require a pull request before merging (no direct pushes to `main`).
+- Require these status checks to pass before merging: `backend / test`,
+  `backend / gitleaks`, `frontend / test`, both of `docker`'s
+  `build-and-scan` matrix checks (one per image, `backend` and
+  `frontend`), `k8s / kind`, `compose-e2e / playwright`, and
+  `terraform / checks`. GitHub's branch protection UI lists the exact
+  check names to pick from once each workflow has run at least once --
+  pick the `test`/`checks`/`kind`/`build-and-scan`/`playwright` jobs, not
+  `terraform / plan` (PR-only, and only when `infra/terraform/**`
+  changed) or `deploy` (runs after a merge, so it can't gate one).
+- Require branches to be up to date before merging.
+- Do not allow force pushes, and do not allow deletion of `main`.
+
+## Load testing
+
+`loadtest/locustfile.py` is a [Locust](https://locust.io/) script
+exercising request creation, browsing and N concurrent WebSocket
+clients watching `/matches` (`docs/BUILD_PLAN.md`'s Phase 7 bullet). See
+`loadtest/README.md` for how to run it against a real staging URL and
+why `docs/RESULTS.md`'s Phase 7 numbers so far are a local sandbox dry
+run, not that real run.

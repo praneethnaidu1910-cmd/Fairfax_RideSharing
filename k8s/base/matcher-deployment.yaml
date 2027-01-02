@@ -1,0 +1,88 @@
+# Same image as `api` -- no separate Dockerfile, just a different
+# command, exactly like the `matcher` service in docker-compose.yml
+# (docs/ARCHITECTURE.md: exactly one replica, nothing here partitions
+# work between two matchers).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: matcher
+spec:
+  replicas: 1
+  strategy:
+    # The default (RollingUpdate) would briefly run the old and new
+    # matcher Pod together -- two writers racing the same pool, the one
+    # thing this process can't tolerate (see app/matcher_main.py's own
+    # docstring). Recreate costs a few seconds of no matcher at all
+    # during a rollout, which is fine: app/matcher_main.py's own
+    # reconciliation sweep catches up on anything posted in that gap,
+    # same safety net a plain restart already relies on.
+    type: Recreate
+  selector:
+    matchLabels:
+      app: matcher
+  template:
+    metadata:
+      labels:
+        app: matcher
+    spec:
+      containers:
+        - name: matcher
+          image: fairfax-api:latest
+          imagePullPolicy: IfNotPresent
+          command: ["python", "-m", "app.matcher_main"]
+          envFrom:
+            - secretRef:
+                name: fairfax-secrets
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          # This process serves no HTTP endpoint (it only holds a
+          # Postgres connection and a LISTEN socket), so there's no
+          # /healthz to probe here the way api/web have. Checking for the
+          # process itself in /proc is the same spirit as the Dockerfiles'
+          # own `python -c "...urllib..."` HEALTHCHECK one directory up --
+          # plain Python, no extra OS package (procps/pgrep isn't in the
+          # python:3.11-slim image) -- just confirming the one process
+          # this container exists to run is still there.
+          readinessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - |
+                  import os, sys
+                  needle = b"app.matcher_main"
+                  for pid in filter(str.isdigit, os.listdir("/proc")):
+                      try:
+                          with open(f"/proc/{pid}/cmdline", "rb") as f:
+                              if needle in f.read():
+                                  sys.exit(0)
+                      except OSError:
+                          continue
+                  sys.exit(1)
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - |
+                  import os, sys
+                  needle = b"app.matcher_main"
+                  for pid in filter(str.isdigit, os.listdir("/proc")):
+                      try:
+                          with open(f"/proc/{pid}/cmdline", "rb") as f:
+                              if needle in f.read():
+                                  sys.exit(0)
+                      except OSError:
+                          continue
+                  sys.exit(1)
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            failureThreshold: 3

@@ -379,7 +379,9 @@ def test_ride_request_create_rejects_a_nul_character_in_rider_id_or_contact(fiel
 
 
 @pytest.mark.parametrize("field", ["rider_id", "contact"])
-def test_ride_request_create_rejects_a_rider_id_or_contact_past_the_length_ceiling(field):
+def test_ride_request_create_rejects_a_rider_id_or_contact_past_the_length_ceiling(
+    field,
+):
     # Field(min_length=1) put a floor on rider_id/contact but never a
     # ceiling -- app/models.py's backing columns are a plain SQLAlchemy
     # String (no length), so Postgres stores whatever comes in without
@@ -389,11 +391,15 @@ def test_ride_request_create_rejects_a_rider_id_or_contact_past_the_length_ceili
     # back a real 201, and the following GET /requests response -- the
     # open list every anonymous caller polls -- was itself 5MB+.
     with pytest.raises(ValidationError):
-        RideRequestCreate(**_create_payload(**{field: "a" * (MAX_TEXT_FIELD_LENGTH + 1)}))
+        RideRequestCreate(
+            **_create_payload(**{field: "a" * (MAX_TEXT_FIELD_LENGTH + 1)})
+        )
 
 
 @pytest.mark.parametrize("field", ["rider_id", "contact"])
-def test_ride_request_create_keeps_a_rider_id_or_contact_exactly_at_the_length_ceiling(field):
+def test_ride_request_create_keeps_a_rider_id_or_contact_exactly_at_the_length_ceiling(
+    field,
+):
     # The fix above must not reject a real value that merely reaches the
     # ceiling -- only one that runs past it.
     req = RideRequestCreate(**_create_payload(**{field: "a" * MAX_TEXT_FIELD_LENGTH}))

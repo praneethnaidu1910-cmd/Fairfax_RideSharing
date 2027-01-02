@@ -1,0 +1,28 @@
+# One backend for everything, same as frontend/nginx.conf's own job in
+# Docker Compose: the browser only ever talks to one origin, and `web`'s
+# nginx is what proxies /requests, /geocode and /matches on to the `api`
+# Service from there. So the Ingress itself only needs to route
+# everything to `web`, not duplicate that routing a second time.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: fairfax
+  annotations:
+    # The `/matches` WebSocket (frontend/src/api/client.ts) is long-lived
+    # -- ingress-nginx's own defaults (60s) would cut it after a minute
+    # of no new bytes. 1h matches the `proxy_read_timeout` web's own
+    # nginx.conf already sets for the same connection one hop downstream.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  ingressClassName: nginx
+  rules:
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: web
+                port:
+                  number: 8080

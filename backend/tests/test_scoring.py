@@ -39,7 +39,9 @@ def test_directional_score_same_direction_scores_higher_than_opposite():
 
 def test_temporal_score_overlapping_windows_score_higher_than_disjoint():
     now = datetime.utcnow()
-    window_a = OneOffSchedule(earliest_departure=now, latest_departure=now + timedelta(minutes=30))
+    window_a = OneOffSchedule(
+        earliest_departure=now, latest_departure=now + timedelta(minutes=30)
+    )
     overlapping = OneOffSchedule(
         earliest_departure=now + timedelta(minutes=10),
         latest_departure=now + timedelta(minutes=40),
@@ -84,7 +86,9 @@ def test_temporal_score_two_normal_windows_merely_touching_still_scores_zero():
     # instant (not one side being a precise, zero-width "window") still
     # scores 0 overlap, same as before this fix.
     now = datetime.utcnow()
-    window_a = OneOffSchedule(earliest_departure=now, latest_departure=now + timedelta(minutes=30))
+    window_a = OneOffSchedule(
+        earliest_departure=now, latest_departure=now + timedelta(minutes=30)
+    )
     touching = OneOffSchedule(
         earliest_departure=now + timedelta(minutes=30),
         latest_departure=now + timedelta(minutes=60),
@@ -115,8 +119,12 @@ def test_can_ever_be_matched_true_exactly_when_the_smallest_possible_partner_fit
 
 
 def test_known_good_pair_scores_higher_than_known_bad_pair():
-    good_score = compatibility_score(RIDER_1, RIDER_7, RIDER_1.schedule, RIDER_7.schedule)
-    bad_score = compatibility_score(RIDER_1, RIDER_2, RIDER_1.schedule, RIDER_2.schedule)
+    good_score = compatibility_score(
+        RIDER_1, RIDER_7, RIDER_1.schedule, RIDER_7.schedule
+    )
+    bad_score = compatibility_score(
+        RIDER_1, RIDER_2, RIDER_1.schedule, RIDER_2.schedule
+    )
     assert good_score > bad_score
 
 
@@ -140,14 +148,19 @@ def test_explain_match_differs_between_a_close_and_a_far_pair():
 def _make_request(schedule) -> RideRequest:
     point = Location(lat=38.8462, lng=-77.3064)
     return RideRequest(
-        rider_id="rider-x", origin=point, destination=point, schedule=schedule, contact="555-0199"
+        rider_id="rider-x",
+        origin=point,
+        destination=point,
+        schedule=schedule,
+        contact="555-0199",
     )
 
 
 def test_is_expired_true_once_latest_departure_has_passed():
     now = datetime.utcnow()
     schedule = OneOffSchedule(
-        earliest_departure=now - timedelta(hours=2), latest_departure=now - timedelta(hours=1)
+        earliest_departure=now - timedelta(hours=2),
+        latest_departure=now - timedelta(hours=1),
     )
     assert is_expired(_make_request(schedule), now=now)
 
@@ -155,7 +168,8 @@ def test_is_expired_true_once_latest_departure_has_passed():
 def test_is_expired_false_while_window_is_still_upcoming():
     now = datetime.utcnow()
     schedule = OneOffSchedule(
-        earliest_departure=now + timedelta(minutes=10), latest_departure=now + timedelta(minutes=40)
+        earliest_departure=now + timedelta(minutes=10),
+        latest_departure=now + timedelta(minutes=40),
     )
     assert not is_expired(_make_request(schedule), now=now)
 
@@ -165,7 +179,9 @@ def test_is_expired_always_false_for_recurring_schedule():
     # "expired" against -- TASKS.md #14's documented open question.
     now = datetime.utcnow()
     schedule = RecurringSchedule(
-        weekdays=[0, 1, 2, 3, 4], earliest_departure_time=time(0, 0), latest_departure_time=time(0, 1)
+        weekdays=[0, 1, 2, 3, 4],
+        earliest_departure_time=time(0, 0),
+        latest_departure_time=time(0, 1),
     )
     assert not is_expired(_make_request(schedule), now=now)
 
@@ -177,7 +193,9 @@ def test_expand_schedule_one_off_returns_itself():
 def test_expand_schedule_recurring_returns_one_instance_per_weekday():
     instances = expand_schedule(RIDER_4.schedule)
     assert len(instances) == len(RIDER_4.schedule.weekdays)
-    assert [i.earliest_departure.weekday() for i in instances] == RIDER_4.schedule.weekdays
+    assert [
+        i.earliest_departure.weekday() for i in instances
+    ] == RIDER_4.schedule.weekdays
     # all instances land in the same Monday-Sunday week
     dates = {i.earliest_departure.date() for i in instances}
     assert max(dates) - min(dates) < timedelta(days=7)
@@ -212,12 +230,16 @@ def test_expand_schedule_recurring_never_lands_on_a_date_before_reference_date()
     assert thursday.weekday() == 3
     instances = expand_schedule(
         RecurringSchedule(
-            weekdays=[0], earliest_departure_time=time(9, 0), latest_departure_time=time(9, 30)
+            weekdays=[0],
+            earliest_departure_time=time(9, 0),
+            latest_departure_time=time(9, 30),
         ),
         reference_date=thursday,
     )
     assert len(instances) == 1
-    assert instances[0].earliest_departure.date() == date(2026, 11, 23)  # the upcoming Monday
+    assert instances[0].earliest_departure.date() == date(
+        2026, 11, 23
+    )  # the upcoming Monday
     assert instances[0].earliest_departure.date() >= thursday
 
 
@@ -225,7 +247,9 @@ def test_expand_schedule_recurring_keeps_todays_own_weekday_on_reference_date():
     thursday = date(2026, 11, 19)
     instances = expand_schedule(
         RecurringSchedule(
-            weekdays=[3], earliest_departure_time=time(9, 0), latest_departure_time=time(9, 30)
+            weekdays=[3],
+            earliest_departure_time=time(9, 0),
+            latest_departure_time=time(9, 30),
         ),
         reference_date=thursday,
     )
@@ -260,9 +284,13 @@ def test_expand_schedule_recurring_live_today_shifts_to_next_week_once_todays_wi
     assert thursday.weekday() == 3
 
     schedule = RecurringSchedule(
-        weekdays=[3], earliest_departure_time=time(9, 0), latest_departure_time=time(9, 30)
+        weekdays=[3],
+        earliest_departure_time=time(9, 0),
+        latest_departure_time=time(9, 30),
     )
-    well_past_todays_window = datetime(2026, 11, 19, 15, 0)  # 3pm, window ended at 9:30am
+    well_past_todays_window = datetime(
+        2026, 11, 19, 15, 0
+    )  # 3pm, window ended at 9:30am
 
     instances = expand_schedule(schedule, now=well_past_todays_window)
 
@@ -281,9 +309,13 @@ def test_expand_schedule_recurring_live_today_keeps_today_before_todays_window_e
     thursday = _FixedThursday.today()
 
     schedule = RecurringSchedule(
-        weekdays=[3], earliest_departure_time=time(9, 0), latest_departure_time=time(9, 30)
+        weekdays=[3],
+        earliest_departure_time=time(9, 0),
+        latest_departure_time=time(9, 30),
     )
-    before_todays_window_ends = datetime(2026, 11, 19, 8, 0)  # 8am, window ends at 9:30am
+    before_todays_window_ends = datetime(
+        2026, 11, 19, 8, 0
+    )  # 8am, window ends at 9:30am
 
     instances = expand_schedule(schedule, now=before_todays_window_ends)
 

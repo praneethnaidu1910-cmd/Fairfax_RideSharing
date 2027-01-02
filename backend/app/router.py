@@ -16,6 +16,7 @@ from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisco
 
 from app.geocoding import PlaceNotFoundError, geocode_place
 from app.privacy import to_list_item, to_public
+from app.rate_limit import RateLimiter, get_client_ip
 from app.schemas import (
     AbuseReport,
     AbuseReportCreate,
@@ -30,8 +31,8 @@ from app.schemas import (
 router = APIRouter()
 
 # How long stream_matches() below waits for a freshly-opened connection to
-# send its registration message before giving up on it. app/static/live.js
-# sends its id immediately once the socket opens, so a real browser client
+# send its registration message before giving up on it. A real
+# WebSocket client sends its id immediately once the socket opens, so a real browser client
 # clears this in milliseconds -- this is only ever hit by a connection that
 # never registers at all (a dropped client, a stalled script, or anyone
 # just opening the endpoint and going quiet, which SCOPE.md's open-join/no-
@@ -39,8 +40,24 @@ router = APIRouter()
 REGISTRATION_TIMEOUT_SECONDS = 10.0
 
 
+def _enforce_rate_limit(request: Request, limiter: RateLimiter) -> None:
+    """Shared by create_request/report_request below -- see
+    app/rate_limit.py's own docstring for the Postgres-backed, per-route
+    design this calls into. Raises a 429 with a Retry-After header
+    (RFC 9110 ss 10.2.3) telling the caller exactly when this same
+    window's budget resets, rather than a bare 429 that leaves them to
+    guess."""
+    result = limiter.hit(get_client_ip(request))
+    if not result.allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="too many requests -- try again shortly",
+            headers={"Retry-After": str(result.retry_after_seconds)},
+        )
+
+
 @router.get("/geocode", response_model=Location)
-def geocode(q: str) -> Location:
+def geocode(q: str, request: Request) -> Location:
     """Turns a free-text place name into coordinates (TASKS.md #10) -- the
     thing a client calls *before* POST /requests, not a change to that
     endpoint's shape. 404s with a clear message on no match rather than
@@ -69,9 +86,13 @@ def geocode(q: str) -> Location:
     (TimeoutException/ConnectError, both RequestError subclasses), so one
     clause covers everything geocode_place() can actually propagate beyond
     PlaceNotFoundError.
+
+    Passes app.state.geocode_cache (Phase 7, docs/BUILD_PLAN.md) through to
+    geocode_place() so a repeat query for the same place name is a
+    Postgres read, not a fresh call against Nominatim.
     """
     try:
-        return geocode_place(q)
+        return geocode_place(q, cache=request.app.state.geocode_cache)
     except PlaceNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except httpx.HTTPError as exc:
@@ -82,7 +103,19 @@ def geocode(q: str) -> Location:
 
 
 @router.post("/requests", response_model=RideRequestPublic, status_code=201)
-async def create_request(payload: RideRequestCreate, request: Request) -> RideRequestPublic:
+async def create_request(
+    payload: RideRequestCreate, request: Request
+) -> RideRequestPublic:
+    # Same "blocking call -> asyncio.to_thread()" reasoning as store.add()
+    # below: RateLimiter.hit() is a real Postgres round trip too (its own
+    # atomic UPSERT), and this route is `async def`, so calling it
+    # directly here would block this process's one event loop -- every
+    # other request and every in-flight match -- for the length of that
+    # round trip, exactly the bug this file's own store.add() comment
+    # already documents fixing once, for a different call.
+    await asyncio.to_thread(
+        _enforce_rate_limit, request, request.app.state.request_rate_limiter
+    )
     ride_request = RideRequest(**payload.model_dump())
     # store.add() is a synchronous, blocking call -- a real network round
     # trip to Postgres (app/store.py's RequestStore.add(), psycopg2 under
@@ -119,11 +152,16 @@ async def create_request(payload: RideRequestCreate, request: Request) -> RideRe
     # explicitly here since this route has to stay `async def` for the
     # engine.submit() call right below it.
     await asyncio.to_thread(request.app.state.store.add, ride_request)
-    # Queues onto the engine's real-time pipeline (TASKS.md #5) rather than
-    # matching inline -- run_forever() (started at app startup) picks it up
-    # and publishes any match to every subscribe()'d queue for /matches to
-    # stream (stream_matches() below subscribes once per connection).
-    await request.app.state.engine.submit(ride_request)
+    # Hands off to app.state.dispatcher rather than app.state.engine
+    # directly (docs/BUILD_PLAN.md's Phase 3) -- in the default
+    # MATCHER_MODE=embedded this still just queues onto the engine's own
+    # real-time pipeline (TASKS.md #5), exactly as before: run_forever()
+    # (started at app startup) picks it up and publishes any match to
+    # every subscribe()'d queue for /matches to stream (stream_matches()
+    # below subscribes once per connection). Under MATCHER_MODE=external
+    # it instead notifies the separate matcher worker over Postgres
+    # LISTEN/NOTIFY -- see app/live_matching.py.
+    await request.app.state.dispatcher.submit_new(ride_request)
     return to_public(ride_request)
 
 
@@ -141,7 +179,9 @@ def list_requests(request: Request) -> list[RideRequestListItem]:
 
 
 @router.get("/requests/{request_id}")
-def get_request(request_id: UUID, request: Request, viewer_request_id: Optional[UUID] = None):
+def get_request(
+    request_id: UUID, request: Request, viewer_request_id: Optional[UUID] = None
+):
     """Coarse/redacted (same shape as GET /requests) for anyone, except the
     matched counterpart, who gets the precise Location + contact (TASKS.md
     #7, SCOPE.md: "exact pickup point and contact info are exchanged only
@@ -162,6 +202,40 @@ def get_request(request_id: UUID, request: Request, viewer_request_id: Optional[
     if target.matched_with is not None and viewer_request_id == target.matched_with:
         return target
     return to_public(target)
+
+
+@router.get("/requests/{request_id}/mine")
+def get_own_request_status(request_id: UUID, request: Request) -> dict:
+    """JSON equivalent of `/mine/{request_id}` (app/web.py's
+    my_request_status(), the Jinja "my request" page) -- the request id in
+    the URL is this caller's own proof of ownership, the same trust model
+    `POST /requests/{id}/cancel` already uses.
+
+    The React "My request" page (TASKS.md #87) needs this because
+    GET /requests/{id} above never exposes `matched_with` to anyone, not
+    even a request's own owner -- only to the matched counterpart, by
+    design (see get_request()'s own docstring). That's fine for a rider who
+    is live on `/matches` when their MatchGroup event arrives: the event
+    itself carries both ids, so the client already knows its counterpart's
+    id and can call GET /requests/{counterpart_id}?viewer_request_id=
+    directly. But a rider who reconnects after missing that one event (a
+    dropped WebSocket, a backgrounded tab, or just opening `/mine/{id}`
+    fresh after already having matched) has no way to learn who they
+    matched with from the public API at all -- the Jinja page sidesteps
+    this entirely by reading app.state.store directly, server-side, which
+    a JSON API client can't do. Reuses store.get() + to_public(), the same
+    two calls my_request_status() already makes -- not a second privacy or
+    matching code path.
+    """
+    store = request.app.state.store
+    mine = store.get(request_id)
+    if mine is None:
+        raise HTTPException(status_code=404, detail="request not found")
+
+    reveal = None
+    if mine.matched_with is not None:
+        reveal = store.get(mine.matched_with)
+    return {"status": to_public(mine).status.value, "reveal": reveal}
 
 
 @router.post("/requests/{request_id}/cancel", response_model=RideRequestPublic)
@@ -244,28 +318,42 @@ def cancel_request(request_id: UUID, request: Request) -> RideRequestPublic:
         # is only here to report an accurate reason.
         current = store.get(request_id)
         effective_status = (
-            to_public(current).status if current is not None else RequestStatus.CANCELLED
+            to_public(current).status
+            if current is not None
+            else RequestStatus.CANCELLED
         )
         raise HTTPException(
             status_code=409,
             detail=f"cannot cancel a request with status '{effective_status.value}'",
         )
-    # store.get() above returned a fresh instance, not whatever object
-    # engine._unmatched may hold for this id -- this is what actually
+    # store.get() above returned a fresh instance, not whatever object the
+    # live matching pool may hold for this id -- this is what actually
     # stops it from winning a future match, not the status flip alone.
-    request.app.state.engine.remove_from_pool(target.id)
+    # Same dispatcher indirection as create_request()'s submit_new() above:
+    # embedded mode drops it from this process's own engine pool directly;
+    # external mode notifies the separate matcher worker to do the same.
+    request.app.state.dispatcher.cancel(target.id)
     return to_public(target)
 
 
 @router.post("/requests/{request_id}/report", status_code=201)
-def report_request(request_id: UUID, payload: AbuseReportCreate, request: Request) -> dict[str, str]:
+def report_request(
+    request_id: UUID, payload: AbuseReportCreate, request: Request
+) -> dict[str, str]:
     """A rider flagging a problem with a specific request/counterpart
     (TASKS.md #16, SCOPE.md's "some way to handle harassment/abuse
     reports"). Durably stored, never surfaced in any public response --
     there's deliberately no GET for this, and no moderation workflow or
     admin UI to build yet; the minimal scope here is just making sure a
     report isn't lost.
+
+    This route is a plain `def`, not `async def` -- Starlette already
+    dispatches it to a threadpool worker, so _enforce_rate_limit()'s own
+    Postgres round trip (same as create_request()'s) never touches the
+    event loop here, no asyncio.to_thread() needed.
     """
+    _enforce_rate_limit(request, request.app.state.report_rate_limiter)
+
     store = request.app.state.store
     if store.get(request_id) is None:
         raise HTTPException(status_code=404, detail="request not found")
@@ -311,7 +399,7 @@ async def stream_matches(websocket: WebSocket) -> None:
     handed both of them over for free.
 
     Fix: the first message a connection sends after opening is the id of
-    the one request it's actually watching (app/static/live.js sends it
+    the one request it's actually watching (a real client sends it
     right after the socket opens -- by the time that page exists, the
     rider's own id is already known, it was handed back by POST
     /requests). Only a MatchGroup that actually names that id gets
@@ -347,7 +435,7 @@ async def stream_matches(websocket: WebSocket) -> None:
     The timeout above only ever covers the registration wait. Once past
     it, this used to be a single `while True: match = await queue.get()`
     loop -- which never calls `websocket.receive()` again for the rest of
-    the connection's life, and app/static/live.js never sends a second
+    the connection's life, and a real client never sends a second
     message anyway. That's exactly how an ASGI server like uvicorn learns
     a client actually disconnected: it delivers a `websocket.disconnect`
     message the *next* time the app calls `receive()`, it doesn't cancel
@@ -409,7 +497,7 @@ async def stream_matches(websocket: WebSocket) -> None:
                     await websocket.send_json(match.model_dump(mode="json"))
 
         async def _watch_for_disconnect() -> None:
-            # app/static/live.js never sends a second message after
+            # A real client never sends a second message after
             # registration, so nothing here is ever acted on except the
             # one message that actually matters: the ASGI disconnect
             # notification that only ever arrives on the *next* receive()
@@ -418,7 +506,9 @@ async def stream_matches(websocket: WebSocket) -> None:
             while True:
                 message = await websocket.receive()
                 if message["type"] == "websocket.disconnect":
-                    raise WebSocketDisconnect(message.get("code", 1000), message.get("reason"))
+                    raise WebSocketDisconnect(
+                        message.get("code", 1000), message.get("reason")
+                    )
 
         forward_task = asyncio.ensure_future(_forward_matches())
         disconnect_task = asyncio.ensure_future(_watch_for_disconnect())

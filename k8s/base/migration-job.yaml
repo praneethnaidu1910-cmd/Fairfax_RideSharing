@@ -1,0 +1,26 @@
+# Same reason docker-compose.yml has a one-off `migrate` service instead
+# of running `alembic upgrade head` in the api container's own start
+# command: several api Pods coming up together would otherwise race each
+# other against the same database. CI (k8s.yml) applies this once, waits
+# for it to complete, *then* checks the api/matcher/web rollouts and runs
+# the smoke test -- the same "migrate, then roll the services" order
+# docs/BUILD_PLAN.md's Phase 6 already plans for the real ECS deploy
+# pipeline, just scripted here instead of enforced inside the cluster.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 300
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: fairfax-api:latest
+          imagePullPolicy: IfNotPresent
+          command: ["alembic", "upgrade", "head"]
+          envFrom:
+            - secretRef:
+                name: fairfax-secrets

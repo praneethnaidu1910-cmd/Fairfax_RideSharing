@@ -1,0 +1,24 @@
+# Copy to terraform.tfvars (gitignored via *.auto.tfvars -- rename to
+# terraform.auto.tfvars, or pass -var-file=terraform.tfvars explicitly).
+# Must match what bootstrap/ actually created -- `cd ../../bootstrap &&
+# terraform output`.
+
+terraform_state_bucket_name = "fairfax-ridesharing-tfstate-REPLACE_ME"
+terraform_lock_table_name   = "fairfax-ridesharing-terraform-locks"
+
+# ACM certificate for the ALB's HTTPS listener -- validate it in the
+# console or with an aws_acm_certificate_validation resource once a
+# domain is picked (docs/BUILD_PLAN.md Phase 5's manual step).
+certificate_arn = "arn:aws:acm:us-east-1:REPLACE_ME:certificate/REPLACE_ME"
+
+# No default -- see modules/observability's own budget_amount_usd
+# variable for why this has to be a real number picked by hand.
+budget_amount_usd = "REPLACE_ME"
+
+# All optional -- see their own variable descriptions in variables.tf.
+# image_tag                           = "latest"
+# allowed_origins                     = "https://REPLACE_ME.example.com"
+# frontend_domain_name                = "REPLACE_ME.example.com"
+# frontend_certificate_arn            = "arn:aws:acm:us-east-1:REPLACE_ME:certificate/REPLACE_ME"
+# alarm_email                         = "REPLACE_ME@example.com"
+# budget_actual_threshold_percentages = [80, 100]

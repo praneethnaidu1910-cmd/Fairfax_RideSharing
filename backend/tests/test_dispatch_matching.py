@@ -18,11 +18,18 @@ def test_haversine_known_distance_fairfax_to_reston():
 
 
 def test_haversine_is_symmetric():
-    assert math.isclose(haversine_miles(FAIRFAX, RESTON), haversine_miles(RESTON, FAIRFAX))
+    assert math.isclose(
+        haversine_miles(FAIRFAX, RESTON), haversine_miles(RESTON, FAIRFAX)
+    )
 
 
 def test_finds_nearest_among_available_drivers():
-    near = Driver(id="near", name="Near", location=Location(lat=38.8470, lng=-77.3070), status="available")
+    near = Driver(
+        id="near",
+        name="Near",
+        location=Location(lat=38.8470, lng=-77.3070),
+        status="available",
+    )
     far = Driver(id="far", name="Far", location=RESTON, status="available")
 
     result = find_nearest_available_driver(FAIRFAX, [far, near])
@@ -35,11 +42,18 @@ def test_finds_nearest_among_available_drivers():
 
 def test_excludes_busy_drivers_even_if_closer():
     closer_but_busy = Driver(
-        id="busy", name="Busy", location=Location(lat=38.8463, lng=-77.3065), status="busy"
+        id="busy",
+        name="Busy",
+        location=Location(lat=38.8463, lng=-77.3065),
+        status="busy",
     )
-    farther_but_available = Driver(id="available", name="Available", location=RESTON, status="available")
+    farther_but_available = Driver(
+        id="available", name="Available", location=RESTON, status="available"
+    )
 
-    result = find_nearest_available_driver(FAIRFAX, [closer_but_busy, farther_but_available])
+    result = find_nearest_available_driver(
+        FAIRFAX, [closer_but_busy, farther_but_available]
+    )
 
     assert result is not None
     driver, _ = result

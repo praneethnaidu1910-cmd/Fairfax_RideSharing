@@ -1,0 +1,194 @@
+name: terraform
+
+on:
+  push:
+    branches: [main, nightly]
+    paths:
+      - "infra/terraform/**"
+      - ".github/workflows/terraform.yml"
+  pull_request:
+    branches: [main, nightly]
+    paths:
+      - "infra/terraform/**"
+      - ".github/workflows/terraform.yml"
+
+permissions:
+  contents: read
+
+env:
+  TF_VERSION: "1.9.8"
+  TF_DIRS: "bootstrap modules/network modules/ecr modules/iam modules/rds modules/alb modules/ecs modules/frontend modules/observability environments/staging"
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra/terraform
+    steps:
+      - uses: actions/checkout@v4
+
+      # Downloaded straight from HashiCorp's own release server instead
+      # of a marketplace action -- verified by hand that this URL shape
+      # and the resulting binary actually work, not assumed.
+      - name: Install terraform
+        run: |
+          curl -sSL -o /tmp/terraform.zip "https://releases.hashicorp.com/terraform/${TF_VERSION}/terraform_${TF_VERSION}_linux_amd64.zip"
+          sudo unzip -o -q /tmp/terraform.zip -d /usr/local/bin/
+          terraform version
+
+      - name: terraform fmt
+        run: terraform fmt -recursive -check -diff
+
+      # Each directory under infra/terraform is a separate root module
+      # (bootstrap and environments/staging) or a reusable module -- `-backend=false`
+      # skips the S3 backend (which needs backend.hcl, gitignored and
+      # only real once bootstrap's own apply exists) since validate
+      # never touches remote state anyway.
+      - name: terraform validate (per module)
+        run: |
+          set -e
+          for d in $TF_DIRS; do
+            echo "== $d =="
+            (cd "$d" && terraform init -backend=false -input=false -upgrade && terraform validate)
+          done
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+
+      # Installed straight from source instead of a marketplace action --
+      # verified by hand that this actually builds and runs, not assumed.
+      - name: Install tflint
+        run: go install github.com/terraform-linters/tflint@latest
+
+      - name: tflint (per module)
+        run: |
+          set -e
+          for d in $TF_DIRS; do
+            echo "== $d =="
+            (cd "$d" && "$(go env GOPATH)/bin/tflint")
+          done
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: checkov
+        run: |
+          pip install --quiet checkov
+          checkov -d . --framework terraform --compact --quiet
+
+  # Gated on the AWS account actually existing: the "Needs you" steps
+  # under TASKS.md #91 (account, bootstrap apply, the plan role's real
+  # ARN, the state bucket/lock table names, the budget amount) are all
+  # manual, so there's nothing to plan against until they're done. Until
+  # then this job's one step is a no-op notice, and the workflow still
+  # goes green on fmt/validate/tflint/checkov above -- it doesn't start
+  # failing the day it's merged just because the account isn't live yet.
+  plan:
+    needs: checks
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    defaults:
+      run:
+        working-directory: infra/terraform/environments/staging
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check whether the AWS account is set up yet
+        id: gate
+        run: |
+          if [ -n "${{ secrets.AWS_PLAN_ROLE_ARN }}" ] && [ -n "${{ vars.TERRAFORM_STATE_BUCKET_NAME }}" ] && [ -n "${{ vars.CERTIFICATE_ARN }}" ] && [ -n "${{ vars.BUDGET_AMOUNT_USD }}" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Not set up yet
+        if: steps.gate.outputs.ready != 'true'
+        run: |
+          echo "::notice::Skipping terraform plan -- AWS_PLAN_ROLE_ARN secret and/or the TERRAFORM_STATE_BUCKET_NAME/CERTIFICATE_ARN/BUDGET_AMOUNT_USD repo variables aren't set yet. See TASKS.md #91's 'Needs you' list."
+
+      - name: Install terraform
+        if: steps.gate.outputs.ready == 'true'
+        run: |
+          curl -sSL -o /tmp/terraform.zip "https://releases.hashicorp.com/terraform/${TF_VERSION}/terraform_${TF_VERSION}_linux_amd64.zip"
+          sudo unzip -o -q /tmp/terraform.zip -d /usr/local/bin/
+          terraform version
+
+      - name: Configure AWS credentials (OIDC, no long-lived keys)
+        if: steps.gate.outputs.ready == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: terraform init
+        if: steps.gate.outputs.ready == 'true'
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TERRAFORM_STATE_BUCKET_NAME }}" \
+            -backend-config="key=staging/terraform.tfstate" \
+            -backend-config="region=us-east-1" \
+            -backend-config="dynamodb_table=${{ vars.TERRAFORM_LOCK_TABLE_NAME || 'fairfax-ridesharing-terraform-locks' }}" \
+            -backend-config="encrypt=true"
+
+      - name: terraform plan
+        if: steps.gate.outputs.ready == 'true'
+        id: plan
+        continue-on-error: true
+        run: |
+          terraform plan -no-color -input=false \
+            -var="terraform_state_bucket_name=${{ vars.TERRAFORM_STATE_BUCKET_NAME }}" \
+            -var="terraform_lock_table_name=${{ vars.TERRAFORM_LOCK_TABLE_NAME || 'fairfax-ridesharing-terraform-locks' }}" \
+            -var="certificate_arn=${{ vars.CERTIFICATE_ARN }}" \
+            -var="budget_amount_usd=${{ vars.BUDGET_AMOUNT_USD }}" \
+            -var="alarm_email=${{ vars.ALARM_EMAIL }}" \
+            -var="frontend_domain_name=${{ vars.FRONTEND_DOMAIN_NAME }}" \
+            -var="frontend_certificate_arn=${{ vars.FRONTEND_CERTIFICATE_ARN }}" \
+            | tee /tmp/plan-output.txt
+
+      - name: Comment the plan on the PR
+        if: steps.gate.outputs.ready == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require("fs");
+            let body = fs.readFileSync("/tmp/plan-output.txt", "utf8");
+            const limit = 60000;
+            if (body.length > limit) {
+              body = body.slice(0, limit) + "\n... (truncated)";
+            }
+            const marker = "<!-- terraform-plan-staging -->";
+            const outcome = "${{ steps.plan.outcome }}";
+            const commentBody = `${marker}\n### Terraform plan (staging)\nOutcome: \`${outcome}\`\n\n<details><summary>Show plan</summary>\n\n\`\`\`hcl\n${body}\n\`\`\`\n\n</details>`;
+            const { data: comments } = await github.rest.issues.listComments({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+            });
+            const existing = comments.find((c) => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body: commentBody,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body: commentBody,
+              });
+            }
+
+      - name: Fail if the plan itself failed
+        if: steps.gate.outputs.ready == 'true' && steps.plan.outcome == 'failure'
+        run: exit 1

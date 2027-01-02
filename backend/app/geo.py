@@ -44,7 +44,10 @@ def haversine_miles(lat1: float, lng1: float, lat2: float, lng2: float) -> float
     rlat1, rlng1, rlat2, rlng2 = map(math.radians, (lat1, lng1, lat2, lng2))
     dlat = rlat2 - rlat1
     dlng = rlng2 - rlng1
-    h = math.sin(dlat / 2) ** 2 + math.cos(rlat1) * math.cos(rlat2) * math.sin(dlng / 2) ** 2
+    h = (
+        math.sin(dlat / 2) ** 2
+        + math.cos(rlat1) * math.cos(rlat2) * math.sin(dlng / 2) ** 2
+    )
     return 2 * EARTH_RADIUS_MILES * math.asin(math.sqrt(h))
 
 
@@ -53,5 +56,7 @@ def bearing_degrees(lat1: float, lng1: float, lat2: float, lng2: float) -> float
     rlat1, rlat2 = math.radians(lat1), math.radians(lat2)
     dlng = math.radians(lng2 - lng1)
     x = math.sin(dlng) * math.cos(rlat2)
-    y = math.cos(rlat1) * math.sin(rlat2) - math.sin(rlat1) * math.cos(rlat2) * math.cos(dlng)
+    y = math.cos(rlat1) * math.sin(rlat2) - math.sin(rlat1) * math.cos(
+        rlat2
+    ) * math.cos(dlng)
     return (math.degrees(math.atan2(x, y)) + 360) % 360

@@ -15,7 +15,9 @@ from app.store import RequestStore
 
 
 def _sample_request(rider_id: str, **overrides) -> RideRequest:
-    earliest = overrides.pop("earliest_departure", datetime.utcnow() + timedelta(hours=1))
+    earliest = overrides.pop(
+        "earliest_departure", datetime.utcnow() + timedelta(hours=1)
+    )
     latest = overrides.pop("latest_departure", earliest + timedelta(minutes=30))
     defaults = dict(
         rider_id=rider_id,
@@ -40,7 +42,9 @@ def test_terminal_at_is_none_for_a_still_open_unexpired_request():
 def test_terminal_at_uses_status_changed_at_for_matched():
     matched_at = datetime.utcnow() - timedelta(days=1)
     request = _sample_request(
-        "rider-retention-matched", status=RequestStatus.MATCHED, status_changed_at=matched_at
+        "rider-retention-matched",
+        status=RequestStatus.MATCHED,
+        status_changed_at=matched_at,
     )
     assert terminal_at(request) == matched_at
 
@@ -70,7 +74,9 @@ def test_is_due_for_anonymization_true_once_retention_window_has_passed():
     now = datetime.utcnow()
     matched_at = now - timedelta(days=RETENTION_DAYS, hours=1)
     request = _sample_request(
-        "rider-retention-due", status=RequestStatus.MATCHED, status_changed_at=matched_at
+        "rider-retention-due",
+        status=RequestStatus.MATCHED,
+        status_changed_at=matched_at,
     )
     assert is_due_for_anonymization(request, now) is True
 
@@ -79,7 +85,9 @@ def test_is_due_for_anonymization_false_before_retention_window_passes():
     now = datetime.utcnow()
     matched_at = now - timedelta(days=RETENTION_DAYS - 1)
     request = _sample_request(
-        "rider-retention-not-due", status=RequestStatus.MATCHED, status_changed_at=matched_at
+        "rider-retention-not-due",
+        status=RequestStatus.MATCHED,
+        status_changed_at=matched_at,
     )
     assert is_due_for_anonymization(request, now) is False
 
@@ -125,9 +133,10 @@ def test_anonymize_stale_scrubs_a_long_matched_requests_location_and_contact():
     assert (fetched.origin.lat, fetched.origin.lng) != (original_lat, original_lng)
     # Still a real, usable area-level location, not a null/placeholder --
     # same H3 cell the request's own coarse area was always in.
-    assert fetched.origin.coarse_cell() == Location(
-        lat=original_lat, lng=original_lng
-    ).coarse_cell()
+    assert (
+        fetched.origin.coarse_cell()
+        == Location(lat=original_lat, lng=original_lng).coarse_cell()
+    )
 
 
 def test_anonymize_stale_leaves_a_recently_matched_request_untouched():

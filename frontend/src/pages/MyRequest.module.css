@@ -1,0 +1,109 @@
+.page {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.banner {
+  background: var(--color-surface);
+  border: 1px solid var(--color-status-expired);
+  color: var(--color-status-expired);
+  border-radius: var(--radius-sm);
+  padding: var(--space-2) var(--space-3);
+  margin: 0;
+  font-weight: 600;
+}
+
+.error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  color: var(--color-danger);
+}
+
+.error button {
+  min-height: 44px;
+  padding: 0 var(--space-4);
+  border: 1px solid var(--color-danger);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-danger);
+  font-weight: 600;
+}
+
+.reveal {
+  background: var(--color-surface);
+  border: 1px solid var(--color-status-open);
+  border-radius: var(--radius-md);
+  padding: var(--space-4);
+}
+
+.summary {
+  margin: var(--space-3) 0 0;
+}
+
+.summary dt {
+  font-weight: 600;
+  color: var(--color-text-muted);
+  margin-top: var(--space-3);
+}
+
+.summary dt:first-child {
+  margin-top: 0;
+}
+
+.summary dd {
+  margin: 0;
+}
+
+.reportLink {
+  margin: var(--space-3) 0 0;
+}
+
+.cancelArea {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  align-items: flex-start;
+}
+
+.confirmRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.secondaryAction,
+.dangerAction {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+  padding: var(--space-3) var(--space-5);
+  border-radius: var(--radius-sm);
+  font-weight: 600;
+  min-height: 44px;
+  font-size: var(--font-size-base);
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.secondaryAction {
+  background: transparent;
+  color: var(--color-primary);
+  border: 1px solid var(--color-primary);
+}
+
+.dangerAction {
+  background: var(--color-danger);
+  color: var(--color-primary-contrast);
+  border: 1px solid var(--color-danger);
+}
+
+.secondaryAction:disabled,
+.dangerAction:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}

@@ -47,7 +47,9 @@ def test_cors_middleware_restricted_to_configured_origin(monkeypatch):
         with TestClient(reloaded.app) as client:
             allowed = client.get("/healthz", headers={"Origin": "https://example.com"})
             denied = client.get("/healthz", headers={"Origin": "https://evil.example"})
-        assert allowed.headers.get("access-control-allow-origin") == "https://example.com"
+        assert (
+            allowed.headers.get("access-control-allow-origin") == "https://example.com"
+        )
         assert "access-control-allow-origin" not in denied.headers
     finally:
         monkeypatch.delenv("ALLOWED_ORIGINS", raising=False)

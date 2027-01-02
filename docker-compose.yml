@@ -1,0 +1,92 @@
+# Local full-stack run: `make up` / `docker compose up --build`.
+# `cp .env.example .env` first (and edit it) -- compose reads `.env`
+# automatically, and these defaults match it so an unconfigured `.env`
+# still works.
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-fairfax_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-fairfax_app}
+      POSTGRES_DB: ${POSTGRES_DB:-fairfax_ridesharing}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-fairfax_app} -d $${POSTGRES_DB:-fairfax_ridesharing}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # One-off: runs the Alembic migrations once and exits. The `api` service
+  # waits on this instead of migrating in its own start command, so several
+  # API replicas (compose today, Kubernetes/ECS later) never race each
+  # other against the same database.
+  migrate:
+    build:
+      context: ./backend
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-fairfax_app}:${POSTGRES_PASSWORD:-fairfax_app}@postgres:5432/${POSTGRES_DB:-fairfax_ridesharing}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # The one process that actually matches requests (docs/ARCHITECTURE.md,
+  # Phase 3) -- same image as `api` (no separate Dockerfile needed), just
+  # a different entrypoint. Exactly one replica: nothing here partitions
+  # work between two matchers. No HEALTHCHECK of its own -- it serves no
+  # HTTP endpoint for one to call -- so compose never reports it as
+  # unhealthy for having none.
+  matcher:
+    build:
+      context: ./backend
+    command: ["python", "-m", "app.matcher_main"]
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-fairfax_app}:${POSTGRES_PASSWORD:-fairfax_app}@postgres:5432/${POSTGRES_DB:-fairfax_ridesharing}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      disable: true
+
+  api:
+    build:
+      context: ./backend
+    environment:
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-fairfax_app}:${POSTGRES_PASSWORD:-fairfax_app}@postgres:5432/${POSTGRES_DB:-fairfax_ridesharing}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost}
+      # Phase 3: matching itself happens in the `matcher` service above,
+      # not here -- see docs/ARCHITECTURE.md. Lets this compose file
+      # exercise the same MATCHER_MODE=external wiring Phase 4's
+      # multi-replica Kubernetes deployment needs, instead of only ever
+      # testing it in the backend test suite.
+      MATCHER_MODE: external
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      matcher:
+        condition: service_started
+    healthcheck:
+      # /readyz (TASKS.md #93), not /healthz -- `web`'s own `depends_on`
+      # below is readiness semantics (don't start serving until this
+      # instance can actually reach Postgres), not mere liveness.
+      test: ["CMD", "python", "-c", "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/readyz').status == 200 else 1)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  web:
+    build:
+      context: ./frontend
+    ports:
+      - "${WEB_PORT:-80}:8080"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  postgres_data:

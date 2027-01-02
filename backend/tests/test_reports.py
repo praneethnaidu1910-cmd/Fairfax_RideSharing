@@ -95,7 +95,9 @@ def test_post_report_on_unknown_request_returns_404_and_stores_nothing():
     unknown_id = uuid4()
 
     with TestClient(app) as client:
-        response = client.post(f"/requests/{unknown_id}/report", json={"reason": "spam"})
+        response = client.post(
+            f"/requests/{unknown_id}/report", json={"reason": "spam"}
+        )
 
     assert response.status_code == 404
     assert _row_count(make_session_factory(), unknown_id) == 0
@@ -121,7 +123,9 @@ def test_post_report_with_whitespace_only_reason_is_rejected():
 
     with TestClient(app) as client:
         created = client.post("/requests", json=payload).json()
-        response = client.post(f"/requests/{created['id']}/report", json={"reason": "   "})
+        response = client.post(
+            f"/requests/{created['id']}/report", json={"reason": "   "}
+        )
 
     assert response.status_code == 422
     assert _row_count(make_session_factory(), created["id"]) == 0
@@ -137,9 +141,7 @@ def test_post_report_with_a_reason_made_only_of_invisible_characters_is_rejected
 
     with TestClient(app) as client:
         created = client.post("/requests", json=payload).json()
-        response = client.post(
-            f"/requests/{created['id']}/report", json={"reason": "​﻿"}
-        )
+        response = client.post(f"/requests/{created['id']}/report", json={"reason": "​﻿"})
 
     assert response.status_code == 422
     assert _row_count(make_session_factory(), created["id"]) == 0
@@ -197,7 +199,9 @@ def test_post_report_with_a_nul_character_in_reason_is_rejected():
 
     with TestClient(app, raise_server_exceptions=False) as client:
         created = client.post("/requests", json=payload).json()
-        response = client.post(f"/requests/{created['id']}/report", json={"reason": "spam\x00"})
+        response = client.post(
+            f"/requests/{created['id']}/report", json={"reason": "spam\x00"}
+        )
 
     assert response.status_code == 422
     assert _row_count(make_session_factory(), created["id"]) == 0

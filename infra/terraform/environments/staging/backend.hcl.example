@@ -1,0 +1,10 @@
+# Copy to backend.hcl (gitignored) and fill in with bootstrap/'s outputs:
+# `cd infra/terraform/bootstrap && terraform output`.
+#
+# terraform -chdir=infra/terraform/environments/staging init -backend-config=backend.hcl
+
+bucket         = "fairfax-ridesharing-tfstate-REPLACE_ME"
+key            = "staging/terraform.tfstate"
+region         = "us-east-1"
+dynamodb_table = "fairfax-ridesharing-terraform-locks"
+encrypt        = true

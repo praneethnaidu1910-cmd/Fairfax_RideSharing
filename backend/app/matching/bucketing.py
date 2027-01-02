@@ -65,7 +65,9 @@ def _build_index(requests: list[RideRequest], cell_of) -> CellIndex:
 
 def build_indexes(requests: list[RideRequest]) -> tuple[CellIndex, CellIndex]:
     """Origin and destination cell indexes, built once and reused across lookups."""
-    return _build_index(requests, _origin_cell), _build_index(requests, _destination_cell)
+    return _build_index(requests, _origin_cell), _build_index(
+        requests, _destination_cell
+    )
 
 
 def candidates_for(
@@ -81,7 +83,9 @@ def candidates_for(
     origin_ring = h3.grid_disk(_origin_cell(request), NEIGHBOR_RING)
     destination_ring = h3.grid_disk(_destination_cell(request), NEIGHBOR_RING)
 
-    origin_matches = {r.id: r for cell in origin_ring for r in origin_index.get(cell, [])}
+    origin_matches = {
+        r.id: r for cell in origin_ring for r in origin_index.get(cell, [])
+    }
     destination_matches = {
         r.id for cell in destination_ring for r in destination_index.get(cell, [])
     }

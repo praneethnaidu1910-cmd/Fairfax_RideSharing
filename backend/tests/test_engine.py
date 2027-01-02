@@ -10,7 +10,13 @@ from app.matching import engine as engine_module
 from app.matching import scoring as scoring_module
 from app.matching.engine import DEFAULT_VEHICLE_CAPACITY, MatchingEngine
 from app.sample_data import SAMPLE_REQUESTS
-from app.schemas import Location, OneOffSchedule, RecurringSchedule, RequestStatus, RideRequest
+from app.schemas import (
+    Location,
+    OneOffSchedule,
+    RecurringSchedule,
+    RequestStatus,
+    RideRequest,
+)
 from app.store import RequestStore
 
 
@@ -99,7 +105,9 @@ def test_match_batch_updates_status_of_matched_requests_only():
 
     matched_ids = {rid for m in matches for rid in m.request_ids}
     for request_id, request in by_id.items():
-        expected = RequestStatus.MATCHED if request_id in matched_ids else RequestStatus.OPEN
+        expected = (
+            RequestStatus.MATCHED if request_id in matched_ids else RequestStatus.OPEN
+        )
         assert request.status == expected
 
 
@@ -151,13 +159,23 @@ def test_match_batch_excludes_opposite_direction_pair():
     now = datetime.utcnow()
     point_p = Location(lat=38.8462, lng=-77.3064)
     point_q = Location(lat=38.8480, lng=-77.3040)
-    schedule = OneOffSchedule(earliest_departure=now, latest_departure=now + timedelta(minutes=30))
+    schedule = OneOffSchedule(
+        earliest_departure=now, latest_departure=now + timedelta(minutes=30)
+    )
 
     request_a = RideRequest(
-        rider_id="a", origin=point_p, destination=point_q, schedule=schedule, contact="555-0300"
+        rider_id="a",
+        origin=point_p,
+        destination=point_q,
+        schedule=schedule,
+        contact="555-0300",
     )
     request_b = RideRequest(
-        rider_id="b", origin=point_q, destination=point_p, schedule=schedule, contact="555-0301"
+        rider_id="b",
+        origin=point_q,
+        destination=point_p,
+        schedule=schedule,
+        contact="555-0301",
     )
 
     matches = MatchingEngine().match_batch([request_a, request_b])
@@ -239,17 +257,27 @@ def test_match_batch_excludes_pair_with_no_window_overlap():
     # status == OPEN) happen to hold either way, so it wouldn't have
     # actually gone red, just stopped testing what it says it tests.
     now = datetime.utcnow() + timedelta(hours=2)
-    morning = OneOffSchedule(earliest_departure=now, latest_departure=now + timedelta(minutes=30))
+    morning = OneOffSchedule(
+        earliest_departure=now, latest_departure=now + timedelta(minutes=30)
+    )
     evening = OneOffSchedule(
         earliest_departure=now + timedelta(hours=13),
         latest_departure=now + timedelta(hours=13, minutes=30),
     )
 
     request_a = RideRequest(
-        rider_id="a", origin=point_p, destination=destination, schedule=morning, contact="555-0310"
+        rider_id="a",
+        origin=point_p,
+        destination=destination,
+        schedule=morning,
+        contact="555-0310",
     )
     request_b = RideRequest(
-        rider_id="b", origin=point_q, destination=destination, schedule=evening, contact="555-0311"
+        rider_id="b",
+        origin=point_q,
+        destination=destination,
+        schedule=evening,
+        contact="555-0311",
     )
 
     matches = MatchingEngine().match_batch([request_a, request_b])
@@ -286,16 +314,26 @@ def test_on_new_request_does_not_match_a_candidate_with_no_window_overlap():
     point_q = Location(lat=38.8500, lng=-77.3100)
     destination = Location(lat=38.9757, lng=-77.6122)
     now = datetime.utcnow() + timedelta(hours=2)
-    morning = OneOffSchedule(earliest_departure=now, latest_departure=now + timedelta(minutes=30))
+    morning = OneOffSchedule(
+        earliest_departure=now, latest_departure=now + timedelta(minutes=30)
+    )
     evening = OneOffSchedule(
         earliest_departure=now + timedelta(hours=13),
         latest_departure=now + timedelta(hours=13, minutes=30),
     )
     request_a = RideRequest(
-        rider_id="a", origin=point_p, destination=destination, schedule=morning, contact="555-0312"
+        rider_id="a",
+        origin=point_p,
+        destination=destination,
+        schedule=morning,
+        contact="555-0312",
     )
     request_b = RideRequest(
-        rider_id="b", origin=point_q, destination=destination, schedule=evening, contact="555-0313"
+        rider_id="b",
+        origin=point_q,
+        destination=destination,
+        schedule=evening,
+        contact="555-0313",
     )
 
     first_matches = engine.on_new_request(request_a)
@@ -318,7 +356,8 @@ def test_match_batch_skips_an_expired_open_request():
     rider_7_id = requests[6].id
     now = datetime.utcnow()
     rider_1.schedule = OneOffSchedule(
-        earliest_departure=now - timedelta(hours=2), latest_departure=now - timedelta(hours=1)
+        earliest_departure=now - timedelta(hours=2),
+        latest_departure=now - timedelta(hours=1),
     )
 
     matches = MatchingEngine().match_batch(requests)
@@ -335,7 +374,8 @@ def test_on_new_request_does_not_match_or_pool_an_expired_incoming_request():
     rider_1 = by_rider["rider-1"]
     now = datetime.utcnow()
     rider_1.schedule = OneOffSchedule(
-        earliest_departure=now - timedelta(hours=2), latest_departure=now - timedelta(hours=1)
+        earliest_departure=now - timedelta(hours=2),
+        latest_departure=now - timedelta(hours=1),
     )
 
     matches = engine.on_new_request(rider_1)
@@ -350,7 +390,8 @@ def test_on_new_request_skips_a_candidate_that_expired_while_pooled():
     rider_1 = by_rider["rider-1"]
     now = datetime.utcnow()
     rider_1.schedule = OneOffSchedule(
-        earliest_departure=now - timedelta(hours=2), latest_departure=now - timedelta(hours=1)
+        earliest_departure=now - timedelta(hours=2),
+        latest_departure=now - timedelta(hours=1),
     )
     engine._unmatched.append(rider_1)
 
@@ -382,7 +423,8 @@ def test_on_new_request_purges_an_expired_pool_member_instead_of_leaving_it_fore
     rider_1 = by_rider["rider-1"]
     now = datetime.utcnow()
     rider_1.schedule = OneOffSchedule(
-        earliest_departure=now - timedelta(hours=2), latest_departure=now - timedelta(hours=1)
+        earliest_departure=now - timedelta(hours=2),
+        latest_departure=now - timedelta(hours=1),
     )
     engine._unmatched.append(rider_1)
 
@@ -447,7 +489,9 @@ def test_on_new_request_purges_a_capacity_impossible_pool_member_instead_of_leav
     # the top of every incremental call, not just kept out of the pool on
     # its own way in.
     engine = MatchingEngine()
-    full_car = _full_car_recurring_request("rider-full-car-already-pooled", DEFAULT_VEHICLE_CAPACITY)
+    full_car = _full_car_recurring_request(
+        "rider-full-car-already-pooled", DEFAULT_VEHICLE_CAPACITY
+    )
     engine._unmatched.append(full_car)
 
     by_rider = {r.rider_id: r for r in _sample_copy()}
@@ -534,7 +578,9 @@ def test_on_new_request_does_not_resurrect_a_request_cancelled_mid_prune(monkeyp
             release.wait(timeout=5)
         return real_can_ever_be_matched(request, vehicle_capacity)
 
-    monkeypatch.setattr(engine_module, "can_ever_be_matched", pausing_can_ever_be_matched)
+    monkeypatch.setattr(
+        engine_module, "can_ever_be_matched", pausing_can_ever_be_matched
+    )
 
     # Far from both pool members (no shared H3 bucket), so this doesn't
     # need to be a real candidate for either of them -- only the prune
@@ -551,7 +597,9 @@ def test_on_new_request_does_not_resurrect_a_request_cancelled_mid_prune(monkeyp
 
     # Mirrors router.py's cancel_request() exactly, run concurrently from
     # what's really a separate thread in production.
-    canceller = threading.Thread(target=engine.remove_from_pool, args=(cancel_target.id,))
+    canceller = threading.Thread(
+        target=engine.remove_from_pool, args=(cancel_target.id,)
+    )
     canceller.start()
     release.set()
     worker.join(timeout=5)
@@ -578,10 +626,14 @@ def test_a_cancelled_pooled_request_cannot_win_a_later_match_slot():
 
     assert matches == []
     assert by_rider["rider-7"] in engine._unmatched
-    assert by_rider["rider-1"].status == RequestStatus.OPEN  # never touched by remove_from_pool
+    assert (
+        by_rider["rider-1"].status == RequestStatus.OPEN
+    )  # never touched by remove_from_pool
 
 
-def test_on_new_request_matches_close_pair_scoring_only_bucketed_candidates(monkeypatch):
+def test_on_new_request_matches_close_pair_scoring_only_bucketed_candidates(
+    monkeypatch,
+):
     # Seed a pool of several requests, most nowhere near rider-7's corridor
     # -- bucketing should keep on_new_request from scoring against most of
     # them, which this asserts on the compatibility_score call count, not
@@ -604,7 +656,10 @@ def test_on_new_request_matches_close_pair_scoring_only_bucketed_candidates(monk
     matches = engine.on_new_request(by_rider["rider-7"])
 
     assert len(matches) == 1
-    assert set(matches[0].request_ids) == {by_rider["rider-7"].id, by_rider["rider-1"].id}
+    assert set(matches[0].request_ids) == {
+        by_rider["rider-7"].id,
+        by_rider["rider-1"].id,
+    }
     # Only rider-1 shares rider-7's H3 neighborhood on both ends: scoring
     # ran once, not once per request in the 5-request pool.
     assert call_count == 1
@@ -636,7 +691,10 @@ def test_on_new_request_matches_across_two_sequential_arrivals():
 
     second_matches = engine.on_new_request(by_rider["rider-7"])
     assert len(second_matches) == 1
-    assert set(second_matches[0].request_ids) == {by_rider["rider-1"].id, by_rider["rider-7"].id}
+    assert set(second_matches[0].request_ids) == {
+        by_rider["rider-1"].id,
+        by_rider["rider-7"].id,
+    }
     assert by_rider["rider-1"].status == RequestStatus.MATCHED
     assert by_rider["rider-7"].status == RequestStatus.MATCHED
     assert engine._unmatched == []
@@ -668,7 +726,9 @@ def test_on_new_request_matches_a_recurring_rider_against_next_weeks_one_off_occ
         origin=origin,
         destination=destination,
         schedule=RecurringSchedule(
-            weekdays=[0], earliest_departure_time=time(9, 0), latest_departure_time=time(9, 30)
+            weekdays=[0],
+            earliest_departure_time=time(9, 0),
+            latest_departure_time=time(9, 30),
         ),
         contact="555-0301",
     )
@@ -721,7 +781,9 @@ def test_on_new_request_matches_a_recurring_rider_against_a_one_off_occurrence_w
         origin=origin,
         destination=destination,
         schedule=RecurringSchedule(
-            weekdays=[0], earliest_departure_time=time(9, 0), latest_departure_time=time(9, 30)
+            weekdays=[0],
+            earliest_departure_time=time(9, 0),
+            latest_departure_time=time(9, 30),
         ),
         contact="555-0303",
     )
@@ -814,7 +876,9 @@ def test_match_batch_matches_a_recurring_rider_against_a_one_off_occurrence_week
         origin=origin,
         destination=destination,
         schedule=RecurringSchedule(
-            weekdays=[0], earliest_departure_time=time(9, 0), latest_departure_time=time(9, 30)
+            weekdays=[0],
+            earliest_departure_time=time(9, 0),
+            latest_departure_time=time(9, 30),
         ),
         contact="555-0305",
     )
@@ -1026,7 +1090,9 @@ def test_on_new_request_does_not_revert_a_cancel_of_its_own_best_candidate(monke
     release.set()
     worker.join(timeout=5)
 
-    assert "exception" not in result, f"on_new_request raised: {result.get('exception')!r}"
+    assert "exception" not in result, (
+        f"on_new_request raised: {result.get('exception')!r}"
+    )
     assert result["matches"] == []
     assert store.get(candidate.id).status == RequestStatus.CANCELLED
     assert store.get(candidate.id).matched_with is None
@@ -1035,7 +1101,9 @@ def test_on_new_request_does_not_revert_a_cancel_of_its_own_best_candidate(monke
     assert candidate not in engine._unmatched
 
 
-def test_on_new_request_does_not_revert_a_cancel_of_the_incoming_request_itself(monkeypatch):
+def test_on_new_request_does_not_revert_a_cancel_of_the_incoming_request_itself(
+    monkeypatch,
+):
     # The third leg of the same triangle: test_run_forever_does_not_match_
     # a_request_cancelled_while_still_queued covers a request still sitting
     # in `incoming`, and test_on_new_request_does_not_revert_a_cancel_of_
@@ -1050,7 +1118,9 @@ def test_on_new_request_does_not_revert_a_cancel_of_the_incoming_request_itself(
     store = RequestStore(session_factory)
     engine = MatchingEngine(store=store)
 
-    candidate = _store_backed_request("rider-incoming-race-candidate", 38.8462, -77.3064)
+    candidate = _store_backed_request(
+        "rider-incoming-race-candidate", 38.8462, -77.3064
+    )
     incoming = _store_backed_request("rider-incoming-race-incoming", 38.8500, -77.3100)
     store.add(candidate)
     store.add(incoming)
@@ -1092,7 +1162,9 @@ def test_on_new_request_does_not_revert_a_cancel_of_the_incoming_request_itself(
     release.set()
     worker.join(timeout=5)
 
-    assert "exception" not in result, f"on_new_request raised: {result.get('exception')!r}"
+    assert "exception" not in result, (
+        f"on_new_request raised: {result.get('exception')!r}"
+    )
     assert result["matches"] == []
     assert store.get(incoming.id).status == RequestStatus.CANCELLED
     assert store.get(incoming.id).matched_with is None
@@ -1172,7 +1244,9 @@ def test_on_new_request_does_not_revert_a_cancel_that_lands_right_before_its_own
     release.set()
     worker.join(timeout=5)
 
-    assert "exception" not in result, f"on_new_request raised: {result.get('exception')!r}"
+    assert "exception" not in result, (
+        f"on_new_request raised: {result.get('exception')!r}"
+    )
     assert result["matches"] == []
     assert store.get(candidate.id).status == RequestStatus.CANCELLED
     assert store.get(candidate.id).matched_with is None
@@ -1264,7 +1338,9 @@ def test_on_new_request_re_pools_a_fresh_copy_not_the_stale_mutated_object(monke
     release.set()
     worker.join(timeout=5)
 
-    assert "exception" not in result, f"on_new_request raised: {result.get('exception')!r}"
+    assert "exception" not in result, (
+        f"on_new_request raised: {result.get('exception')!r}"
+    )
     assert result["matches"] == []
     assert store.get(incoming.id).status == RequestStatus.OPEN
     assert store.get(incoming.id).matched_with is None
@@ -1306,7 +1382,9 @@ def test_on_new_request_does_not_pool_an_incoming_request_cancelled_during_its_o
     store = RequestStore(session_factory)
     engine = MatchingEngine(store=store)
 
-    candidate = _store_backed_request("rider-double-cancel-candidate", 38.8462, -77.3064)
+    candidate = _store_backed_request(
+        "rider-double-cancel-candidate", 38.8462, -77.3064
+    )
     incoming = _store_backed_request("rider-double-cancel-incoming", 38.8500, -77.3100)
     store.add(candidate)
     store.add(incoming)
@@ -1357,7 +1435,9 @@ def test_on_new_request_does_not_pool_an_incoming_request_cancelled_during_its_o
     release.set()
     worker.join(timeout=5)
 
-    assert "exception" not in result, f"on_new_request raised: {result.get('exception')!r}"
+    assert "exception" not in result, (
+        f"on_new_request raised: {result.get('exception')!r}"
+    )
     assert result["matches"] == []
     assert store.get(candidate.id).status == RequestStatus.CANCELLED
     assert store.get(incoming.id).status == RequestStatus.CANCELLED
@@ -1393,7 +1473,9 @@ def test_on_new_request_does_not_pool_an_incoming_request_cancelled_while_no_can
     store = RequestStore(session_factory)
     engine = MatchingEngine(store=store)
 
-    incoming = _store_backed_request("rider-no-candidate-cancel-race", 38.8462, -77.3064)
+    incoming = _store_backed_request(
+        "rider-no-candidate-cancel-race", 38.8462, -77.3064
+    )
     store.add(incoming)
     # Pool starts empty on purpose: this reproduces the ordinary
     # "nothing to match against yet" case, not best_candidate's own
@@ -1437,7 +1519,9 @@ def test_on_new_request_does_not_pool_an_incoming_request_cancelled_while_no_can
     release.set()
     worker.join(timeout=5)
 
-    assert "exception" not in result, f"on_new_request raised: {result.get('exception')!r}"
+    assert "exception" not in result, (
+        f"on_new_request raised: {result.get('exception')!r}"
+    )
     assert result["matches"] == []
     assert store.get(incoming.id).status == RequestStatus.CANCELLED
     # The actual regression: a request the store correctly has as
@@ -1555,7 +1639,9 @@ async def test_run_forever_does_not_block_the_event_loop_on_a_slow_store_call():
         # task to run even once before this test's own await on
         # incoming.join() resolves.
         await asyncio.sleep(0.02)
-        await engine.submit(_store_backed_request("rider-slow-store", 38.8462, -77.3064))
+        await engine.submit(
+            _store_backed_request("rider-slow-store", 38.8462, -77.3064)
+        )
         await engine.incoming.join()
         # join() resolving only means run_forever() called task_done() --
         # if the blocking call already pushed the ticker's own pending

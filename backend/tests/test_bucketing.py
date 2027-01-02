@@ -4,7 +4,12 @@ import h3
 import pytest
 
 from app.geo import COARSE_RESOLUTION, h3_cell, haversine_miles
-from app.matching.bucketing import NEIGHBOR_RING, build_indexes, candidate_groups, candidates_for
+from app.matching.bucketing import (
+    NEIGHBOR_RING,
+    build_indexes,
+    candidate_groups,
+    candidates_for,
+)
 from app.matching.scoring import MAX_PICKUP_DISTANCE_MILES
 from app.sample_data import SAMPLE_REQUESTS
 from app.schemas import Location, OneOffSchedule, RideRequest
@@ -73,7 +78,9 @@ def test_bucketing_includes_scopes_own_1_2_mile_shared_pickup_example():
     # each of them, confirmed by temporarily reverting just NEIGHBOR_RING
     # to 1 and re-running this exact test, which failed.
     now = datetime.utcnow()
-    schedule = OneOffSchedule(earliest_departure=now, latest_departure=now + timedelta(minutes=30))
+    schedule = OneOffSchedule(
+        earliest_departure=now, latest_departure=now + timedelta(minutes=30)
+    )
     aldie = Location(lat=38.9757, lng=-77.6122)
     rider_a = RideRequest(
         rider_id="a",
@@ -125,7 +132,9 @@ def test_neighbor_ring_covers_max_pickup_distance_in_every_direction():
         )
 
 
-def _offset_point(lat: float, lng: float, miles: float, bearing_degrees: float) -> tuple[float, float]:
+def _offset_point(
+    lat: float, lng: float, miles: float, bearing_degrees: float
+) -> tuple[float, float]:
     """Great-circle destination point `miles` out from (lat, lng) along
     `bearing_degrees` -- used only to build this test's fixtures, not
     production code (app/geo.py has no inverse-haversine helper, and

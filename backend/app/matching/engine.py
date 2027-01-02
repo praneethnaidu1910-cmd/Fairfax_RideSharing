@@ -30,7 +30,13 @@ from app.matching.scoring import (
     is_expired,
     temporal_score,
 )
-from app.schemas import MatchGroup, OneOffSchedule, RecurringSchedule, RequestStatus, RideRequest
+from app.schemas import (
+    MatchGroup,
+    OneOffSchedule,
+    RecurringSchedule,
+    RequestStatus,
+    RideRequest,
+)
 
 if TYPE_CHECKING:
     from app.store import RequestStore
@@ -78,7 +84,9 @@ def _instances_for_pair(
     RecurringSchedule-vs-RecurringSchedule and the one-off side itself
     (already a concrete date, nothing to anchor) exactly as before.
     """
-    if isinstance(schedule, RecurringSchedule) and isinstance(other_schedule, OneOffSchedule):
+    if isinstance(schedule, RecurringSchedule) and isinstance(
+        other_schedule, OneOffSchedule
+    ):
         anchor_dates = {
             other_schedule.earliest_departure.date(),
             other_schedule.latest_departure.date(),
@@ -240,7 +248,9 @@ class MatchingEngine:
         by_id = {r.id: r for r in open_requests}
         candidates = candidate_groups(open_requests)
 
-        scored_pairs: list[tuple[float, UUID, UUID, OneOffSchedule, OneOffSchedule]] = []
+        scored_pairs: list[
+            tuple[float, UUID, UUID, OneOffSchedule, OneOffSchedule]
+        ] = []
         seen_pairs: set[frozenset[UUID]] = set()
         for request in open_requests:
             for candidate in candidates[request.id]:
@@ -272,9 +282,15 @@ class MatchingEngine:
                         # regardless of how good the rest of the score is.
                         if temporal_score(window_a, window_b) <= MIN_TEMPORAL_SCORE:
                             continue
-                        score = compatibility_score(request, candidate, window_a, window_b)
+                        score = compatibility_score(
+                            request, candidate, window_a, window_b
+                        )
                         if best_score is None or score > best_score:
-                            best_score, best_window_a, best_window_b = score, window_a, window_b
+                            best_score, best_window_a, best_window_b = (
+                                score,
+                                window_a,
+                                window_b,
+                            )
                 if best_score is None:
                     continue
                 scored_pairs.append(
@@ -385,7 +401,8 @@ class MatchingEngine:
                 self._unmatched = [
                     r
                     for r in self._unmatched
-                    if not is_expired(r) and can_ever_be_matched(r, self.vehicle_capacity)
+                    if not is_expired(r)
+                    and can_ever_be_matched(r, self.vehicle_capacity)
                 ]
 
         # Same expiry gate as match_batch(): an already-expired request
@@ -460,7 +477,10 @@ class MatchingEngine:
             current_request = request
             if self._store is not None:
                 current_request = self._store.get(request.id)
-                if current_request is None or current_request.status != RequestStatus.OPEN:
+                if (
+                    current_request is None
+                    or current_request.status != RequestStatus.OPEN
+                ):
                     return []
             if can_ever_be_matched(current_request, self.vehicle_capacity):
                 with self._unmatched_lock:
@@ -488,9 +508,14 @@ class MatchingEngine:
         # self._unmatched.remove() raised.
         if self._store is not None:
             current_candidate = self._store.get(best_candidate.id)
-            if current_candidate is not None and current_candidate.status != RequestStatus.OPEN:
+            if (
+                current_candidate is not None
+                and current_candidate.status != RequestStatus.OPEN
+            ):
                 with self._unmatched_lock:
-                    self._unmatched = [r for r in self._unmatched if r.id != best_candidate.id]
+                    self._unmatched = [
+                        r for r in self._unmatched if r.id != best_candidate.id
+                    ]
                 # `request` can just as easily have been cancelled by its
                 # own poster during this same scoring window -- the recheck
                 # a few lines below exists for exactly that, but this
@@ -528,7 +553,10 @@ class MatchingEngine:
         # stored status came back MATCHED, not CANCELLED.
         if self._store is not None:
             current_request = self._store.get(request.id)
-            if current_request is not None and current_request.status != RequestStatus.OPEN:
+            if (
+                current_request is not None
+                and current_request.status != RequestStatus.OPEN
+            ):
                 return []
 
         matched_at = datetime.utcnow()
@@ -562,7 +590,10 @@ class MatchingEngine:
                 # reasoning as every other place this engine decides whether
                 # pooling something is worth doing at all).
                 current_candidate = self._store.get(best_candidate.id)
-                if current_candidate is None or current_candidate.status != RequestStatus.OPEN:
+                if (
+                    current_candidate is None
+                    or current_candidate.status != RequestStatus.OPEN
+                ):
                     with self._unmatched_lock:
                         self._unmatched = [
                             r for r in self._unmatched if r.id != best_candidate.id
@@ -606,7 +637,9 @@ class MatchingEngine:
             MatchGroup(
                 request_ids=[request.id, best_candidate.id],
                 score=best_score,
-                reason=explain_match(request, best_candidate, best_window_new, best_window_existing),
+                reason=explain_match(
+                    request, best_candidate, best_window_new, best_window_existing
+                ),
             )
         ]
 
@@ -633,6 +666,17 @@ class MatchingEngine:
         with self._unmatched_lock:
             self._unmatched = [r for r in self._unmatched if r.id != request_id]
 
+    def pool_ids(self) -> set[UUID]:
+        """The id of every request currently sitting in self._unmatched --
+        a read-only snapshot for a caller that needs to know what's
+        already pooled without reaching into this engine's own internals
+        directly. app/matcher_main.py's periodic reconciliation sweep
+        (docs/BUILD_PLAN.md's Phase 3) is the only caller today: it needs
+        to skip anything already pooled rather than re-running
+        on_new_request() on a request this engine is already tracking."""
+        with self._unmatched_lock:
+            return {r.id for r in self._unmatched}
+
     def subscribe(self) -> "asyncio.Queue[MatchGroup]":
         """Registers a new queue that receives a copy of every future match
         -- call this once per WebSocket connection (TASKS.md #12 needs two
@@ -644,6 +688,19 @@ class MatchingEngine:
 
     def unsubscribe(self, queue: "asyncio.Queue[MatchGroup]") -> None:
         self._subscribers.remove(queue)
+
+    async def publish(self, match: MatchGroup) -> None:
+        """Fans `match` out to every subscribe()'d queue -- the one piece
+        of run_forever()'s loop (below) that a caller outside this engine
+        also needs: app/live_matching.py's relay task calls this directly
+        for a match the *matcher* process found (docs/BUILD_PLAN.md's
+        Phase 3, MATCHER_MODE=external), which never ran through this
+        engine's own on_new_request()/run_forever() at all, just the
+        fan-out. run_forever() itself calls this too, so there's exactly
+        one place that iterates self._subscribers, not two copies of the
+        same loop to keep in sync."""
+        for subscriber in self._subscribers:
+            await subscriber.put(match)
 
     async def run_forever(self) -> None:
         """Drain `incoming` one request at a time, running each through
@@ -733,8 +790,7 @@ class MatchingEngine:
                         continue
                 matches = await asyncio.to_thread(self.on_new_request, request)
                 for match in matches:
-                    for subscriber in self._subscribers:
-                        await subscriber.put(match)
+                    await self.publish(match)
             except Exception:
                 logger.exception(
                     "on_new_request failed for request %s -- dropping it, pipeline stays up",

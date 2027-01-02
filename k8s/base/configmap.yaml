@@ -1,0 +1,25 @@
+# Non-secret config only -- the connection string (which embeds the
+# Postgres password) lives in the Secret instead (see
+# overlays/local/secret.env.example and that overlay's kustomization.yaml
+# secretGenerator; this base layer deliberately defines no Secret of its
+# own -- see kustomization.yaml's own comment). Same split root
+# .env.example already uses between ALLOWED_ORIGINS/WEB_PORT (plain) and
+# POSTGRES_PASSWORD (not meant to ever be a real secret there either, but
+# kept next to the other Postgres settings for clarity).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fairfax-config
+data:
+  # Matches root .env.example's default -- the browser normally never
+  # calls the api Service directly (the web Service's nginx proxies
+  # /requests, /geocode and /matches same-origin, same as
+  # frontend/nginx.conf does in Docker Compose), so this only matters if
+  # something else calls the API cross-origin.
+  ALLOWED_ORIGINS: "http://localhost"
+  # Every API replica relays matches over Postgres LISTEN/NOTIFY instead
+  # of matching in-process -- see docs/ARCHITECTURE.md. This is the one
+  # place that mode switch actually runs in anger: a single `docker
+  # compose up` replica doesn't need it, but two-plus api Pods behind one
+  # Service do.
+  MATCHER_MODE: "external"

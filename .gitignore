@@ -4,6 +4,7 @@ __pycache__/
 venv/
 .pytest_cache/
 .env
+k8s/overlays/local/secret.env
 .coverage
 .coverage.*
 htmlcov/

@@ -26,7 +26,9 @@ NEAR_FAIRFAX = (38.8500, -77.3100)
 ALDIE = (38.9757, -77.6122)
 
 
-def _one_off_payload(rider_id, origin, destination, minutes_from_now, duration_minutes, contact):
+def _one_off_payload(
+    rider_id, origin, destination, minutes_from_now, duration_minutes, contact
+):
     earliest = datetime.utcnow() + timedelta(minutes=minutes_from_now)
     latest = earliest + timedelta(minutes=duration_minutes)
     return {
@@ -226,9 +228,7 @@ def test_create_request_rejects_a_rider_id_or_contact_made_only_of_invisible_cha
     # call before this fix: this exact payload returned a real 201, not a
     # 422 -- value.strip() left both fields untouched, so neither looked
     # blank to the check that was supposed to catch this.
-    payload = _one_off_payload(
-        "​​​", FAIRFAX, ALDIE, 120, 30, contact="﻿‌"
-    )
+    payload = _one_off_payload("​​​", FAIRFAX, ALDIE, 120, 30, contact="﻿‌")
 
     with TestClient(app) as client:
         response = client.post("/requests", json=payload)
@@ -244,7 +244,9 @@ def test_create_request_rejects_a_rider_id_or_contact_made_only_of_control_chara
     # so it sailed straight past both existing checks. Confirmed this was
     # real, not theoretical, with a live TestClient call before this fix:
     # this exact payload returned a real 201, not a 422.
-    payload = _one_off_payload("\x01\x02\x03", FAIRFAX, ALDIE, 120, 30, contact="\x01\x02\x03")
+    payload = _one_off_payload(
+        "\x01\x02\x03", FAIRFAX, ALDIE, 120, 30, contact="\x01\x02\x03"
+    )
 
     with TestClient(app) as client:
         response = client.post("/requests", json=payload)
@@ -263,7 +265,9 @@ def test_create_request_rejects_a_nul_character_in_rider_id_or_contact():
     # `ValueError: A string literal cannot contain NUL (0x00) characters`,
     # not a 422 from intake -- the request never got validated away, it
     # crashed the store instead.
-    payload = _one_off_payload("rider-\x00null", FAIRFAX, ALDIE, 120, 30, contact="555-0000")
+    payload = _one_off_payload(
+        "rider-\x00null", FAIRFAX, ALDIE, 120, 30, contact="555-0000"
+    )
 
     with TestClient(app, raise_server_exceptions=False) as client:
         response = client.post("/requests", json=payload)
@@ -301,7 +305,9 @@ def test_create_request_rejects_seats_needed_beyond_postgres_integer_range():
     # exact payload 500'd inside RequestStore.add()'s session.commit()
     # with `psycopg2.errors.NumericValueOutOfRange: integer out of
     # range`, not a 422 from intake.
-    payload = _one_off_payload("rider-huge-party", FAIRFAX, ALDIE, 120, 30, contact="555-0603")
+    payload = _one_off_payload(
+        "rider-huge-party", FAIRFAX, ALDIE, 120, 30, contact="555-0603"
+    )
     payload["seats_needed"] = 99_999_999_999_999
 
     with TestClient(app, raise_server_exceptions=False) as client:
@@ -463,7 +469,9 @@ def test_list_requests_fuzzes_the_departure_window_wider_than_posted():
 
 
 def test_websocket_streams_a_match_between_two_compatible_requests():
-    first_payload = _one_off_payload("rider-ws-a", FAIRFAX, ALDIE, 120, 30, contact="555-0201")
+    first_payload = _one_off_payload(
+        "rider-ws-a", FAIRFAX, ALDIE, 120, 30, contact="555-0201"
+    )
     second_payload = _one_off_payload(
         "rider-ws-b", NEAR_FAIRFAX, ALDIE, 125, 30, contact="555-0202"
     )
@@ -488,7 +496,9 @@ def test_websocket_streams_a_match_between_two_compatible_requests():
 
 
 def test_matched_counterpart_gets_full_view_everyone_else_gets_redacted():
-    payload_a = _one_off_payload("rider-reveal-a", FAIRFAX, ALDIE, 120, 30, contact="555-0301")
+    payload_a = _one_off_payload(
+        "rider-reveal-a", FAIRFAX, ALDIE, 120, 30, contact="555-0301"
+    )
     payload_b = _one_off_payload(
         "rider-reveal-b", NEAR_FAIRFAX, ALDIE, 125, 30, contact="555-0302"
     )
@@ -500,7 +510,9 @@ def test_matched_counterpart_gets_full_view_everyone_else_gets_redacted():
             b = client.post("/requests", json=payload_b).json()
             websocket.receive_json()  # block until the two are actually matched
 
-        full_view = client.get(f"/requests/{a['id']}", params={"viewer_request_id": b["id"]})
+        full_view = client.get(
+            f"/requests/{a['id']}", params={"viewer_request_id": b["id"]}
+        )
         redacted_view = client.get(f"/requests/{a['id']}")
         wrong_viewer_view = client.get(
             f"/requests/{a['id']}", params={"viewer_request_id": a["id"]}
@@ -521,7 +533,9 @@ def test_matched_counterpart_gets_full_view_everyone_else_gets_redacted():
 
 
 def test_get_unmatched_requests_own_id_is_still_redacted():
-    payload = _one_off_payload("rider-reveal-solo", FAIRFAX, ALDIE, 1, 5, contact="555-0303")
+    payload = _one_off_payload(
+        "rider-reveal-solo", FAIRFAX, ALDIE, 1, 5, contact="555-0303"
+    )
 
     with TestClient(app) as client:
         created = client.post("/requests", json=payload).json()
@@ -538,6 +552,89 @@ def test_get_unknown_request_id_returns_404():
         response = client.get(f"/requests/{uuid4()}")
 
     assert response.status_code == 404
+
+
+def test_own_status_reports_open_with_no_reveal_before_any_match():
+    payload = _one_off_payload(
+        "rider-mine-waiting", (38.9, -77.6), (38.7, -77.0), 180, 30, contact="555-0601"
+    )
+
+    with TestClient(app) as client:
+        created = client.post("/requests", json=payload).json()
+        own = client.get(f"/requests/{created['id']}/mine")
+
+    assert own.status_code == 200
+    body = own.json()
+    assert body["status"] == "open"
+    assert body["reveal"] is None
+
+
+def test_own_status_unknown_request_id_returns_404():
+    with TestClient(app) as client:
+        response = client.get(f"/requests/{uuid4()}/mine")
+
+    assert response.status_code == 404
+
+
+def test_own_status_carries_the_counterparts_full_reveal_once_matched():
+    # This is the one thing GET /requests/{id} (no viewer_request_id) can
+    # never do, by design -- see get_own_request_status()'s own docstring:
+    # a rider who reconnects after missing their one /matches WebSocket
+    # event has no other way to recover who they matched with.
+    payload_a = _one_off_payload(
+        "rider-mine-a", FAIRFAX, ALDIE, 120, 30, contact="555-0602"
+    )
+    payload_b = _one_off_payload(
+        "rider-mine-b", NEAR_FAIRFAX, ALDIE, 125, 30, contact="555-0603"
+    )
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/matches") as websocket:
+            a = client.post("/requests", json=payload_a).json()
+            websocket.send_json({"request_id": a["id"]})
+            client.post("/requests", json=payload_b)
+            websocket.receive_json()  # block until the two are actually matched
+
+        own = client.get(f"/requests/{a['id']}/mine")
+
+    assert own.status_code == 200
+    body = own.json()
+    assert body["status"] == "matched"
+    assert body["reveal"]["rider_id"] == "rider-mine-b"
+    assert body["reveal"]["contact"] == "555-0603"
+    assert body["reveal"]["origin"] == {"lat": NEAR_FAIRFAX[0], "lng": NEAR_FAIRFAX[1]}
+
+
+def test_own_status_reports_cancelled():
+    payload = _one_off_payload(
+        "rider-mine-cancelled",
+        (38.9, -77.6),
+        (38.7, -77.0),
+        180,
+        30,
+        contact="555-0604",
+    )
+
+    with TestClient(app) as client:
+        created = client.post("/requests", json=payload).json()
+        client.post(f"/requests/{created['id']}/cancel")
+        own = client.get(f"/requests/{created['id']}/mine")
+
+    assert own.status_code == 200
+    assert own.json()["status"] == "cancelled"
+
+
+def test_own_status_reports_expired():
+    payload = _one_off_payload(
+        "rider-mine-expired", FAIRFAX, ALDIE, -120, 30, contact="555-0605"
+    )
+
+    with TestClient(app) as client:
+        created = client.post("/requests", json=payload).json()
+        own = client.get(f"/requests/{created['id']}/mine")
+
+    assert own.status_code == 200
+    assert own.json()["status"] == "expired"
 
 
 def test_cancel_open_request_sets_cancelled_status_and_drops_it_from_the_open_list():
@@ -583,7 +680,9 @@ def test_cancel_already_cancelled_request_returns_409():
 
 
 def test_cancel_a_matched_request_returns_409():
-    payload_a = _one_off_payload("rider-cancel-matched-a", FAIRFAX, ALDIE, 120, 30, contact="555-0503")
+    payload_a = _one_off_payload(
+        "rider-cancel-matched-a", FAIRFAX, ALDIE, 120, 30, contact="555-0503"
+    )
     payload_b = _one_off_payload(
         "rider-cancel-matched-b", NEAR_FAIRFAX, ALDIE, 125, 30, contact="555-0504"
     )
@@ -661,7 +760,9 @@ def _store_backed_request(rider_id: str, lat: float, lng: float) -> RideRequest:
     )
 
 
-def test_cancel_does_not_revert_a_match_that_landed_between_its_read_and_its_write(monkeypatch):
+def test_cancel_does_not_revert_a_match_that_landed_between_its_read_and_its_write(
+    monkeypatch,
+):
     # cancel_request() (app/router.py) is a sync route, which Starlette
     # dispatches to a threadpool worker, not the asyncio event loop
     # run_forever()/on_new_request() run on -- so a real match for this
@@ -675,7 +776,9 @@ def test_cancel_does_not_revert_a_match_that_landed_between_its_read_and_its_wri
     session_factory = make_session_factory()
     store = RequestStore(session_factory)
     engine = MatchingEngine(store=store)
-    fake_request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(store=store, engine=engine)))
+    fake_request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(store=store, engine=engine))
+    )
 
     target = _store_backed_request("rider-cancel-race-target", 38.8462, -77.3064)
     incoming = _store_backed_request("rider-cancel-race-incoming", 38.8500, -77.3100)
@@ -727,7 +830,9 @@ def test_cancel_does_not_revert_a_match_that_landed_between_its_read_and_its_wri
     assert stored_incoming.matched_with == target.id
 
 
-def test_cancel_does_not_revert_a_match_that_lands_right_before_its_own_write(monkeypatch):
+def test_cancel_does_not_revert_a_match_that_lands_right_before_its_own_write(
+    monkeypatch,
+):
     # The test above (task 49) closed the gap between cancel_request()'s
     # *first* read and its write by adding a second recheck right before
     # writing -- but "recheck right before writing" still isn't the same
@@ -746,7 +851,9 @@ def test_cancel_does_not_revert_a_match_that_lands_right_before_its_own_write(mo
     session_factory = make_session_factory()
     store = RequestStore(session_factory)
     engine = MatchingEngine(store=store)
-    fake_request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(store=store, engine=engine)))
+    fake_request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(store=store, engine=engine))
+    )
 
     target = _store_backed_request("rider-cancel-race-target-2", 38.8462, -77.3064)
     incoming = _store_backed_request("rider-cancel-race-incoming-2", 38.8500, -77.3100)
@@ -802,7 +909,9 @@ def test_cancel_does_not_revert_a_match_that_lands_right_before_its_own_write(mo
 
 
 @pytest.mark.asyncio
-async def test_create_request_does_not_block_the_event_loop_while_store_add_is_slow(monkeypatch):
+async def test_create_request_does_not_block_the_event_loop_while_store_add_is_slow(
+    monkeypatch,
+):
     # create_request() (app/router.py) is `async def` (it has to be, to
     # `await engine.submit()`), but it used to call store.add() -- a
     # synchronous, blocking Postgres write via psycopg2/SQLAlchemy, neither
@@ -838,7 +947,9 @@ async def test_create_request_does_not_block_the_event_loop_while_store_add_is_s
 
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as slow_client:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://test"
+        ) as slow_client:
             async with httpx.AsyncClient(
                 transport=transport, base_url="http://test"
             ) as fast_client:
@@ -873,7 +984,12 @@ async def test_create_request_does_not_block_the_event_loop_while_store_add_is_s
                 fast_response_a = await fast_client.post(
                     "/requests",
                     json=_one_off_payload(
-                        "rider-fast-event-loop-test-a", FAIRFAX, ALDIE, 130, 30, "555-9101"
+                        "rider-fast-event-loop-test-a",
+                        FAIRFAX,
+                        ALDIE,
+                        130,
+                        30,
+                        "555-9101",
                     ),
                 )
                 fast_response_b = await fast_client.post(

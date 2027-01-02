@@ -1,0 +1,108 @@
+name: compose-e2e
+
+on:
+  push:
+    branches: [main, nightly]
+  pull_request:
+    branches: [main, nightly]
+
+jobs:
+  playwright:
+    runs-on: ubuntu-latest
+
+    # Matches .env.example's own default comment ("host port
+    # docker-compose.yml publishes the frontend on") -- picked a
+    # non-privileged port instead of .env.example's default 80 since this
+    # runs as a plain user step, not inside the dockerd that actually binds
+    # the host port.
+    env:
+      WEB_PORT: 8080
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and start the compose stack
+        run: docker compose up --build -d
+
+      # Explicit, not `docker compose up --wait` -- this sandbox has no
+      # Docker daemon to check that flag's behavior against the `migrate`
+      # one-shot container (which exits 0 by design, not "running"), so
+      # rather than assume it handles that correctly, wait on the same two
+      # conditions k8s.yml's kind job waits on explicitly: the migration
+      # finishing clean, then the app actually answering.
+      - name: Wait for the migration to finish
+        run: |
+          for i in $(seq 1 60); do
+            state=$(docker compose ps --format '{{.Service}} {{.State}} {{.ExitCode}}' migrate 2>/dev/null || true)
+            echo "$state"
+            if echo "$state" | grep -q '^migrate exited 0$'; then
+              exit 0
+            fi
+            if echo "$state" | grep -qE '^migrate exited [1-9]'; then
+              echo "::error::migrate exited non-zero" >&2
+              docker compose logs migrate
+              exit 1
+            fi
+            sleep 2
+          done
+          echo "::error::migrate never finished" >&2
+          docker compose logs migrate
+          exit 1
+
+      - name: Wait for the web service to answer
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS "http://127.0.0.1:${WEB_PORT}/" -o /dev/null; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::web never answered on :${WEB_PORT}" >&2
+          docker compose logs
+          exit 1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend deps + Playwright browsers
+        working-directory: frontend
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      # The full suite, both projects (mobile-360/desktop-1280) -- not
+      # k8s.yml's one-spec subset through the kind cluster. That job
+      # deliberately only runs post-and-browse.spec.ts; match-and-reveal.spec.ts
+      # and cancel.spec.ts (the two-browser-context races over the live
+      # /matches WebSocket) get their own real pass here, against the actual
+      # docker-compose.yml stack this project ships for local/VM use -- the
+      # gap docs/BUILD_PLAN.md's Phase 6 `ci.yml` bullet ("Playwright against
+      # Docker Compose") was still missing, per TASKS.md task 92's notes.
+      - name: Playwright against the compose stack
+        working-directory: frontend
+        env:
+          PLAYWRIGHT_BASE_URL: http://127.0.0.1:${{ env.WEB_PORT }}
+        run: npm run e2e
+
+      # playwright.config.ts's reporter is `list` only (no HTML report), but
+      # `trace: 'retain-on-failure'` writes to the default `test-results/`
+      # output dir -- that's what's actually worth keeping on a failed run.
+      - name: Upload Playwright traces
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compose-e2e-playwright-traces
+          path: frontend/test-results/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Compose logs
+        if: always()
+        run: docker compose logs
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v
