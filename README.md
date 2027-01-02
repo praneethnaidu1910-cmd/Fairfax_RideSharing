@@ -40,6 +40,8 @@ also isn't open to real users: whether software-mediated cost-splitting counts
 as casual carpooling in Virginia is an open legal question that
 [SCOPE.md](SCOPE.md) says needs real research first.
 
+How it was built, explained from scratch: [docs/LEARNING_GUIDE.md](docs/LEARNING_GUIDE.md).
+
 ## What it does
 
 - **Post a ride.** A request is either a one-off trip or a recurring weekday
@@ -508,18 +510,20 @@ weekly update schedule.
 **Branch protection (do by hand, in GitHub's Settings -> Branches, for
 `main`) -- not something an automated run can turn on for itself:**
 
-- Require a pull request before merging (no direct pushes to `main`).
+- Require a pull request before merging (no direct pushes to `main`), with
+  required approvals set to 0: I can't approve my own pull request.
 - Require these status checks to pass before merging: `backend / test`,
   `backend / gitleaks`, `frontend / test`, both of `docker`'s
   `build-and-scan` matrix checks (one per image, `backend` and
-  `frontend`), `k8s / kind`, `compose-e2e / playwright`, and
-  `terraform / checks`. GitHub's branch protection UI lists the exact
-  check names to pick from once each workflow has run at least once --
-  pick the `test`/`checks`/`kind`/`build-and-scan`/`playwright` jobs, not
-  `terraform / plan` (PR-only, and only when `infra/terraform/**`
-  changed) or `deploy` (runs after a merge, so it can't gate one).
+  `frontend`), `k8s / kind` and `compose-e2e / playwright`. GitHub's UI lists
+  the exact check names once each workflow has run at least once. Don't
+  require the `terraform` jobs (that workflow only runs when infrastructure
+  files change, so other pull requests would wait forever) or `deploy` (it
+  runs after a merge, so it can't gate one).
 - Require branches to be up to date before merging.
 - Do not allow force pushes, and do not allow deletion of `main`.
+- Leave "require linear history" off. It blocks merge commits, and merge
+  commits keep each commit's own date.
 
 ## Load testing
 
