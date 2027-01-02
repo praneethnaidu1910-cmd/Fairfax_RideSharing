@@ -43,3 +43,15 @@ class Settings(BaseSettings):
     allowed_origins: str = ""
 
     log_level: str = "INFO"
+
+    # TASKS.md #93 (BUILD_PLAN.md Phase 7): per-IP rate limiting on POST
+    # /requests and the report endpoint -- see app/rate_limit.py's own
+    # docstring for the Postgres-backed, shared-across-replicas design.
+    # One fixed window shared by both routes; each gets its own request
+    # budget within it. Defaults are a judgment call, not a measurement:
+    # generous enough that one rider posting/reporting a handful of times
+    # in a minute (SCOPE.md's actual traffic) never sees a 429, tight
+    # enough to stop a scripted loop from flooding either endpoint.
+    rate_limit_window_seconds: int = 60
+    rate_limit_max_requests_per_window: int = 20
+    rate_limit_max_reports_per_window: int = 10

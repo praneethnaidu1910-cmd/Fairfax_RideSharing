@@ -7,14 +7,10 @@
 [![compose-e2e](https://github.com/praneethnaidu1910-cmd/Fairfax_RideSharing/actions/workflows/compose-e2e.yml/badge.svg)](https://github.com/praneethnaidu1910-cmd/Fairfax_RideSharing/actions/workflows/compose-e2e.yml)
 [![terraform](https://github.com/praneethnaidu1910-cmd/Fairfax_RideSharing/actions/workflows/terraform.yml/badge.svg)](https://github.com/praneethnaidu1910-cmd/Fairfax_RideSharing/actions/workflows/terraform.yml)
 
-These badges read each workflow's status on `main`. None of the six have
-run there yet -- every phase that added one still lives on its own open,
-unmerged `feat/phase-*` pull request (see "Status" below) -- so each shows
-"no status" until that PR lands; they'll start reflecting real CI runs
-once it does. `deploy.yml` (the CD pipeline, `.github/workflows/deploy.yml`)
-has no badge here on purpose -- it only triggers on a push to `main` and
-actually rolls a real deployment, so it isn't a repeatable check to show a
-reader, unlike the six above.
+These badges show each workflow's latest result on `main`. `deploy.yml` (the
+CD pipeline, `.github/workflows/deploy.yml`) has no badge on purpose: it only
+runs on a push to `main`, and it skips itself until the AWS settings exist, so
+a green result there would not mean anything was deployed.
 
 A ride-pooling app built for a real community: about 1,000 students and
 professionals across Fairfax, Ashburn, Herndon, Chantilly, Reston and nearby
@@ -32,21 +28,17 @@ anyone's exact location or contact details before a match.
 storage, React + TypeScript frontend, Docker Compose stack, multi-replica
 live matching, Kubernetes manifests, AWS infrastructure in Terraform and a
 CI/CD pipeline are all written (see [docs/BUILD_PLAN.md](docs/BUILD_PLAN.md)
-for the 9 phases) -- **273 backend tests and 33 frontend tests passing** (as
-of 2026-12-31, `cd backend && pytest` / `cd frontend && npm test -- --run`).
+for the 9 phases) -- **284 backend tests and 33 frontend tests passing** (as
+of 2027-01-01, `cd backend && pytest` / `cd frontend && npm test -- --run`;
+see [docs/RESULTS.md](docs/RESULTS.md)).
 
-Each phase is its own branch and pull request that I review and merge by
-hand, so most of this isn't on `main` yet -- see the open
-[`feat/phase-*` branches](https://github.com/praneethnaidu1910-cmd/Fairfax_RideSharing/branches)
-for what's merge-ready versus still waiting on review. Two things stay
-undone everywhere: there's no real AWS account yet (so the Terraform in
-[infra/terraform/](infra/terraform/) has never actually been applied, and
-there's no live URL), and per-IP rate limiting is on hold for a backing-store
-decision -- Postgres (no new infra) versus Redis/AWS WAF -- flagged in
-`TASKS.md` #93, not guessed at. It also isn't open to real users: whether
-software-mediated cost-splitting counts as casual carpooling in Virginia is
-an open legal question that [SCOPE.md](SCOPE.md) says needs real research
-first.
+Each phase was built on its own branch and merged by pull request. Two things
+are still missing: there's no AWS account yet (so the Terraform in
+[infra/terraform/](infra/terraform/) has never been applied, and there's no
+live URL), and the load test has not been run against a real deployment. It
+also isn't open to real users: whether software-mediated cost-splitting counts
+as casual carpooling in Virginia is an open legal question that
+[SCOPE.md](SCOPE.md) says needs real research first.
 
 ## What it does
 
@@ -454,6 +446,24 @@ frame should hold onto), and `Strict-Transport-Security` for deployments
 that actually terminate TLS at the edge (ALB/CloudFront). Not
 configurable by env var, unlike CORS above -- there's no legitimate
 reason for any deployment of this API to turn these off.
+
+**Rate limiting.** `POST /requests` and `POST /requests/{id}/report` are
+each rate-limited per IP, backed by Postgres rather than an in-process
+counter -- `api` runs more than one replica behind one load balancer
+(Kubernetes/ECS), so a counter kept in just one replica's memory would
+only ever catch its own share of an abuser's traffic. Defaults: 20
+requests/60s for posting a request, 10/60s for reports, both
+configurable via `RATE_LIMIT_WINDOW_SECONDS`,
+`RATE_LIMIT_MAX_REQUESTS_PER_WINDOW`, and
+`RATE_LIMIT_MAX_REPORTS_PER_WINDOW`. A blocked caller gets a `429` with a
+`Retry-After` header. Billed against `X-Forwarded-For`'s
+*last* entry -- the one this service's single proxy hop (the ALB,
+or `frontend/nginx.conf` in Compose) actually observed, not the first,
+which a caller could set to anything -- falling back to the direct
+connection's address when nothing is in front of this process at all.
+See `backend/app/rate_limit.py`'s own docstring for the full design, and
+`docs/KNOWN_ISSUES.md` for a known gap behind Kubernetes' two-hop
+Ingress+nginx path.
 
 **Frontend security headers.** `frontend/nginx.conf`'s `location /`
 (the one location actually serving something a browser renders --

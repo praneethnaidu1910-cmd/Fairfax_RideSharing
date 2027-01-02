@@ -16,6 +16,7 @@ from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisco
 
 from app.geocoding import PlaceNotFoundError, geocode_place
 from app.privacy import to_list_item, to_public
+from app.rate_limit import RateLimiter, get_client_ip
 from app.schemas import (
     AbuseReport,
     AbuseReportCreate,
@@ -37,6 +38,22 @@ router = APIRouter()
 # just opening the endpoint and going quiet, which SCOPE.md's open-join/no-
 # auth model lets anyone do with nothing more than a raw WebSocket client).
 REGISTRATION_TIMEOUT_SECONDS = 10.0
+
+
+def _enforce_rate_limit(request: Request, limiter: RateLimiter) -> None:
+    """Shared by create_request/report_request below -- see
+    app/rate_limit.py's own docstring for the Postgres-backed, per-route
+    design this calls into. Raises a 429 with a Retry-After header
+    (RFC 9110 ss 10.2.3) telling the caller exactly when this same
+    window's budget resets, rather than a bare 429 that leaves them to
+    guess."""
+    result = limiter.hit(get_client_ip(request))
+    if not result.allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="too many requests -- try again shortly",
+            headers={"Retry-After": str(result.retry_after_seconds)},
+        )
 
 
 @router.get("/geocode", response_model=Location)
@@ -89,6 +106,16 @@ def geocode(q: str, request: Request) -> Location:
 async def create_request(
     payload: RideRequestCreate, request: Request
 ) -> RideRequestPublic:
+    # Same "blocking call -> asyncio.to_thread()" reasoning as store.add()
+    # below: RateLimiter.hit() is a real Postgres round trip too (its own
+    # atomic UPSERT), and this route is `async def`, so calling it
+    # directly here would block this process's one event loop -- every
+    # other request and every in-flight match -- for the length of that
+    # round trip, exactly the bug this file's own store.add() comment
+    # already documents fixing once, for a different call.
+    await asyncio.to_thread(
+        _enforce_rate_limit, request, request.app.state.request_rate_limiter
+    )
     ride_request = RideRequest(**payload.model_dump())
     # store.add() is a synchronous, blocking call -- a real network round
     # trip to Postgres (app/store.py's RequestStore.add(), psycopg2 under
@@ -319,7 +346,14 @@ def report_request(
     there's deliberately no GET for this, and no moderation workflow or
     admin UI to build yet; the minimal scope here is just making sure a
     report isn't lost.
+
+    This route is a plain `def`, not `async def` -- Starlette already
+    dispatches it to a threadpool worker, so _enforce_rate_limit()'s own
+    Postgres round trip (same as create_request()'s) never touches the
+    event loop here, no asyncio.to_thread() needed.
     """
+    _enforce_rate_limit(request, request.app.state.report_rate_limiter)
+
     store = request.app.state.store
     if store.get(request_id) is None:
         raise HTTPException(status_code=404, detail="request not found")

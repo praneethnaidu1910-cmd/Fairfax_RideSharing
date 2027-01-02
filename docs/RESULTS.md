@@ -1752,6 +1752,84 @@ under load. Whoever has a real staging URL should run the exact command
 in `loadtest/README.md` and replace this entry with those numbers before
 marking task 93's acceptance line met.
 
+**2027-01-01, morning run, one commit: per-IP rate limiting on POST
+/requests and the report endpoint.** Went with the Postgres-backed
+option 2026-12-27's note flagged rather than guessed at (one atomic
+`ON CONFLICT ... DO UPDATE` upsert per hit into a new
+`rate_limit_buckets` table, shared by every `api` replica, instead of an
+in-process counter each replica would keep its own copy of) -- see
+`backend/app/rate_limit.py`'s own docstring for the full reasoning
+against Redis/ElastiCache and AWS WAF rate-based rules. Defaults: 20
+requests/60s for `POST /requests`, 10/60s for the report endpoint, both
+overridable via `app/settings.py` (`RATE_LIMIT_*` env vars) -- generous
+enough that SCOPE.md's actual traffic (one rider posting/reporting a
+handful of times a minute) never sees a 429, tight enough to stop a
+scripted loop.
+
+Billed against `X-Forwarded-For`'s *last* entry (the one this service's
+own single proxy hop -- the ALB in Phase 5's AWS path, or
+`frontend/nginx.conf` in Docker Compose -- actually appended, not the
+first, which a caller could set to anything), falling back to the direct
+connection's address with no proxy in front at all. Added
+`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` to
+`frontend/nginx.conf`'s `/requests` location so Compose's own hop
+actually sets it -- checked `nginx -t` against the edited config (a
+bare-metal `nginx` install, no Docker daemon here, same gap every prior
+Phase 5/6/7 commit already hit) with the upstream hostname substituted
+for one `nginx -t` can actually resolve; syntax ok. This is deliberately
+*not* correct behind Kubernetes' own Ingress (two hops in front of
+`api` there, not one) -- logged in `docs/KNOWN_ISSUES.md` rather than
+guessed at, since AWS is the real deployment target (TASKS.md #91) and
+k8s a portfolio/demo one.
+
+```
+cd backend && pytest && ruff check . && ruff format --check .
+```
+
+- **284 passed** (up from 273 -- 11 new tests in
+  `tests/test_rate_limit.py`: `get_client_ip()`'s forwarded-for/fallback
+  behavior, `RateLimiter.hit()`'s allow-then-block boundary/per-IP/
+  per-route isolation/window reset, and both real routes actually
+  returning 429 with a `Retry-After` header once their configured count
+  is spent), both lint checks clean.
+
+```
+docker compose config --quiet
+```
+
+- `docker-compose.yml` itself is unchanged this commit -- only
+  `frontend/nginx.conf` (which `web`'s image bakes in) and the backend
+  changed. Ran `docker compose config --quiet` anyway as a sanity check
+  on the compose file; exits 0.
+
+`git diff --stat -- frontend/src frontend/e2e infra/` is empty (only
+`frontend/nginx.conf` changed, no application code or `.tf`), so neither
+the frontend Vitest/Playwright suites nor Terraform tooling needed
+re-running; nothing in this commit could have changed either result.
+
+Sandbox came up fresh with no `fairfax_app` Postgres role or either
+database, same as every prior Phase 5/6/7 run -- created both by hand
+first.
+
+A real tension worth flagging for whoever runs task 93's **real** staging
+load test: `loadtest/locustfile.py`'s simulated users all originate from
+one load-generator machine, i.e. one real source IP as far as the ALB's
+own `X-Forwarded-For` is concerned -- per-IP rate limiting will throttle
+that one IP's aggregate request rate regardless of how many "virtual
+users" Locust is simulating behind it, well before 40+ concurrent users
+reach the numbers this phase's local dry run already recorded above.
+That shows up as 429s, not 5xx, so it doesn't by itself break this
+task's "no 5xx" acceptance line -- but a real run should either raise
+`RATE_LIMIT_MAX_REQUESTS_PER_WINDOW` for the duration of that test or
+spread load-generator traffic across several source IPs/machines, or the
+load test will mostly be measuring the rate limiter, not the matching
+pipeline. Not fixed here -- it's a real tradeoff for whoever runs that
+test against a real staging URL, not a guess to make from this sandbox.
+
+Still not written/run: the **real** staging load test (still needs task
+91/92's AWS "Needs you" steps, and now also the rate-limit interaction
+just flagged above).
+
 ## Phase 8: portfolio polish (in progress)
 
 ### 2026-12-31, morning run: README badges, architecture diagram, refreshed Status
